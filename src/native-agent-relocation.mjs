@@ -39,7 +39,7 @@ export async function relocateInteractive(input, dependencies = {}) {
       const native = await nativeSession({ ...input, requireRoot: true }, dependencies);
       requireValue(native.identity.directory !== enrolment.directory && native.identity.createdAt === old.identity.createdAt,
         'invalid_relocation', 'The existing chat must have moved to a different canonical workspace');
-      const works = journal.works().filter(w => w.execution.targetAgentId === input.agentId && w.state !== 'administratively_abandoned');
+      const works = journal.retainedWorkForAgent(input.agentId);
       requireValue(works.every(w => ['completed', 'cancelled', 'failed', 'rejected'].includes(w.execution.state) && ['settled', 'native_finished'].includes(w.state)),
         'agent_busy', 'Reconcile pinned work before relocating its workspace. No work is moved, cancelled or replayed', 409);
       const ids = new Set(works.map(w => w.id));

@@ -2,6 +2,7 @@ import { parseArgs } from 'node:util';
 import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { injectEnv, withSpan, withSpanSync } from './telemetry.mjs';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -154,35 +155,42 @@ export async function main(args) {
   if (group === 'node' && ['install', 'run'].includes(action)) {
     requireValue(values.config && !id, 'invalid_request', 'Node operation requires --config');
     const script = new URL(action === 'install' ? '../scripts/install-native-node.mjs' : './node-cli.mjs', import.meta.url);
-    execFileSync(process.execPath, [fileURLToPath(script), '--config', resolve(values.config)], { stdio: 'inherit' }); return;
+    execFileSync(process.execPath, [fileURLToPath(script), '--config', resolve(values.config)], { stdio: 'inherit', env: injectEnv() }); return;
   }
   if (group === 'node' && action === 'configure-interactive') {
     requireValue(!id && values.file, 'invalid_request', 'Explicit policy file required');
     output(configureInteractiveNode({ configFile: values.config, policy: JSON.parse(readFileSync(values.file, 'utf8')) })); return;
   }
   if (group === 'node' && action === 'ensure') {
-    requireValue(values.config && values.session && !id, 'invalid_request', 'Node readiness requires --config and --session');
-    const config = JSON.parse(readFileSync(resolve(values.config), 'utf8'));
-    requireValue(config.identityVersion === 2, 'configuration_conflict', 'Stable-node config required');
-    const ready = async milliseconds => {
-      const deadline = Date.now() + milliseconds;
-      do {
+    return withSpan('cli.node_ensure', {}, async () => {
+      requireValue(values.config && values.session && !id, 'invalid_request', 'Node readiness requires --config and --session');
+      const config = JSON.parse(readFileSync(resolve(values.config), 'utf8'));
+      requireValue(config.identityVersion === 2, 'configuration_conflict', 'Stable-node config required');
+      const ready = async (name, milliseconds) => withSpan(name, {}, async span => {
+        const deadline = Date.now() + milliseconds;
+        let attempts = 0;
         try {
-          const connection = workerConnection({ workerDirectory: config.stateDirectory }, values.session);
-          const status = await call(connection, 'POST', '/agent/status', {}, { signal: AbortSignal.timeout(1000) });
-          if (status.receivingHere) return status;
-        } catch {}
-        await delay(200);
-      } while (Date.now() < deadline);
-    };
-    let status = await ready(3000);
-    if (!status) {
-      execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/install-native-node.mjs', import.meta.url)), '--config', resolve(values.config)],
-        { stdio: ['ignore', 'pipe', 'inherit'] });
-      status = await ready(10000);
-    }
-    requireValue(status, 'node_not_ready', 'Attachment is saved, but the Relay node has not applied it. Reconcile before dispatching');
-    output({ state: 'running', nodeId: config.nodeId, agentId: status.agentId, sessionId: values.session }); return;
+          do {
+            attempts++;
+            try {
+              const connection = workerConnection({ workerDirectory: config.stateDirectory }, values.session);
+              const status = await call(connection, 'POST', '/agent/status', {}, { signal: AbortSignal.timeout(1000) });
+              if (status.receivingHere) return status;
+            } catch {}
+            await delay(200);
+          } while (Date.now() < deadline);
+        } finally { span.setAttribute('relay.retry_count', Math.max(0, attempts - 1)); }
+      });
+      let status = await ready('cli.node_ensure_probe', 3000);
+      if (!status) {
+        withSpanSync('cli.node_ensure_install', {}, () => execFileSync(process.execPath,
+          [fileURLToPath(new URL('../scripts/install-native-node.mjs', import.meta.url)), '--config', resolve(values.config)],
+          { stdio: ['ignore', 'pipe', 'inherit'], env: injectEnv() }));
+        status = await ready('cli.node_ensure_ready_wait', 10000);
+      }
+      requireValue(status, 'node_not_ready', 'Attachment is saved, but the Relay node has not applied it. Reconcile before dispatching');
+      output({ state: 'running', nodeId: config.nodeId, agentId: status.agentId, sessionId: values.session });
+    });
   }
   if (group === 'schedule' && action === 'preview') { requireValue(!id, 'invalid_request', 'Unexpected schedule ID'); output(previewCron(values.cron, values.timezone)); return; }
   if (group === 'inbox' && action === 'install') {
@@ -239,11 +247,12 @@ export async function main(args) {
       agentId: values.agent, key: values.key ?? randomUUID(), serviceRegistration: values['service-registration'], backend, api });
     if (values.json) output(result);
     else {
-      execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/install-native-node.mjs', import.meta.url)), '--config', result.configFile], { stdio: 'inherit' });
+      execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/install-native-node.mjs', import.meta.url)), '--config', result.configFile],
+        { stdio: 'inherit', env: injectEnv() });
       const endpoint = await nativeConnection({ serviceRegistration: values['service-registration'] });
       requireValue(endpoint.url === result.nativeUrl, 'native_identity_mismatch', 'Native endpoint changed before opening the receiving chat');
       execFileSync('opencode', [values.directory ?? process.cwd(), '--server', endpoint.url, '--session', result.sessionId],
-        { stdio: 'inherit', env: { ...process.env, OPENCODE_PASSWORD: endpoint.password } });
+        { stdio: 'inherit', env: injectEnv({ ...process.env, OPENCODE_PASSWORD: endpoint.password }) });
     }
     return;
   }

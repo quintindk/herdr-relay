@@ -1,6 +1,7 @@
 import { createEffect, createRoot, createSignal } from 'solid-js';
 import { RelayRuntime } from './rpc.mjs';
 import { watchAttachmentStatus } from './attachment-status.mjs';
+import { SPAN_KIND, withSpan } from '../../src/telemetry.mjs';
 
 export async function registerAttachmentSidebar(ctx, { selectedSession, record = () => {}, renderAttachment }) {
   if (!ctx.ui.slot) return () => {};
@@ -8,7 +9,9 @@ export async function registerAttachmentSidebar(ctx, { selectedSession, record =
   const [status, setStatus] = createSignal({ sessionId: null, state: 'checking' });
   const location = ctx.location ?? ctx.data.location.default();
   const watcher = watchAttachmentStatus({ selectedSession,
-    load: sessionId => ctx.client.rpc(RelayRuntime).attachment({ sessionId }, { location }),
+    load: sessionId => withSpan('tui.rpc.attachment', { kind: SPAN_KIND.CLIENT,
+      attributes: { 'rpc.method': 'attachment' } },
+    () => ctx.client.rpc(RelayRuntime).attachment({ sessionId }, { location })),
     update: value => { setStatus(value); record({ type: 'attachment_sidebar', sessionId: value.sessionId, state: value.state }); },
     subscribe: callback => ctx.data.on('server.connected', callback),
     observeSelection: callback => createRoot(dispose => { createEffect(() => callback(selectedSession())); return dispose; }),

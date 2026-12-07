@@ -6,6 +6,7 @@ import { HumanProposals, humanSource, proposalDigest } from './human-proposals.m
 import { proposedActions } from './operator-tools.mjs';
 import { RelayRuntime } from './rpc.mjs';
 import { humanInboxNotifications } from './human-inbox-notifications.mjs';
+import { withSpan } from '../../src/telemetry.mjs';
 
 // Bootstrap owner.json deliberately omits the local origin. Match native CLI
 // semantics rather than requiring users to rewrite their credential file.
@@ -44,7 +45,7 @@ export function registerHumanInbox(ctx, { clientId, selectedSession, record = ()
     if (disposed || origin.generation !== generation || origin.sessionId !== selectedSession()) throw new Error('Human inbox context changed');
   };
   const api = () => humanInboxClient(JSON.parse(readFileSync(ctx.options.ownerContextFile, 'utf8')));
-  const pages = async (request, collection, status) => {
+  const pages = (request, collection, status) => withSpan('tui.inbox_pages', { attributes: { kind: collection } }, async span => {
     const items = [];
     let cursor;
     const seen = new Set();
@@ -56,12 +57,13 @@ export function registerHumanInbox(ctx, { clientId, selectedSession, record = ()
       if (cursor && seen.has(cursor)) throw new Error('Human inbox traversal did not advance');
       if (cursor) seen.add(cursor);
     } while (cursor);
+    if (span.isRecording()) span.setAttributes({ page_count: seen.size + 1, item_count: items.length });
     return items;
-  };
+  });
   if (ctx.options.notificationSessionId) notifications = humanInboxNotifications({
     selectedSession, notificationSessionId: ctx.options.notificationSessionId,
     notify: toast => ctx.ui.toast.show(toast), record,
-    load: async () => {
+    load: () => withSpan('tui.inbox_notifications_load', {}, async () => {
       const request = api();
       const info = await request('GET', '/v1/info');
       const [questions, executions, occurrences] = await Promise.all([
@@ -72,11 +74,14 @@ export function registerHumanInbox(ctx, { clientId, selectedSession, record = ()
       ...executions.filter(e => e.reviewPolicy !== 'agent' || e.reviewerMode === 'human_recovery')
         .map(e => ({ kind: 'review', id: e.id, revision: e.revision })),
       ...occurrences.filter(o => !o.executionId).map(o => ({ kind: 'review', id: o.id, revision: o.revision }))];
-    },
+    }),
   });
   const run = async kind => {
     if (disposed || busy) return;
     busy = true;
+    return withSpan('tui.human_inbox', { attributes: { 'relay.operation.kind': kind } }, span => runInbox(kind, span));
+  };
+  const runInbox = async (kind, span) => {
     const origin = current();
     try {
       const request = api();
@@ -168,6 +173,7 @@ export function registerHumanInbox(ctx, { clientId, selectedSession, record = ()
         source: 'keyboard_dialog' });
       ctx.ui.toast.show({ message: 'Relay decision recorded', variant: 'success' });
     } catch (error) {
+      if (span.isRecording()) span.setStatus({ code: 2 });
       record({ type: 'human_decision_refused', kind, sessionId: origin.sessionId });
       ctx.ui.toast.show({ message: error.code ?? error.message, variant: 'error' });
     } finally { busy = false; }

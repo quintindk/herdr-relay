@@ -1,5 +1,7 @@
 import { digest, now } from './protocol.mjs';
 import { deliverAgentMessage } from './node-messages.mjs';
+import { reservesBinding } from './node-journal.mjs';
+import { deferSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
 
 // Addressed questions are normal bounded agent turns, never human authority.
 // Notifications release only on correlated native completion. No resend on loss.
@@ -7,6 +9,7 @@ export async function tickAgentNotices(journal, api, resolveBinding) {
   for (const row of journal.db.prepare("SELECT data FROM notices WHERE state IN ('pending','observing','uncertain') ORDER BY rowid").all()) {
     try {
     let notice = JSON.parse(row.data);
+    if (snapshotBackedOff(journal, `notice:${notice.id}`, Date.now())) continue;
     if (notice.kind === 'message') { await deliverAgentMessage(journal, api, resolveBinding, notice); continue; }
     const binding = await resolveBinding(notice.agentId, notice.bindingId ? notice : undefined);
     if (!binding) continue;
@@ -29,9 +32,7 @@ export async function tickAgentNotices(journal, api, resolveBinding) {
         : question.status !== 'open' || question.addressedTo.type !== 'agent' || question.addressedTo.id !== notice.agentId) {
         save({ state: 'obsolete' }); continue;
       }
-      if (journal.works().some(work => work.bindingId === binding.id &&
-        !['completed', 'cancelled', 'failed', 'rejected', 'in_review'].includes(work.execution.state) &&
-        ['intent', 'observing', 'uncertain', 'conflict', 'admitted', 'native_finished'].includes(work.state))) continue;
+      if (journal.openWorkForBinding(binding.id).some(reservesBinding)) continue;
       const another = journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict') AND id<>?").all(notice.id)
         .some(item => JSON.parse(item.data).bindingId === binding.id);
       if (another) continue;
@@ -57,10 +58,12 @@ export async function tickAgentNotices(journal, api, resolveBinding) {
     const observation = binding.observe(await binding.native.snapshot(), notice.invocation);
     save({ observation, state: observation.state === 'finished' ? 'settled' : observation.state === 'conflict' ? 'conflict' : notice.state });
     } catch (error) {
-      if (!['native_identity_mismatch', 'receiver_replaced'].includes(error.code)) throw error;
+      if (!['native_identity_mismatch', 'receiver_replaced', snapshotIncomplete].includes(error.code)) throw error;
       const id = JSON.parse(row.data).id;
       const notice = JSON.parse(journal.db.prepare('SELECT data FROM notices WHERE id=?').get(id).data);
-      journal.db.prepare('UPDATE notices SET data=? WHERE id=?').run(JSON.stringify({ ...notice,
+      const state = error.code === snapshotIncomplete && notice.invocation ? 'conflict' : notice.state;
+      if (error.code === snapshotIncomplete && !notice.invocation) deferSnapshot(journal, `notice:${id}`, Date.now());
+      journal.db.prepare('UPDATE notices SET state=?,data=? WHERE id=?').run(state, JSON.stringify({ ...notice, state,
         recovery: { state: 'blocked', reason: error.code ?? 'native_or_backend_unavailable' } }), id);
     }
   }

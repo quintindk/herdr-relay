@@ -1,6 +1,6 @@
 {
   "name": "herdr-relay",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "license": "MIT",
   "description": "Durable native tasks, agent collaboration and node services for Herdr and OpenCode",
@@ -24,6 +24,7 @@
     "scripts/install-native-node.mjs",
     "scripts/install-native-backend.mjs",
     "scripts/verify-backend-ingress.mjs",
+    "scripts/telemetry-report.mjs",
     "herdr-plugin.toml",
     "CHANGELOG.md",
     "docs/*.md"
@@ -55,6 +56,14 @@
   "dependencies": {
     "@opencode/client": "2.1.0",
     "@opencode/schema": "2.1.0",
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/context-async-hooks": "3.1.2",
+    "@opentelemetry/core": "3.1.2",
+    "@opentelemetry/exporter-metrics-otlp-http": "0.302.0",
+    "@opentelemetry/exporter-trace-otlp-http": "0.302.0",
+    "@opentelemetry/resources": "3.1.2",
+    "@opentelemetry/sdk-metrics": "3.1.2",
+    "@opentelemetry/sdk-trace": "3.1.2",
     "ink": "^8.0.0",
     "jsonc-parser": "3.3.1",
     "react": "^19.3.0",

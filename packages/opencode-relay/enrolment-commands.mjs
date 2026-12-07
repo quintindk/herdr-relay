@@ -8,12 +8,24 @@ import { RelayRuntime } from './rpc.mjs';
 import { createRoot, createEffect } from 'solid-js';
 import { renameHerdrWorkspace } from './herdr-session.mjs';
 import { enrolmentOutboxes, enrolmentOperationScope } from './enrolment-outbox.mjs';
+import { injectEnv, SPAN_KIND, telemetryEnabled, withSpan } from '../../src/telemetry.mjs';
+import { withPluginOperation } from './operation-telemetry.mjs';
 
 const execute = promisify(execFile);
 const launcher = fileURLToPath(new URL('../../scripts/plugin-launch.sh', import.meta.url));
-export const runEnrolmentCli = async args => {
+const enrolmentCommands = new Set(['agent', 'node']);
+const enrolmentActions = new Set(['enrol', 'attach', 'enrolments', 'relocate', 'ensure']);
+export const runEnrolmentCli = args => {
+  if (!telemetryEnabled()) return executeEnrolmentCli(args);
+  const attributes = { 'cli.command': args?.[0] == null ? 'unknown' : enrolmentCommands.has(args[0]) ? args[0] : 'other',
+    'cli.action': args?.[1] == null ? 'default' : enrolmentActions.has(args[1]) ? args[1] : 'other' };
+  return withPluginOperation('tui.enrolment_cli', { kind: SPAN_KIND.CLIENT, attributes }, () => executeEnrolmentCli(args), { attributes });
+};
+
+const executeEnrolmentCli = async args => {
   try {
-    const result = await execute('bash', [launcher, 'native', ...args], { timeout: 30000, maxBuffer: 1024 * 1024 });
+    const options = { timeout: 30000, maxBuffer: 1024 * 1024 };
+    const result = await execute('bash', [launcher, 'native', ...args], telemetryEnabled() ? { ...options, env: injectEnv(process.env) } : options);
     return JSON.parse(result.stdout);
   } catch (error) {
     let refusal;
@@ -75,11 +87,15 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
   const check = origin => {
     if (closed || origin.session !== selectedSession() || origin.generation !== generation) throw new Error('Relay attachment context changed');
   };
-  const refresh = async () => {
+  const prompt = options => withSpan('tui.dialog.prompt', {}, () => ctx.ui.dialog.prompt(options));
+  const select = options => withSpan('tui.dialog.select', {}, () => ctx.ui.dialog.select(options));
+  const confirm = options => withSpan('tui.dialog.confirm', {}, () => ctx.ui.dialog.confirm(options));
+  const refresh = () => withSpan('enrol.tui_refresh', {}, async () => {
     enrolments = await runCli(['agent', 'enrolments', ...common]);
     captureOrigin(selectedSession());
-  };
-  const openLandingSession = async (origin, { outbox, updateOutbox }) => {
+  });
+  const openLandingSession = (origin, scope) => withSpan('enrol.landing_session', {}, () => createLandingSession(origin, scope));
+  const createLandingSession = async (origin, { outbox, updateOutbox }) => {
     const location = origin.location;
     let input = outbox.sessionCreation ? JSON.parse(JSON.stringify(outbox.sessionCreation)) : null;
     if (!input) {
@@ -117,18 +133,20 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
     record({ type: 'landing_session_created', sessionId: session.id });
     return session;
   };
-  const publish = async (pending, origin, { updateOutbox }) => {
-    const result = await runCli(pending.args);
+  const publish = (pending, origin, scope) => withSpan('enrol.tui_publish', {}, () => publishAttachment(pending, origin, scope));
+  const publishAttachment = async (pending, origin, { updateOutbox }) => {
+    const result = await withSpan('enrol.publish_cli', {}, () => runCli(pending.args));
     // Reuse a healthy node, or install/start it. Never restart OpenCode.
-    await runCli(['node', 'ensure', '--config', result.configFile, '--session', result.sessionId]);
+    await withSpan('enrol.ensure_node', {}, () => runCli(['node', 'ensure', '--config', result.configFile, '--session', result.sessionId]));
     await updateOutbox(draft => { if (draft.pending?.key === pending.key) draft.pending = null; });
     await refresh();
     const enrolment = enrolments.find(e => e.id === result.agentId);
     let renameUnconfirmed = false;
     if (!closed && generation === origin.generation && result.sessionId === selectedSession() && enrolment?.name) {
       try {
-        const rename = await renameWorkspace(ctx, { ...result, agentName: enrolment.name, directory: result.directory ?? origin.location.directory },
-          { current: () => !closed && generation === origin.generation && selectedSession() === result.sessionId });
+        const rename = await withSpan('enrol.sync_workspace_name', {}, () => renameWorkspace(ctx,
+          { ...result, agentName: enrolment.name, directory: result.directory ?? origin.location.directory },
+          { current: () => !closed && generation === origin.generation && selectedSession() === result.sessionId }));
         record({ type: 'workspace_name_synced', sessionId: result.sessionId, state: rename.state });
       } catch {
         renameUnconfirmed = true;
@@ -143,6 +161,11 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
   const run = async (kind, automatic) => {
     if (closed || busy || automatic && !selectedSession()) return;
     busy = true;
+    return withPluginOperation(kind === 'enrol' ? 'tui.command.enrol' : 'tui.command.attach',
+      { attributes: { 'relay.operation.kind': automatic ? 'auto_attach' : kind } }, fail => runAttachment(kind, automatic, fail),
+      { metricName: kind === 'enrol' ? 'tui.enrol' : 'tui.attach' });
+  };
+  const runAttachment = async (kind, automatic, fail) => {
     const origin = { session: selectedSession(), generation };
     let scope, operationKey;
     try {
@@ -158,7 +181,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
         const pending = JSON.parse(JSON.stringify(outbox.pending)), saved = enrolmentOperationScope(pending);
         if (!saved || saved.configFile !== configFile || saved.directory !== origin.location.directory) throw new Error('Saved Relay operation does not match this workspace. Inspect it before retrying');
         operationKey = pending.key;
-        if (!await ctx.ui.dialog.confirm({ title: 'Reconcile confirmed Relay attachment', message:
+        if (!await confirm({ title: 'Reconcile confirmed Relay attachment', message:
           `Agent: ${saved.name ?? saved.agentId}\nWorkspace: ${saved.directory}\nOriginal receiving chat: ${saved.sessionId}\n\nRetry the previously confirmed operation with its original key. This does not claim another chat.` })) return;
         check(origin);
         await publish(pending, origin, scope); return;
@@ -179,7 +202,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
       }
       if (kind === 'enrol') {
         record({ type: 'enrolment_name', sessionId: origin.session });
-        name = await ctx.ui.dialog.prompt({ title: 'Enrol durable Relay agent', description: `Workspace: ${session.location.directory}. Choose its stable agent name.` });
+        name = await prompt({ title: 'Enrol durable Relay agent', description: `Workspace: ${session.location.directory}. Choose its stable agent name.` });
         check(origin);
         if (!name?.trim()) return;
         name = name.trim();
@@ -187,7 +210,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
         if (existing) { enrolment = existing; kind = 'attach'; }
       } else if (!enrolment) {
         if (!scoped.length) { toast('No standing enrolment for this workspace. Use /relay-enrol first.'); return; }
-        const id = scoped.length === 1 ? scoped[0].id : await ctx.ui.dialog.select({ title: 'Attach to Relay enrolment',
+        const id = scoped.length === 1 ? scoped[0].id : await select({ title: 'Attach to Relay enrolment',
           options: scoped.map(e => ({ value: e.id, title: e.name, description: `Receiving chat: ${e.receiver?.conversationId ?? 'none'}` })) });
         check(origin);
         if (!id) return;
@@ -204,7 +227,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
           relocationPreview = await runCli(relocationArgs); check(origin);
         }
         record({ type: 'enrolment_confirm', sessionId: origin.session });
-        const confirmed = await ctx.ui.dialog.confirm({ title: kind === 'relocate' ? 'Move existing Relay enrolment' : kind === 'enrol' ? 'Enrol and attach Relay agent' : 'Replace receiving conversation',
+        const confirmed = await confirm({ title: kind === 'relocate' ? 'Move existing Relay enrolment' : kind === 'enrol' ? 'Enrol and attach Relay agent' : 'Replace receiving conversation',
           message: `Agent: ${name ?? enrolment.name}\nMachine: ${hostname()}\n${kind === 'relocate' ? `Previous workspace: ${enrolment.directory}\nNew workspace: ` : 'Workspace: '}${session.location.directory}\nReceiving here: ${session.id}\nPrevious receiver: ${enrolment?.receiver?.conversationId ?? 'none'}\n\n${kind === 'relocate' ? 'Preserve this agent and chat. Agent-targeted schedules follow the new workspace without changing their definitions. Other workspace grants stay pinned. No work is moved, cancelled or replayed.' : 'Standing grant: attach replacement chats and manage this agent\'s persistent schedules. New admissions move here. Existing attempts remain pinned and review rights are not transferred.'}` });
         check(origin);
         if (!confirmed) return;
@@ -225,6 +248,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
       });
       await publish(pending, origin, scope);
     } catch (error) {
+      fail?.();
       if (scope && ['attachment_refused', 'attachment_superseded', 'stale_binding', 'native_session_reserved'].includes(error.code)) {
         await scope.updateOutbox(draft => { if (draft.pending?.key === operationKey) draft.pending = null; });
       }

@@ -264,7 +264,7 @@ export class FilesystemBlobStore {
     } finally { closeSync(fd); }
   }
 
-  async putStream(sha256, readable, { expectedSize, maxBytes = MAX_ATTACHMENT_BYTES } = {}) {
+  async putStream(sha256, readable, { expectedSize, maxBytes = MAX_ATTACHMENT_BYTES, onChunk } = {}) {
     validateSha256(sha256);
     if (expectedSize !== undefined) validateSize(expectedSize, maxBytes);
     this.#assertDirectories(true);
@@ -288,6 +288,7 @@ export class FilesystemBlobStore {
       });
       try {
         const writing = pipeline(input, new Transform({ transform(chunk, encoding, callback) {
+          onChunk?.(chunk.length);
           try { verifier.add(chunk); } catch (error) { return callback(error); }
           callback(null, chunk);
         } }), writer);
@@ -380,13 +381,14 @@ export class MemoryBlobStore {
     return bytes ? { size: bytes.length } : null;
   }
 
-  async putStream(sha256, readable, { expectedSize, maxBytes = MAX_ATTACHMENT_BYTES } = {}) {
+  async putStream(sha256, readable, { expectedSize, maxBytes = MAX_ATTACHMENT_BYTES, onChunk } = {}) {
     validateSha256(sha256);
     if (expectedSize !== undefined) validateSize(expectedSize, maxBytes);
     const verifier = blobVerifier(sha256, expectedSize, maxBytes);
     const chunks = [];
     for await (const data of readable.iterator({ destroyOnReturn: false })) {
       const chunk = Buffer.from(data);
+      onChunk?.(chunk.length);
       verifier.add(chunk);
       chunks.push(chunk);
     }

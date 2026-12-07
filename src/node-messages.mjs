@@ -1,4 +1,5 @@
 import { digest, now, requireValue } from './protocol.mjs';
+import { reservesBinding } from './node-journal.mjs';
 
 // Informational peer delivery uses the same durable native intent discipline as
 // questions, but never creates a task, execution or a human instruction.
@@ -34,9 +35,7 @@ export async function deliverAgentMessage(journal, api, resolveBinding, initial)
     save({ state: 'conflict', error: 'native_conversation_replaced' }); return;
   }
   if (!notice.invocation) {
-    if (journal.works().some(w => w.bindingId === binding.id &&
-      !['completed', 'cancelled', 'failed', 'rejected', 'in_review'].includes(w.execution.state) &&
-      ['intent', 'observing', 'uncertain', 'conflict', 'admitted', 'native_finished'].includes(w.state))) return;
+    if (journal.openWorkForBinding(binding.id).some(reservesBinding)) return;
     if (journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict') AND id<>?").all(notice.id)
       .some(row => JSON.parse(row.data).bindingId === binding.id)) return;
     const snapshot = await binding.native.snapshot();

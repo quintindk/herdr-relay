@@ -83,11 +83,27 @@ export function expireRunResultDeliveries(store) {
       : { state: 'uncertain', reason: 'backend_restarted_after_take' });
 }
 
+const deliveryId = entity => `run-result:${entity.kind === 'run_result' ? entity.occurrenceId : entity.id}`;
+
 export function runResultDeliveryView(store, entity) {
   if (!entity) return entity;
-  const id = entity.kind === 'run_result' ? entity.occurrenceId : entity.id;
-  const delivery = store.get(deliveryKind, `run-result:${id}`, false);
+  const delivery = store.get(deliveryKind, deliveryId(entity), false);
   return delivery ? { ...entity, requesterDelivery: delivery } : entity;
+}
+
+export function runResultDeliveryViews(store, entities) {
+  if (!entities.length) return entities;
+  const ids = [...new Set(entities.map(deliveryId))];
+  const deliveries = new Map();
+  for (let i = 0; i < ids.length; i += 500) {
+    const batch = ids.slice(i, i + 500);
+    const rows = store.db.prepare(`SELECT id,data FROM entities WHERE kind='run_result_delivery' AND id IN (${batch.map(() => '?').join(',')})`).all(...batch);
+    for (const { id, data } of rows) deliveries.set(id, JSON.parse(data));
+  }
+  return entities.map(entity => {
+    const delivery = deliveries.get(deliveryId(entity));
+    return delivery ? { ...entity, requesterDelivery: delivery } : entity;
+  });
 }
 
 export function recordRunResultDelivery(store, actor, p) {

@@ -1,8 +1,21 @@
 import { digest, now, requireValue } from './protocol.mjs';
 import { reconcileObservationConflict } from './native-observation-recovery.mjs';
 import { reconcileInteractiveWork, installInteractionPublicationGuard } from './native-interaction.mjs';
-import { abandonedWork } from './node-journal.mjs';
+import { abandonedWork, reservesBinding } from './node-journal.mjs';
 import { childTerminal, peerExecutions } from './collaboration.mjs';
+import { withSpan } from './telemetry.mjs';
+import { deferSnapshot, saveIncompleteSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
+
+const noPromptIntent = 'No native prompt intent exists for this execution';
+
+async function settleUnstartedCancellation(journal, api, work, connected) {
+  if (!connected) return;
+  const execution = work.execution;
+  journal.queue({ key: `cancel-unstarted:${digest([execution.id, execution.revision])}`, action: 'execution.settle',
+    payload: { id: execution.id, expectedRevision: execution.revision, outcome: 'cancelled',
+      evidence: work.invocation ? 'Previous native turn settled before cancellation; no continuation admitted' : noPromptIntent } });
+  await journal.flush(api);
+}
 
 // A bounded node tick. Native bindings are injected by the local runtime host.
 // Persist admission and prompt intent before crossing either external boundary.
@@ -14,11 +27,19 @@ export async function tickNode(journal, api, resolveBinding) {
     if (error.status && error.status < 500) throw error;
     connected = false;
   }
-  for (let work of journal.workForTick()) {
-    try {
+  const works = journal.workForTick();
+  return withSpan('node.execution_work_loop', { work_count: works.length }, async () => {
+    for (const work of works) await withSpan('node.work_tick', { 'execution.id': work.id },
+      () => tickExecution(work, journal, api, resolveBinding, connected));
+  });
+}
+
+async function tickExecution(work, journal, api, resolveBinding, connected) {
+  let snapshotScope = work.bindingId;
+  try {
     let execution = work.execution;
-    if (abandonedWork(work)) continue;
-    if (execution.localOccurrence) continue;
+    if (abandonedWork(work)) return;
+    if (execution.localOccurrence) return;
     const deadline = execution.collaboration?.deadline ?? execution.collaborationDeadline;
     const finishedResult = work.staged?.kind === 'result' && work.observation?.state === 'finished' && work.observation.outcome === 'succeeded';
     if (deadline && Date.now() >= Date.parse(deadline) && connected && !execution.cancellationRequested &&
@@ -44,14 +65,14 @@ export async function tickNode(journal, api, resolveBinding) {
       } else execution = { ...execution, cancellationRequested: true, cancellationReason: 'Local standing-monitor window expired' };
       work = journal.save({ ...work, execution });
     }
-    if (execution.monitor && Date.now() < Date.parse(execution.monitor.startsAt)) continue;
+    if (execution.monitor && Date.now() < Date.parse(execution.monitor.startsAt)) return;
     if (execution.state === 'waiting_time' && connected && work.state === 'settled_waiting' && !execution.cancellationRequested) {
       if (Date.now() >= Date.parse(execution.nextCheckAt) && !execution.cancellationRequested) {
         journal.queue({ key: `time-ready:${digest([execution.id, execution.revision])}`, action: 'execution.check_time',
           payload: { id: execution.id, expectedRevision: execution.revision } });
         await journal.flush(api);
       }
-      continue;
+      return;
     }
     if (execution.state === 'waiting_children' && connected && work.state === 'settled_waiting' && !execution.cancellationRequested) {
       const children = await Promise.all(execution.childExecutionIds.map(id => api('GET', `/v1/executions/${encodeURIComponent(id)}`)));
@@ -68,7 +89,7 @@ export async function tickNode(journal, api, resolveBinding) {
           await journal.flush(api);
         }
       }
-      continue;
+      return;
     }
     const recoveringAdmission = work.state === 'admitting' && work.attempt && journal.receipt(`admit:${work.attempt}`);
     if (recoveringAdmission?.state === 'conflict' && recoveringAdmission.error === 'stale_binding' && !work.invocation && connected) {
@@ -83,7 +104,7 @@ export async function tickNode(journal, api, resolveBinding) {
         journal.db.prepare('UPDATE outbox SET state=?,data=? WHERE key=?').run('superseded', JSON.stringify(superseded), key);
         journal.save({ ...work, execution: fresh, state: 'pending', bindingId: null, nativeConversationId: null, attempt: null, recovery: null });
       });
-      continue;
+      return;
     }
     if (recoveringAdmission?.state === 'recorded') {
       execution = execution.revision > recoveringAdmission.receipt.revision ? execution : recoveringAdmission.receipt;
@@ -93,58 +114,66 @@ export async function tickNode(journal, api, resolveBinding) {
         ...(work.interaction ? { interaction: null } : {}) });
     }
     if (['completed', 'cancelled', 'failed', 'rejected', 'in_review'].includes(execution.state) || work.state === 'settled') {
-      if (['completed', 'cancelled', 'failed', 'rejected'].includes(execution.state) &&
+      if (work.state === 'admitted' && !work.invocation && execution.state === 'cancelled' && execution.settlement?.evidence === noPromptIntent)
+        journal.save({ ...work, state: 'settled' });
+      else if (['completed', 'cancelled', 'failed', 'rejected'].includes(execution.state) &&
         !['settled', 'native_finished', 'settled_waiting', 'terminal_unresolved'].includes(work.state))
         journal.save({ ...work, state: 'terminal_unresolved', terminalProjection: { state: execution.state, revision: execution.revision,
           previousLocalState: work.state, nativeSettlementClaimed: false, promptReplayAllowed: false, at: now() } });
-      continue;
+      return;
     }
+    // An admitted but uninvoked run can settle without probing its native chat.
+    // Keep the reservation until the backend settlement is projected by poll.
+    if (work.state === 'admitted' && !work.invocation && execution.cancellationRequested) {
+      await settleUnstartedCancellation(journal, api, work, connected);
+      return;
+    }
+    if ((work.state === 'conflict' && work.error === snapshotIncomplete) ||
+      (!execution.cancellationRequested && snapshotBackedOff(journal, `execution:${work.id}`, Date.now(), snapshotScope))) return;
     const binding = await resolveBinding(execution.targetAgentId, work.bindingId ? work : undefined);
-    if (!binding) continue;
+    if (!binding) return;
+    snapshotScope = binding.id;
+    if (!execution.cancellationRequested && snapshotBackedOff(journal, `execution:${work.id}`, Date.now(), snapshotScope)) return;
     work = await reconcileInteractiveWork(journal, binding, work);
     if (!work.interaction) work = await reconcileObservationConflict(journal, binding, work);
     const exactConversation = binding.identity?.sessionId ?? binding.conversationId ?? null;
     if (work.nativeConversationId && work.nativeConversationId !== exactConversation) {
-      journal.save({ ...work, state: 'conflict', error: 'native_conversation_replaced' }); continue;
+      journal.save({ ...work, state: 'conflict', error: 'native_conversation_replaced' }); return;
     }
     if (execution.targetConversationId && execution.targetConversationId !== binding.identity?.sessionId &&
       execution.targetConversationId !== binding.conversationId) {
-      journal.save({ ...work, state: 'conflict', error: 'target_conversation_replaced' }); continue;
+      journal.save({ ...work, state: 'conflict', error: 'target_conversation_replaced' }); return;
     }
     if (execution.cancellationRequested && (!work.invocation || work.state === 'settled_waiting')) {
-      if (connected) {
-        journal.queue({ key: `cancel-unstarted:${digest([execution.id, execution.revision])}`, action: 'execution.settle',
-          payload: { id: execution.id, expectedRevision: execution.revision, outcome: 'cancelled',
-            evidence: work.invocation ? 'Previous native turn settled before cancellation; no continuation admitted' : 'No native prompt intent exists for this execution' } });
-        await journal.flush(api);
-      }
-      continue;
+      await settleUnstartedCancellation(journal, api, work, connected);
+      return;
     }
     const attempt = digest([execution.id, execution.continuationId ?? 'initial',
       ...(binding.receiverGeneration && execution.state === 'requested' ? [binding.id] : [])]);
     const admissionKey = `admit:${attempt}`;
     if (['requested', 'continuation_ready'].includes(execution.state)) {
-      if (!connected) continue;
-      if (journal.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state IN ('pending','conflict')").get().n >= journal.maxPending) continue;
+      if (!connected) return;
+      if (journal.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state IN ('pending','conflict')").get().n >= journal.maxPending) return;
       if (work.invocation && work.attempt !== attempt && work.state !== 'settled_waiting') {
-        if (work.state === 'conflict') continue;
+        if (work.state === 'conflict') return;
         const observation = binding.observe(await binding.native.snapshot(), work.invocation);
         journal.save({ ...work, observation, state: observation.state === 'finished' && observation.outcome === 'succeeded' ? 'settled_waiting' :
           observation.state === 'conflict' || observation.state === 'finished' ? 'conflict' : work.state });
-        continue;
+        return;
       }
-      if (execution.cancellationRequested) continue;
+      if (execution.cancellationRequested) return;
       if (work.bindingId && work.bindingId !== binding.id) {
         journal.save({ ...work, state: 'conflict', error: 'binding_replaced' });
-        continue;
+        return;
       }
       const snapshot = await binding.native.snapshot();
       if (journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-        .some(row => JSON.parse(row.data).bindingId === binding.id)) continue;
-      if (!snapshot.idle || snapshot.inbox?.length || journal.workForTick().some(other =>
-        other.id !== work.id && other.bindingId === binding.id &&
-        !['completed', 'cancelled', 'rejected', 'failed', 'in_review'].includes(other.execution.state) &&
-        ['intent', 'observing', 'uncertain', 'conflict', 'admitted', 'native_finished'].includes(other.state))) continue;
+        .some(row => JSON.parse(row.data).bindingId === binding.id)) return;
+      // A backend-accepted run holds the exclusive reservation even
+      // without a prompt. /work/current and reconcileInteractiveWork require
+      // one owner. Keep siblings gated until that run settles or is cancelled.
+      if (!snapshot.idle || snapshot.inbox?.length || journal.openWorkForBinding(binding.id).some(other =>
+        other.id !== work.id && reservesBinding(other))) return;
       const runId = `run_${attempt}`;
       journal.archive(work);
       work = journal.transaction(() => {
@@ -156,27 +185,27 @@ export async function tickNode(journal, api, resolveBinding) {
           ...(execution.state === 'requested' ? { bindingId: binding.id } : {}) } });
       await journal.flush(api);
       const receipt = journal.receipt(admissionKey);
-      if (receipt?.state !== 'recorded') continue;
+      if (receipt?.state !== 'recorded') return;
       execution = receipt.receipt;
       const answer = execution.answerQuestionId ? (await api('GET', `/v1/questions/${encodeURIComponent(execution.answerQuestionId)}`)).answer : null;
       const children = execution.childContinuationId ? await Promise.all(execution.childExecutionIds.map(id => api('GET', `/v1/executions/${encodeURIComponent(id)}`))) : [];
       work = journal.save({ ...work, execution, answer, children, state: 'admitted', invocation: null, observation: null, interruption: null, staged: null,
         ...(work.interaction ? { interaction: null } : {}) });
     }
-    if (!['accepted', 'waiting', 'waiting_children', 'waiting_time', 'monitor_review', 'monitor_blocked'].includes(execution.state) || work.state === 'conflict') continue;
-    if (work.bindingId !== binding.id) continue;
+    if (!['accepted', 'waiting', 'waiting_children', 'waiting_time', 'monitor_review', 'monitor_blocked'].includes(execution.state) || work.state === 'conflict') return;
+    if (work.bindingId !== binding.id) return;
     if (!work.invocation) {
-      if (!connected || execution.cancellationRequested || execution.state !== 'accepted') continue;
+      if (!connected || execution.cancellationRequested || execution.state !== 'accepted') return;
       const fresh = await api('GET', `/v1/executions/${encodeURIComponent(execution.id)}`);
       requireValue(fresh.targetNodeId === journal.nodeId && fresh.targetAgentId === execution.targetAgentId &&
         fresh.runId === execution.runId && fresh.bindingId === binding.id, 'execution_identity_changed', 'Backend admission identity changed');
       work = journal.save({ ...work, execution: fresh });
       execution = fresh;
-      if (execution.cancellationRequested || execution.state !== 'accepted') continue;
+      if (execution.cancellationRequested || execution.state !== 'accepted') return;
       const task = await api('GET', `/v1/tasks/${encodeURIComponent(execution.taskId)}`);
-      if (['done', 'cancelled'].includes(task.status)) continue;
+      if (['done', 'cancelled'].includes(task.status)) return;
       const snapshot = await binding.native.snapshot();
-      if (!snapshot.idle || snapshot.inbox?.length) continue;
+      if (!snapshot.idle || snapshot.inbox?.length) return;
       const invocation = { runId: execution.runId, messageId: `msg_${digest([execution.id, execution.runId])}`, priorMessageIds: snapshot.messages.map(message => message.id),
         ...(binding.prepareInvocation?.(snapshot) ?? {}),
         ...(binding.interactive && !binding.headlessSetupId && !execution.monitor ? { interactive: true,
@@ -191,9 +220,9 @@ export async function tickNode(journal, api, resolveBinding) {
           (execution.monitor ? `This is a bounded standing monitor through ${execution.monitor.endsAt}. Submit one check result; Relay retains this task and schedules the next interval. Do not run a continuous polling model turn.\n` : '') +
           (binding.workerInstructions?.(execution) ?? ''), createdAt: now() };
       work = journal.save({ ...work, state: 'intent', invocation });
-      if (abandonedWork(journal.work(work.id))) continue;
+      if (abandonedWork(journal.work(work.id))) return;
       try { await binding.native.send(invocation); }
-      catch (error) { journal.save({ ...work, state: 'uncertain', error: error.code ?? 'native_delivery_uncertain' }); continue; }
+      catch (error) { journal.save({ ...work, state: 'uncertain', error: error.code ?? 'native_delivery_uncertain' }); return; }
       work = journal.save({ ...journal.work(work.id), state: 'observing' });
     }
     if (execution.cancellationRequested && work.invocation && binding.interrupt && !work.interruption && work.state !== 'conflict') {
@@ -208,18 +237,18 @@ export async function tickNode(journal, api, resolveBinding) {
       work.observation : binding.observe(await binding.native.snapshot(), work.invocation);
     if (observation.state !== 'finished') {
       journal.save({ ...journal.work(work.id), observation, state: observation.state === 'conflict' ? 'conflict' : work.state });
-      continue;
+      return;
     }
     // Native completion alone is not a submitted result. Persist its evidence and
     // await scoped worker submission/question protocol before backend completion.
     work = journal.save({ ...journal.work(work.id), observation, state: ['waiting', 'waiting_children', 'waiting_time', 'monitor_review', 'monitor_blocked'].includes(execution.state) ? 'settled_waiting' : 'native_finished' });
     if (execution.cancellationRequested || observation.outcome !== 'succeeded') {
-      if (work.monitorExpiredLocally && !connected) continue;
+      if (work.monitorExpiredLocally && !connected) return;
       journal.queue({ key: `settle:${digest([execution.id, execution.runId])}`, action: 'execution.settle', payload: {
         id: execution.id, expectedRevision: execution.revision, outcome: execution.cancellationRequested ? 'cancelled' : 'failed',
         evidence: `Exact native terminal ${observation.messageId}, outcome ${observation.outcome}`,
       } }, { inputRevision: execution.cancellationRequested ? undefined : work.interaction?.revision });
-      continue;
+      return;
     }
     if (execution.state === 'accepted' && execution.collaboration && (!work.staged || work.staged.kind === 'result') && connected) {
       const peers = await peerExecutions(api, execution.id, execution.runId);
@@ -231,7 +260,7 @@ export async function tickNode(journal, api, resolveBinding) {
           childExecutionIds: peers.map(peer => peer.id) } }, { inputRevision: work.interaction?.revision });
         journal.save({ ...work, state: 'settled_waiting', staged: null,
           ...(work.staged ? { provisionalOutcomes: [...(work.provisionalOutcomes ?? []), { ...work.staged, reason: 'peer_results_pending', at: now() }] } : {}) });
-        continue;
+        return;
       }
     }
     if (execution.parentExecutionId && execution.state === 'accepted' && !work.staged) {
@@ -239,7 +268,7 @@ export async function tickNode(journal, api, resolveBinding) {
         id: execution.id, expectedRevision: execution.revision, outcome: 'failed',
         evidence: `Native peer turn ${observation.messageId} finished successfully without a result or clarification submission`,
       } }, { inputRevision: work.interaction?.revision });
-      continue;
+      return;
     }
     if (work.staged && observation.outcome === 'succeeded' && execution.state === 'accepted') {
       if (work.staged.kind === 'result') submitNodeResult(journal, execution.id, work.staged.payload);
@@ -267,12 +296,23 @@ export async function tickNode(journal, api, resolveBinding) {
         journal.save({ ...work, state: 'settled_waiting' });
       }
     }
-    } catch (error) {
-      if (!['native_identity_mismatch', 'native_project_identity_changed', 'receiver_replaced'].includes(error.code)) throw error;
-      // A missing historical chat blocks that attempt, not every other agent on
-      // the node. Keep its invocation and uncertainty evidence intact.
-      journal.save({ ...journal.work(work.id), recovery: { state: 'blocked', reason: error.code ?? 'native_or_backend_unavailable', at: now() } });
+  } catch (error) {
+    if (error.code === snapshotIncomplete) {
+      const current = journal.work(work.id);
+      if (abandonedWork(current)) return;
+      if (work.invocation) saveIncompleteSnapshot(journal, work);
+      else {
+        // Backoff only defers the native probe. A pending request has no
+        // reservation; an admitted, accepted run holds exclusive ownership
+        // of its binding until settlement, even before its first prompt.
+        deferSnapshot(journal, `execution:${work.id}`, Date.now(), snapshotScope);
+      }
+      return;
     }
+    if (!['native_identity_mismatch', 'native_project_identity_changed', 'receiver_replaced'].includes(error.code)) throw error;
+    // A missing historical chat blocks that attempt, not every other agent on
+    // the node. Keep its invocation and uncertainty evidence intact.
+    journal.save({ ...journal.work(work.id), recovery: { state: 'blocked', reason: error.code ?? 'native_or_backend_unavailable', at: now() } });
   }
 }
 

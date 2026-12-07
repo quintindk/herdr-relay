@@ -1,10 +1,21 @@
 import { workerConnection } from './worker-context.mjs';
 import { call } from '../../src/client.mjs';
 import { stripVTControlCharacters } from 'node:util';
+import { withSpan } from '../../src/telemetry.mjs';
+import { withPluginOperation } from './operation-telemetry.mjs';
 
-export async function readAttachmentStatus(ctx, { sessionId }, { connection = workerConnection, request = call } = {}) {
+export async function readAttachmentStatus(ctx, { sessionId }, dependencies) {
+  return withSpan('attachment.read_status', {}, async span => {
+    const status = await readStatus(ctx, sessionId, dependencies, span);
+    if (span.isRecording()) span.setAttribute('state', status.state);
+    return status;
+  });
+}
+
+async function readStatus(ctx, sessionId, { connection = workerConnection, request = call } = {}, span) {
   const session = await ctx.session.get({ sessionID: sessionId });
   if (session.id !== sessionId || session.location?.directory !== ctx.location.directory) throw Error('Attachment status belongs to another workspace');
+  if (span.isRecording()) span.setAttribute('session.id', session.id);
   const base = { sessionId, state: 'not_attached', agentName: null, agentId: null, generation: null, obligations: 0 };
   let worker;
   try { worker = connection(ctx.options, sessionId); }
@@ -40,12 +51,17 @@ export function watchAttachmentStatus({ selectedSession, load, update, subscribe
     if (closed || busy || !selectedSession()) return;
     const session = selectedSession(), revision = generation;
     busy = true;
-    try {
-      const status = await load(session);
-      if (status.sessionId !== session) throw Error('Attachment status belongs to another chat');
-      if (!closed && revision === generation && selectedSession() === session && status.sessionId === session) emit(status);
-    } catch { if (!closed && revision === generation && selectedSession() === session) emit({ sessionId: session, state: 'unavailable' }); }
-    finally { busy = false; }
+    return withPluginOperation('tui.attachment_poll', {}, async fail => {
+      try {
+        const status = await load(session);
+        if (status.sessionId !== session) throw Error('Attachment status belongs to another chat');
+        if (fail && status.state === 'unavailable') fail();
+        if (!closed && revision === generation && selectedSession() === session && status.sessionId === session) emit(status);
+      } catch {
+        fail?.();
+        if (!closed && revision === generation && selectedSession() === session) emit({ sessionId: session, state: 'unavailable' });
+      } finally { busy = false; }
+    });
   };
   reset();
   const timer = interval(() => { void tick(); }, 2000); timer.unref?.(); void tick();

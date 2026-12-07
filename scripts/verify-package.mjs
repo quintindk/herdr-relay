@@ -28,6 +28,7 @@ const staging = join(root, 'staging'); mkdirSync(staging);
 const [packed] = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', staging], { encoding: 'utf8' }));
 assert.ok(!packed.files.some(f => /(^|\/)(\.env|owner\.json|node_modules|\.firecrawl|\.git)(\/|$)/.test(f.path)), 'Package contains private or development files');
 assert.ok(!packed.files.some(f => /^packages\/opencode-relay\/smoke[^/]*\.mjs$/.test(f.path)), 'Checkout-only OpenCode smoke fixtures must not ship');
+assert.ok(!packed.files.some(f => f.path === 'scripts/benchmark-baseline.mjs'), 'Checkout-only benchmark fixtures must not ship');
 for (const path of ['src/node-interactive.mjs', 'src/interactive-contract.mjs', 'scripts/install-native-backend.mjs',
   'scripts/install-native-node.mjs', 'src/native-admin-cli.mjs', 'src/native-onboarding.mjs',
   'src/agent-messages.mjs', 'src/node-messages.mjs', 'src/native-headless.mjs', 'src/native-agent-relocation.mjs', 'src/skill-install.mjs',
@@ -50,12 +51,15 @@ for (const path of ['src/node-interactive.mjs', 'src/interactive-contract.mjs', 
    'src/interactive-capacity.mjs', 'src/interactive-repair.mjs', 'src/node-interactive-recovery.mjs', 'src/interactive-scope-schema.mjs',
   'src/native-worker-api.mjs', 'src/native-observation-recovery.mjs', 'src/interactive-dispatch-reconciliation.mjs',
    'packages/opencode-relay/native-input.mjs', 'src/native-interaction.mjs', 'src/headless-contract.mjs',
+   'src/native-snapshot-recovery.mjs', 'src/node-heartbeat.mjs',
    'src/node-headless-contract.mjs', 'src/headless-task-schema.mjs', 'src/publication-outcomes.mjs',
    'src/node-recovery.mjs', 'src/node-recovery-cli.mjs', 'src/run-result-notifications.mjs',
    'src/agent-lifecycle.mjs', 'src/native-board-lifecycle.mjs', 'src/lifecycle-panels.mjs',
     'src/node-run-result-messages.mjs', 'src/node-run-result-deliveries.mjs', 'src/run-result-notifications-panel.mjs',
      'packages/opencode-relay/run-result-notice.mjs', 'src/board-text.mjs', 'src/board-row-layout.mjs', 'src/board-detail-layout.mjs',
-     'scripts/install-herdr-shortcut.py', 'scripts/toggle-board.py', 'scripts/native-board-launch.mjs']) assert.ok(packed.files.some(f => f.path === path), `Missing runtime file: ${path}`);
+     'src/telemetry.mjs', 'src/telemetry-local.mjs', 'src/telemetry-sqlite.mjs', 'src/telemetry-policy.mjs', 'src/telemetry-otlp.mjs',
+     'scripts/install-herdr-shortcut.py', 'scripts/toggle-board.py', 'scripts/native-board-launch.mjs', 'scripts/telemetry-report.mjs'])
+  assert.ok(packed.files.some(f => f.path === path), `Missing runtime file: ${path}`);
 assert.ok(!packed.files.some(file => ['paperclip-final.json', 'paperclip-final-plan.json'].includes(file.path)), 'Private migration exports must never ship');
 assert.ok(!packed.files.some(file => /^(?:evaluation\/|services\/litellm\/|\.litellm\/|docs\/model-gateway\.md$|docs\/(?:archive|evidence)\/)|(?:^|\/)(?:paperclip[^/]*|adapter|service|provider-selection|provider-journal)\.mjs$/.test(file.path)),
   'Retired integrations or development journals must not ship');

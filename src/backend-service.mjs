@@ -1,6 +1,5 @@
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { pipeline } from 'node:stream/promises';
 import { BackendStore, backendProtocol } from './backend-store.mjs';
 import { RelayError, requireValue } from './protocol.mjs';
 import { interactiveAuthority } from './interactive-contract.mjs';
@@ -14,9 +13,11 @@ import { resolveTaskIdentity } from './task-identity.mjs';
 import { issueGrantApprovalSession, nodeGrantPolicy } from './grants.mjs';
 import { interactiveRepairPreview } from './interactive-repair.mjs';
 import { agentDeletionPreview } from './agent-lifecycle.mjs';
-import { runResultDeliveryView } from './run-result-notifications.mjs';
+import { runResultDeliveryView, runResultDeliveryViews } from './run-result-notifications.mjs';
 import { authoriseAttachmentRead, authoriseBlobUpload, validateAttachmentSize } from './task-attachments.mjs';
-import { decodeAttachmentReceiptKey } from './attachment-transport.mjs';
+import { decodeAttachmentReceiptKey, pipeAttachmentDownload } from './attachment-transport.mjs';
+import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseBackendRoute, recordHttpServerMetric, SPAN_KIND,
+  telemetryEnabled, withSpan, withSpanSync } from './telemetry.mjs';
 
 const equal = (a, b) => {
   const x = Buffer.from(a ?? ''), y = Buffer.from(b ?? '');
@@ -24,15 +25,25 @@ const equal = (a, b) => {
 };
 
 export async function startBackend({ database, userId = 'owner', port = 0, ingressKeys = [], maintenanceFile, blobDirectory }) {
+  const collect = telemetryEnabled();
+  if (collect) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   const store = new BackendStore(database, { userId, blobDirectory });
-  const server = createServer(async (req, res) => {
+  const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
+    let requestBytes = 0, responseBytes = 0, commandAction, errorCode, failed = false;
+    const endJson = value => {
+      const payload = JSON.stringify(value);
+      if (collect && payload !== undefined) responseBytes = Buffer.byteLength(payload);
+      res.end(payload);
+    };
     try {
-      const url = new URL(req.url, 'http://relay');
+      if (urlError) throw urlError;
       const blobUpload = req.method === 'PUT' && /^\/v1\/blobs\/[^/]+$/.test(url.pathname);
       req.setTimeout(blobUpload ? 30000 : 15000);
-      if (ingressKeys.length) requireValue(ingressKeys.some(key => equal(req.headers['x-api-key'], key)),
-        'unauthorised', 'Valid ingress key required', 401);
-      const actor = store.authenticate(req.headers.authorization?.replace(/^Bearer /, '') ?? '');
+      const actor = withSpanSync('auth.authenticate', {}, () => {
+        if (ingressKeys.length) requireValue(ingressKeys.some(key => equal(req.headers['x-api-key'], key)),
+          'unauthorised', 'Valid ingress key required', 401);
+        return store.authenticate(req.headers.authorization?.replace(/^Bearer /, '') ?? '');
+      });
       if (actor.scope?.kind === 'grant_approval') requireValue(req.method === 'GET' && url.pathname === '/v1/info' || req.method === 'POST' && url.pathname === '/v1/commands',
         'forbidden', 'Human Grants sessions are limited to grant decisions', 403);
       const maintenance = Boolean(maintenanceFile && existsSync(maintenanceFile));
@@ -108,7 +119,12 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
         const length = req.headers['content-length'];
         requireValue(length === undefined || /^\d+$/.test(length), 'invalid_attachment', 'Content-Length must be a non-negative integer');
         const expectedSize = length === undefined ? undefined : validateAttachmentSize(Number(length));
-        result = await store.blobs.putStream(url.pathname.split('/')[3], req, { expectedSize });
+        result = await withSpan('blob.put', {}, async blobSpan => {
+          try {
+            return await store.blobs.putStream(url.pathname.split('/')[3], req, { expectedSize,
+              ...(collect && { onChunk: size => { requestBytes += size; } }) });
+          } finally { blobSpan.setAttribute('request_bytes', requestBytes); }
+        });
       }
       else if (req.method === 'GET' && /^\/v1\/tasks\/[^/]+\/attachments\/[^/]+\/content$/.test(url.pathname)) {
         authoriseAttachmentRead(store, actor);
@@ -117,16 +133,20 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
         const attachment = store.get('task_attachment', decodeURIComponent(id));
         requireValue(attachment.taskId === decodeURIComponent(taskId), 'not_found', 'Unknown task attachment', 404);
         requireValue(attachment.state === 'active', 'attachment_detached', 'Attachment was detached and its content is no longer available', 410);
-        const { stream, size } = store.blobs.openReadStream(attachment.sha256);
-        if (size !== attachment.size) {
-          stream.destroy();
-          throw new RelayError('blob_size_mismatch', 'Blob size does not match the attachment size', 500);
-        }
-        const filename = attachment.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size),
-          'X-Content-SHA256': attachment.sha256, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
-          'Content-Disposition': `attachment; filename="${filename}"` });
-        await pipeline(stream, res);
+        await withSpan('blob.read', {}, async blobSpan => {
+          const { stream, size } = store.blobs.openReadStream(attachment.sha256);
+          if (size !== attachment.size) {
+            stream.destroy();
+            throw new RelayError('blob_size_mismatch', 'Blob size does not match the attachment size', 500);
+          }
+          const filename = attachment.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size),
+            'X-Content-SHA256': attachment.sha256, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
+            'Content-Disposition': `attachment; filename="${filename}"` });
+          try { await pipeAttachmentDownload(stream, res, collect ? bytes => { responseBytes += bytes; } : undefined); }
+          catch (error) { failed = true; throw error; }
+          finally { blobSpan.setAttribute('response_bytes', responseBytes); }
+        });
         return;
       }
       else if (req.method === 'GET' && /^\/v1\/(task|task_attachment|task_reference_grant|review_grant|grant_request|grant_decision|execution|question|agent|node|comment|schedule|occurrence|notification|monitor_result|artifact|provision_grant|provision_request|headless_grant|headless_setup)s(?:\/[^/]+)?$/.test(url.pathname)) {
@@ -145,15 +165,19 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
           status: url.searchParams.get('status') ?? undefined, limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
         });
         if (['occurrence', 'notification'].includes(kind)) result = id ? runResultDeliveryView(store, result)
-          : { ...result, items: result.items.map(item => runResultDeliveryView(store, item)) };
+          : { ...result, items: runResultDeliveryViews(store, result.items) };
       } else if (req.method === 'POST' && ['/v1/commands', '/v1/interactive-repair-preview', '/v1/grants/ui-session', '/v1/node-credentials', '/v1/node-credentials/rotate', '/v1/node-bootstrap', '/v1/headless/read', '/v1/run-result-messages/take'].includes(url.pathname)) {
-        let size = 0;
-        const chunks = [];
-        for await (const chunk of req) {
-          size += chunk.length;
-          requireValue(size <= 128 * 1024, 'request_too_large', 'Request exceeds limit', 413);
-          chunks.push(chunk);
-        }
+        const chunks = await withSpan('http.body_read', {}, async bodySpan => {
+          const chunks = [];
+          try {
+            for await (const chunk of req) {
+              requestBytes += chunk.length;
+              requireValue(requestBytes <= 128 * 1024, 'request_too_large', 'Request exceeds limit', 413);
+              chunks.push(chunk);
+            }
+            return chunks;
+          } finally { bodySpan.setAttribute('request_bytes', requestBytes); }
+        });
         let body;
         try { body = JSON.parse(Buffer.concat(chunks).toString()); }
         catch { throw new RelayError('invalid_json', 'JSON body required', 400); }
@@ -186,17 +210,40 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
         }
         else {
           requireValue(body && Object.keys(body).every(key => ['key', 'action', 'payload'].includes(key)), 'invalid_request', 'Unsupported command fields');
+          if (typeof body.action === 'string') {
+            commandAction = body.action;
+            span.setAttribute('relay.command_action', commandAction);
+          }
           result = store.command(actor, body);
         }
       } else throw new RelayError('not_found', 'Unknown backend route', 404);
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(result));
+      endJson(result);
     } catch (error) {
+      errorCode = error.code ?? (failed ? 'stream_interrupted' : 'internal_error');
+      if (failed) span.recordException(error);
       if (res.destroyed || res.headersSent) return;
       res.writeHead(error instanceof RelayError ? error.status : 500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
         ...(req.method === 'PUT' && !req.complete ? { Connection: 'close' } : {}) });
-      res.end(JSON.stringify({ code: error.code ?? 'internal_error', message: error instanceof RelayError ? error.message : 'Backend request failed' }));
+      endJson({ code: errorCode, message: error instanceof RelayError ? error.message : 'Backend request failed' });
+    } finally {
+      const status = res.headersSent ? res.statusCode : undefined, durationMs = performance.now() - started;
+      span.setAttributes({ 'http.response.status_code': status, 'http.response.body.size': responseBytes,
+        'http.request.body.size': requestBytes, 'error.code': errorCode });
+      if (failed || status >= 500 || (!status && errorCode)) span.setStatus({ code: 2 });
+      recordHttpServerMetric({ method, route, commandAction, status, errorCode, failed,
+        durationMs, requestBytes, responseBytes });
+      if (status >= 500) logTelemetry('error', 'backend.request_failed', { route, method, status, error_code: errorCode, duration_ms: durationMs });
     }
+  };
+  const server = createServer((req, res) => {
+    const started = performance.now();
+    let url, urlError;
+    try { url = new URL(req.url, 'http://relay'); } catch (error) { urlError = error; }
+    const method = req.method, route = normaliseBackendRoute(method, url?.pathname);
+    return withSpan(httpSpanName(method, route, 'server'), { kind: SPAN_KIND.SERVER,
+      parentContext: extractContext(req.headers), attributes: { 'http.request.method': method, 'http.route': route } },
+      span => handleRequest(req, res, { started, url, urlError, method, route }, span));
   });
   server.requestTimeout = 120000;
   server.headersTimeout = 10000;

@@ -1,7 +1,16 @@
 import { writeFileSync, renameSync, linkSync, unlinkSync, existsSync, openSync, fsyncSync, closeSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { digest, requireValue } from './protocol.mjs';
+import { digest, RelayError, requireValue } from './protocol.mjs';
+
+export function readPrivateConfig(path) {
+  const contents = readFileSync(path, 'utf8');
+  try { return JSON.parse(contents); }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new RelayError('invalid_config', 'Invalid private configuration JSON');
+  }
+}
 
 export function readPrivateJson(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')); }

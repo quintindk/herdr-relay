@@ -4,17 +4,25 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requireValue } from '../../src/protocol.mjs';
-import { nativeCliInvocation, executionCliInvocation, readOnlyCliInvocation } from '../../src/native-cli-surface.mjs';
+import { nativeAdministrationGroups, nativeCliCollections, nativeCliInvocation, executionCliInvocation, readOnlyCliInvocation } from '../../src/native-cli-surface.mjs';
 import { humanSource } from './human-proposals.mjs';
 import { workerConnection, workerContextPath } from './worker-context.mjs';
 import { supportingInput, humanInput, agentSelectionInput, modelSelectionInput } from './native-input.mjs';
 import { call } from '../../src/client.mjs';
+import { injectEnv, SPAN_KIND, telemetryEnabled, withSpan } from '../../src/telemetry.mjs';
+import { withPluginOperation } from './operation-telemetry.mjs';
 
 const execute = promisify(execFile);
 const cli = fileURLToPath(new URL('../../src/cli.mjs', import.meta.url));
 const sensitive = /^(?:token|password|secret|clientSecret|apiKey|authorization|accessToken|refreshToken|operatorToken|nodeToken)$/i;
 const placeholderOptions = Object.freeze({ '{operator}': '--context', '{worker}': '--context',
   '{node-config}': '--config', '{payload}': '--file', '{session}': '--session' });
+// Telemetry labels only. The CLI remains the authority on accepted operations.
+const cliRoots = new Set([...nativeAdministrationGroups, 'native', 'tui', 'upgrade', 'release', '--help', '--version']);
+const cliActions = new Set([...nativeAdministrationGroups, ...Object.keys(nativeCliCollections), 'inbox', 'board', 'work', 'command',
+  'status', 'install', 'run', 'init', 'backup', 'compact', 'inventory', 'bootstrap', 'join', 'ensure', 'recover',
+  'configure-interactive', 'upgrade', 'shortcut', 'uninstall', 'plan', 'apply', 'rollback', '--help']);
+const cliLabel = (known, value) => value == null ? 'unknown' : known.has(value) ? value : 'other';
 
 function redact(value) {
   if (Array.isArray(value)) return value.map(redact);
@@ -29,7 +37,15 @@ export function cliBridgeOutput(text) {
 
 // Invoke the installed CLI itself. There is deliberately no second command or
 // mutation implementation, and no per-operation bridge allowlist to drift.
-export async function runRelayCli({ args, directory, sessionId, operatorContextFile, workerContextFile, nodeConfigFile, stateDirectory, executionSource, agentReadSource, payload, timeout = 120000, signal }, { run = execute } = {}) {
+export async function runRelayCli(input, dependencies) {
+  if (!telemetryEnabled()) return runCli(input, dependencies);
+  const args = Array.isArray(input?.args) ? input.args : [];
+  return withPluginOperation('relay.cli_bridge', { kind: SPAN_KIND.CLIENT, attributes: {
+    'cli.command': cliLabel(cliRoots, args[0]), 'cli.action': cliLabel(cliActions, args[1]),
+  } }, fail => runCli(input, dependencies, fail));
+}
+
+async function runCli({ args, directory, sessionId, operatorContextFile, workerContextFile, nodeConfigFile, stateDirectory, executionSource, agentReadSource, payload, timeout = 120000, signal }, { run = execute } = {}, fail) {
   requireValue(Array.isArray(args) && args.length > 0 && args.every(arg => typeof arg === 'string' && !arg.includes('\0')),
     'invalid_request', 'CLI arguments must be an array of strings, not a shell command');
   requireValue(nativeCliInvocation(args),
@@ -83,15 +99,17 @@ export async function runRelayCli({ args, directory, sessionId, operatorContextF
   try {
     // Inside the packaged OpenCode host, process.execPath is opencode.exe, not
     // node. Match the Relay executable's /usr/bin/env node interpreter instead.
-    result = await run('node', [cli, ...argv], { cwd: directory, timeout, signal, maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, RELAY_CONTEXT: '', RELAY_NATIVE_CONTEXT: executionSource || agentReadSource ? workerContextFile : operatorContextFile ?? '', OPENCODE_SESSION_ID: sessionId ?? '',
+    const env = { ...process.env, RELAY_CONTEXT: '', RELAY_NATIVE_CONTEXT: executionSource || agentReadSource ? workerContextFile : operatorContextFile ?? '', OPENCODE_SESSION_ID: sessionId ?? '',
         RELAY_CLI_READ_ONLY: workerReadOnly ? '1' : '',
         RELAY_CLI_EXECUTION_ID: executionSource?.executionId ?? '', RELAY_CLI_RUN_ID: executionSource?.runId ?? '', RELAY_CLI_SOURCE_ID: executionSource?.id ?? '',
         RELAY_CLI_INPUT_REVISION: executionSource?.inputRevision ?? '', RELAY_CLI_WORKSPACE_DIR: executionSource ? resolve(directory) : '',
-        RELAY_CLI_STATE_DIR: executionSource && stateDirectory ? resolve(stateDirectory) : '' } });
+        RELAY_CLI_STATE_DIR: executionSource && stateDirectory ? resolve(stateDirectory) : '' };
+    result = await run('node', [cli, ...argv], { cwd: directory, timeout, signal, maxBuffer: 4 * 1024 * 1024,
+      env: telemetryEnabled() ? injectEnv(env) : env });
     if (scratch) rmSync(scratch, { recursive: true, force: true });
     return { exitCode: 0, stdout: cliBridgeOutput(result.stdout ?? ''), stderr: cliBridgeOutput(result.stderr ?? ''), effectsUncertain: false, ...readScope };
   } catch (error) {
+    fail?.();
     // A failed/timed-out CLI may have committed effects. Keep its payload for
     // exact-key reconciliation. Never retry or pretend the operation did nothing.
     return { exitCode: typeof error.code === 'number' ? error.code : null, transportError: typeof error.code === 'string' ? error.code : null, signal: error.signal ?? null,
@@ -102,6 +120,10 @@ export async function runRelayCli({ args, directory, sessionId, operatorContextF
 }
 
 export async function interactiveCliSource(ctx, context, connection = workerConnection, request = call, { readOnly = false } = {}) {
+  return withSpan('relay.cli_source', {}, () => resolveInteractiveCliSource(ctx, context, connection, request, readOnly));
+}
+
+async function resolveInteractiveCliSource(ctx, context, connection, request, readOnly) {
   const worker = connection(ctx.options, context.sessionID);
   requireValue(!worker.headlessSetupId, 'interactive_cli_required', 'Headless jobs retain their own granted tools');
   const session = await ctx.session.get({ sessionID: context.sessionID });

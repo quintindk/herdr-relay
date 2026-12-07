@@ -2,6 +2,7 @@ import { onlineRequester } from './run-result-notifications.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest } from './protocol.mjs';
 import { NodeRunResultDeliveries } from './node-run-result-deliveries.mjs';
+import { reservesBinding } from './node-journal.mjs';
 
 // Persist diagnostic intent before a single send. A lost reply permits read-only
 // correlation, never reconstruction/replay of an online-only native message.
@@ -64,8 +65,7 @@ export class NodeRunResultMessages {
         const binding = await resolveBinding(recipient.agentId);
         if (!binding || binding.id !== recipient.bindingId || binding.identity?.sessionId !== recipient.conversationId ||
           binding.receiverGeneration !== recipient.bindingRevision) { await drop('receiver_unavailable_or_replaced'); continue; }
-        if (journal.works().some(work => work.bindingId === binding.id && work.state !== 'administratively_abandoned' &&
-          !['completed', 'cancelled', 'failed', 'rejected', 'in_review'].includes(work.execution.state))) { await waiting('active_execution'); continue; }
+        if (journal.openWorkForBinding(binding.id).some(reservesBinding)) { await waiting('active_execution'); continue; }
         if (journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
           .some(row => JSON.parse(row.data).bindingId === binding.id)) { await waiting('active_notice'); continue; }
         const snapshot = await binding.native.snapshot();

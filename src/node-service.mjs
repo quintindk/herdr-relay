@@ -1,6 +1,5 @@
 import { createServer } from 'node:http';
 import { Transform, finished } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { chmodSync, existsSync, unlinkSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { headlessArtifactOperation, recordHeadlessObservation, probeHeadlessArtifacts } from './headless-artifacts.mjs';
@@ -17,7 +16,10 @@ import { abandonedWork } from './node-journal.mjs';
 import { runResultNotifications } from './run-result-notifications.mjs';
 import { validateOwnerMessage } from './owner-messages.mjs';
 import { MAX_ATTACHMENT_BYTES, validateAttachmentSize, validateSha256 } from './task-attachments.mjs';
-import { attachmentReceiptPath } from './attachment-transport.mjs';
+import { attachmentReceiptPath, pipeAttachmentDownload } from './attachment-transport.mjs';
+import { releaseVersion } from './release-info.mjs';
+import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseNodeRoute, recordHttpServerMetric, SPAN_KIND,
+  telemetryEnabled, withSpan } from './telemetry.mjs';
 
 const preparationRecovery = Object.freeze({
   native_project_identity_changed: 'OpenCode reports a different project ID for this same chat. Preparation stopped before a request was queued. Ask the human to run /relay-attach in this existing chat and confirm the same Relay enrolment. Wait for confirmed attachment, then retry relay_interactive_prepare with the original ID, key and payload, reusing the existing worktree. Do not recreate the agent/worktree, use the backend-admin CLI or borrow credentials.',
@@ -38,16 +40,25 @@ async function preparationModel(worker, getNativeModel) {
 // Worker credentials are exact agent scopes. They confer neither owner backend
 // access nor authority over a different node's execution.
 export async function startNodeService({ journal, socketPath, workers, api, tasks, resolveBinding, getNativeModel, getHeadlessConnections, getHeadlessAccess, getBackendFeatures, maintenance = () => false }) {
+  const collect = telemetryEnabled();
+  if (collect) await initTelemetry({ serviceName: 'herdr-relay-node', serviceVersion: releaseVersion });
   tasks ??= api ? { ...nativeTasksProvider(api), type: 'native' } : null;
   requireValue(!existsSync(socketPath), 'socket_exists', 'Node socket already exists. Verify the old service before removing it');
-  const handle = async (req, res) => {
+  const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
+    let requestBytes = 0, responseBytes = 0, errorCode, failed = false;
+    const endJson = value => {
+      const payload = JSON.stringify(value);
+      if (collect && payload !== undefined) responseBytes = Buffer.byteLength(payload);
+      res.end(payload);
+    };
     try {
       const auth = req.headersDistinct.authorization;
       requireValue(auth?.length === 1, 'unauthorised', 'Single worker credential required', 401);
       const token = auth[0].match(/^Bearer (.+)$/)?.[1] ?? '';
       const worker = workers.find(item => digest(item.token) === digest(token));
       requireValue(worker && token, 'unauthorised', 'Worker credential required', 401);
-      const url = new URL(req.url, 'http://node'), path = url.pathname;
+      if (urlError) throw urlError;
+      const path = url.pathname;
       const continueRequest = () => { if (req.headers.expect?.toLowerCase() === '100-continue') res.writeContinue(); };
       const ownsWork = work => work?.execution.targetAgentId === worker.agentId &&
         (!worker.sessionId || !work.nativeConversationId || work.nativeConversationId === worker.sessionId) &&
@@ -95,7 +106,8 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(p.taskId === work.execution.taskId, 'execution_cli_scope', 'Execution CLI can only download attachments from its assigned task', 403);
         const { stream, sha256, size } = await api.downloadAttachment(p.taskId, p.id, { signal: controller.signal });
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size), 'X-Content-SHA256': sha256, 'Cache-Control': 'no-store' });
-        await pipeline(stream, res);
+        try { await pipeAttachmentDownload(stream, res, collect ? bytes => { responseBytes += bytes; } : undefined); }
+        catch (error) { failed = true; throw error; }
         return;
       }
       if (req.method === 'PUT' && path === '/work/blob') {
@@ -118,11 +130,10 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const controller = clientLifetime();
         const work = await verifyExecutionScope({ executionId, runId, sourceMessageId, inputRevision });
         requireValue(taskId === work.execution.taskId, 'execution_cli_scope', 'Execution CLI can only upload attachments to its assigned task', 403);
-        let bytes = 0;
         const capped = new Transform({ transform(chunk, encoding, callback) {
-          bytes += chunk.length;
-          if (bytes > MAX_ATTACHMENT_BYTES) return callback(new RelayError('blob_too_large', 'Attachment exceeds the size limit', 413));
-          if (bytes > size) return callback(new RelayError('blob_size_mismatch', 'Upload exceeds Content-Length'));
+          requestBytes += chunk.length;
+          if (requestBytes > MAX_ATTACHMENT_BYTES) return callback(new RelayError('blob_too_large', 'Attachment exceeds the size limit', 413));
+          if (requestBytes > size) return callback(new RelayError('blob_size_mismatch', 'Upload exceeds Content-Length'));
           callback(null, chunk);
         } });
         const stopWatching = finished(req, { readable: true, writable: false }, error => {
@@ -136,16 +147,15 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           continueRequest();
           req.pipe(capped);
           const result = await upload;
-          res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result));
+          res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result);
         } finally { stopWatching(); req.unpipe(capped); capped.destroy(); }
         return;
       }
       requireValue(req.method === 'POST', 'invalid_request', 'POST required');
       continueRequest();
-      let size = 0;
       const chunks = [];
       for await (const chunk of req) {
-        size += chunk.length; requireValue(size <= 128 * 1024, 'request_too_large', 'Request too large', 413); chunks.push(chunk);
+        requestBytes += chunk.length; requireValue(requestBytes <= 128 * 1024, 'request_too_large', 'Request too large', 413); chunks.push(chunk);
       }
       let body;
       try { body = JSON.parse(Buffer.concat(chunks).toString()); }
@@ -204,14 +214,14 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           requireValue(previous.command.payload.previewHash === body.previewHash &&
             digest(previous.command.payload.files.map(f => ({ path: f.path, content: f.after }))) === digest(body.files), 'operation_conflict', 'Original instruction request changed');
           await journal.flush(api);
-          res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(journal.receipt(key))); return;
+          res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(key)); return;
         }
         const preview = previewContractUpdate(journal, setup, grant, body.files);
         let result = preview;
         if (request) {
           requireValue(typeof body.key === 'string' && /^[A-Za-z0-9:_.-]{1,100}$/.test(body.key) && body.previewHash === preview.previewHash,
             'stale_contract_preview', 'Stable key and exact preview hash required');
-          requireValue(!journal.works().some(w => !abandonedWork(w) && ownsWork(w) && !['completed', 'cancelled', 'failed', 'rejected'].includes(w.execution.state)),
+          requireValue(!journal.openWorkForAgent(worker.agentId).some(ownsWork),
             'headless_human_context_required', 'Assigned executions cannot authorise instruction updates', 403);
           journal.queue({ key, action: 'headless.contract_request', payload: { id: `contract_${digest([worker.agentId, body.key])}`,
             setupId: setup.id, expectedRevision: setup.revision, grantRevision: grant.revision, fromDigest: preview.fromDigest,
@@ -219,14 +229,14 @@ export async function startNodeService({ journal, socketPath, workers, api, task
             sourceConversationId: worker.sessionId, sourceBindingRevision: worker.bindingRevision } });
           await journal.flush(api); result = journal.receipt(key);
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/native-api') {
         currentReceiver();
         requireValue(api && !worker.headlessSetupId && Object.keys(body).length === 1 && body.request,
           'interactive_cli_required', 'Enrolled interactive read-only CLI scope required', 403);
         const result = await nativeReadApi(api, body.request, worker);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (['/agent/interactive-reconcile-preview', '/agent/interactive-reconcile-apply'].includes(path)) {
         currentReceiver();
@@ -240,7 +250,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           const previous = JSON.parse(applied.value);
           requireValue(previous.previewHash === body.previewHash && previous.sourceMessageId === body.sourceMessageId && previous.executionId === body.executionId,
             'operation_conflict', 'Recovery key changed');
-          res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(previous)); return;
+          res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(previous); return;
         }
         const fresh = await api('GET', `/v1/executions/${encodeURIComponent(work.id)}`);
         requireValue(fresh.state === 'accepted' && !fresh.cancellationRequested && fresh.revision === work.execution.revision && fresh.runId === work.execution.runId,
@@ -259,7 +269,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
             journal.db.prepare('INSERT INTO settings VALUES (?,?)').run(key, JSON.stringify(receipt)); return receipt;
           });
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/headless-access') {
         requireValue(api && worker.headlessSetupId && Object.keys(body).length === 0, 'headless_grant_required', 'Exact headless worker scope required', 403);
@@ -267,12 +277,12 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(result.setup.agentId === worker.agentId && result.setup.sessionId === worker.sessionId, 'headless_scope_mismatch', 'Headless session scope changed', 403);
         const contract = checkContract(result.setup, result.grant);
         const { accessReferences } = await import('../packages/opencode-relay/headless-access.mjs');
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ...accessReferences(result.grant), ...contract })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ ...accessReferences(result.grant), ...contract }); return;
       }
       if (path === '/agent/headless-connections') {
         currentReceiver(); requireValue(Object.keys(body).length === 0 && getHeadlessConnections, 'native_integration_unavailable', 'Existing authenticated OpenCode connection discovery unavailable');
         const result = await getHeadlessConnections(worker);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/headless-grant' || path === '/agent/headless-revoke') {
         currentReceiver();
@@ -289,7 +299,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const command = { key: `agent-headless:${worker.agentId}:${operation}:${body.key}`, action: `agent.headless_${operation}`,
           payload: { agentId: worker.agentId, conversationId: worker.sessionId, bindingRevision: worker.bindingRevision, payload: body.payload } };
         journal.queue(command); await journal.flush(api);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(journal.receipt(command.key))); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(command.key)); return;
       }
       if (['/agent/headless-setup', '/agent/headless-status', '/agent/headless-grants'].includes(path)) {
         currentReceiver(); requireValue(api, 'backend_unavailable', 'Native backend required');
@@ -309,7 +319,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
             runResultNotifications(body.runResultNotifications);
             requireValue((await getBackendFeatures?.())?.runResultNotifications, 'backend_upgrade_required', 'Backend must support run result notifications');
           }
-          requireValue(!journal.works().some(w => !abandonedWork(w) && ownsWork(w) && !['completed', 'cancelled', 'failed', 'rejected', 'in_review'].includes(w.execution.state)),
+          requireValue(!journal.openWorkForAgent(worker.agentId).some(w => ownsWork(w) && w.execution.state !== 'in_review'),
             'headless_human_context_required', 'Scheduled/delegated work cannot reuse human-chat setup authority', 403);
           requireValue(!journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain')").all()
             .some(row => { const notice = JSON.parse(row.data); return notice.kind === 'message' && notice.bindingId === worker.bindingId; }),
@@ -344,12 +354,12 @@ export async function startNodeService({ journal, socketPath, workers, api, task
               schedule.revision === schedule.appliedRevision && installed?.definition.revision === schedule.revision && installed.state === 'active'
               ? installed.nextAt : null, runtime: 'shared-auth-headless', restartRequired: false };
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/interactive-context') {
         requireValue(Object.keys(body).length === 0, 'invalid_request', 'Discussion context takes no overrides');
         const row = journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`interactive-context:${worker.bindingId}`);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(row ? JSON.parse(row.value) : { topic: null })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(row ? JSON.parse(row.value) : { topic: null }); return;
       }
       if (path === '/agent/interactive-grants') {
         requireValue(api && Object.keys(body).length === 0, 'invalid_request', 'Grant discovery takes no overrides');
@@ -359,7 +369,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           const page = await api('GET', `/v1/provision_grants?${new URLSearchParams({ limit: '100', ...(cursor ? { cursor } : {}) })}`);
           items.push(...page.items.filter(g => g.requesterAgentId === worker.agentId)); cursor = page.nextCursor;
         } while (cursor);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ items, complete: true })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ items, complete: true }); return;
       }
       if (path === '/agent/interactive-driver') {
         currentReceiver();
@@ -372,7 +382,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           'native_placement_mismatch', 'Herdr must report the exact calling OpenCode session');
         journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
           .run(`interactive-driver:${worker.agentId}`, JSON.stringify({ agentId: worker.agentId, herdrSocketPath: socket, verifiedAt: new Date().toISOString() }));
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ state: 'registered' })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ state: 'registered' }); return;
       }
       if (path === '/agent/interactive-status') {
         requireValue(api && Object.keys(body).length === 1 && typeof body.id === 'string', 'invalid_request', 'Exact preparation ID required');
@@ -383,14 +393,14 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           if (permission) {
             requireValue(permission.requesterAgentId === worker.agentId, 'forbidden', 'Permission request belongs to another agent', 403);
             if (permission.state !== 'approved') {
-              res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(permission)); return;
+              res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(permission); return;
             }
             if (permission.kind === 'interactive_repair') body.id = permission.provisionRequestId;
           }
         }
         const request = await api('GET', `/v1/provision_requests/${encodeURIComponent(body.id)}`);
         requireValue(request.requesterAgentId === worker.agentId, 'forbidden', 'Only the initiating agent may inspect this request', 403);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(request)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(request); return;
       }
       if (['/agent/interactive-repair-preview', '/agent/interactive-repair-request'].includes(path)) {
         currentReceiver();
@@ -412,14 +422,14 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           journal.queue({ key, action: 'interactive.repair_request', payload: { ...body.payload, ...source } });
           await journal.flush(api); result = journal.receipt(key);
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (['/agent/interactive-prepare', '/agent/interactive-dispatch', '/agent/interactive-cancel'].includes(path)) {
         currentReceiver();
         requireValue(!worker.headlessSetupId, 'interactive_human_context_required', 'Headless jobs cannot use interactive provisioning', 403);
         requireValue(api && Object.keys(body).every(k => ['key', 'payload'].includes(k)) && typeof body.key === 'string' &&
           body.key.trim() && body.key.length <= 100 && body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload), 'invalid_request', 'Immutable key and bounded provisioning payload required');
-        requireValue(path === '/agent/interactive-prepare' || !journal.works().some(w => !abandonedWork(w) && ownsWork(w) && !['completed', 'cancelled', 'failed', 'rejected', 'in_review'].includes(w.execution.state)),
+        requireValue(path === '/agent/interactive-prepare' || !journal.openWorkForAgent(worker.agentId).some(w => ownsWork(w) && w.execution.state !== 'in_review'),
           'interactive_human_context_required', 'Scheduled and delegated executions cannot create agents through the human-chat route', 403);
         const operation = path.slice('/agent/interactive-'.length);
         const allowed = operation === 'prepare' ? ['id', 'grantId', 'nodeId', 'directory', 'agentId', 'name', 'createDirectory', 'instance', 'profile', 'topic', 'permissionScope'] :
@@ -444,7 +454,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           journal.reconcileRefusedDispatch(command, { reason: 'Backend refused this exact dispatch without applying changes. Inspect the saved task, preparation and execution; do not create duplicates.' });
         }
         const item = journal.receipt(key);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(operation === 'dispatch' ? dispatchReceipt(item) : item)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(operation === 'dispatch' ? dispatchReceipt(item) : item); return;
       }
       if (path === '/agent/status') {
         requireValue(Object.keys(body).length === 0, 'invalid_request', 'Status takes no overrides');
@@ -454,17 +464,17 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const node = journal.cached('node').find(entry => entry.entity.id === journal.nodeId)?.entity;
         const works = journal.openWorkForAgent(worker.agentId);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ agentId: worker.agentId, agentName: enrolment ? JSON.parse(enrolment.value).name : null,
+        endJson({ agentId: worker.agentId, agentName: enrolment ? JSON.parse(enrolment.value).name : null,
           nodeId: journal.nodeId, nodeName: node?.name ?? null, sessionId: worker.sessionId, receiver,
           receivingHere: receiver?.state === 'active' && receiver.bindingId === worker.bindingId,
           obligations: works.map(w => ({ id: w.id, state: w.execution.state, localState: w.state, conversationId: w.nativeConversationId,
-            observation: w.observation ?? null, recovery: w.recovery ?? null })) })); return;
+            observation: w.observation ?? null, recovery: w.recovery ?? null })) }); return;
       }
       if (path === '/agent/owner-message') {
         requireValue(!worker.headlessSetupId, 'headless_execution_inactive', 'Headless messages require their exact accepted run', 403);
         currentReceiver();
         const result = await ownerMessage(body);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/message-send') {
         currentReceiver();
@@ -484,7 +494,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           sourceConversationId: worker.sessionId, sourceBindingRevision: worker.bindingRevision,
         } };
         journal.queue(command); await journal.flush(api);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(journal.receipt(command.key))); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(command.key)); return;
       }
       if (path === '/agent/messages' || path === '/agent/message') {
         currentReceiver();
@@ -495,13 +505,13 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const result = inspect ? await api('GET', `/v1/messages/${encodeURIComponent(body.id)}`) :
           await api('GET', `/v1/messages?${new URLSearchParams({ agentId: worker.agentId, ...body })}`);
         if (inspect) requireValue([result.sender.agentId, result.recipient.agentId].includes(worker.agentId), 'forbidden', 'Message belongs to different agents', 403);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/schedules') {
         requireValue(Object.keys(body).length === 0, 'invalid_request', 'Schedule lookup takes no overrides');
         const items = journal.db.prepare('SELECT data FROM schedules ORDER BY id').all().map(row => JSON.parse(row.data))
           .filter(s => s.definition.targetAgentId === worker.agentId && !s.definition.targetConversationId);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ items, complete: true, scope: 'locally_installed_agent_schedules' })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ items, complete: true, scope: 'locally_installed_agent_schedules' }); return;
       }
       if (['/agent/schedule-install', '/agent/schedule-pause', '/agent/schedule-resume', '/agent/schedule-cancel', '/agent/schedule-result-notifications'].includes(path)) {
         currentReceiver();
@@ -525,12 +535,12 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const command = { key: `agent-schedule:${worker.agentId}:${body.key}`, action: `agent.schedule_${operation}`,
           payload: { agentId: worker.agentId, conversationId: worker.sessionId, bindingRevision: worker.bindingRevision, payload } };
         journal.queue(command); await journal.flush(api);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(journal.receipt(command.key))); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(command.key)); return;
       }
       if (path === '/agent/notifications') {
         requireValue(Object.keys(body).length === 0, 'invalid_request', 'No notification scope override supported');
         const items = journal.db.prepare('SELECT data FROM local_notifications ORDER BY id').all().map(row => JSON.parse(row.data));
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ items, complete: true })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ items, complete: true }); return;
       }
       if (['/agent/tasks', '/agent/agents'].includes(path)) {
         requireValue((path.endsWith('tasks') ? tasks : api) && Object.keys(body).every(key => ['cursor', 'limit'].includes(key)), 'invalid_request', 'Only pagination fields are supported');
@@ -544,13 +554,13 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           result = { items: journal.cached(path.endsWith('tasks') ? 'task' : 'agent').slice(0, limit).map(item => ({ ...item.entity, fetchedAt: item.fetchedAt })),
             complete: false, nextCursor: null, stale: true, warnings: ['Backend unavailable. Local event cache is incomplete, bounded and not current.'] };
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/task-identity') {
         requireValue(tasks?.resolveTaskIdentity && body && Object.keys(body).every(key => ['value', 'reference', 'scope'].includes(key)),
           'unsupported_operation', 'Selected Tasks provider must support exact native task identity lookup');
         const result = await tasks.resolveTaskIdentity(body);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (['/agent/task', '/agent/comments', '/agent/relations'].includes(path)) {
         requireValue(tasks && typeof body.taskId === 'string' && body.taskId && Object.keys(body).every(key =>
@@ -560,7 +570,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(typeof tasks[operation] === 'function', 'unsupported_operation', 'Selected Tasks provider does not support this read');
         const { taskId, ...query } = body;
         const result = await tasks[operation](taskId, query);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/work/current') {
         requireValue(typeof worker.sessionId === 'string' && body.sessionId === worker.sessionId && Object.keys(body).length === 1,
@@ -578,9 +588,9 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(current, 'work_ambiguous', matching.length ? 'Multiple or non-running execution records require inspection' :
           'No active execution in this chat. Enrolment and schedule ownership do not themselves start a worker run', 409);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ execution: current.execution, answer: current.answer ?? null, localState: current.state, sourceMessageId: current.invocation?.messageId ?? null,
+        endJson({ execution: current.execution, answer: current.answer ?? null, localState: current.state, sourceMessageId: current.invocation?.messageId ?? null,
           blocked: current.state === 'conflict', observation: current.observation ?? null, recovery: current.recovery ?? null,
-          inputRevision: current.interaction?.revision ?? null, interaction: current.interaction ?? null })); return;
+          inputRevision: current.interaction?.revision ?? null, interaction: current.interaction ?? null }); return;
       }
       if (path === '/work/children') {
         const parent = journal.work(body.executionId);
@@ -592,7 +602,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           const page = await api('GET', `/v1/executions?${new URLSearchParams({ limit: '100', ...(cursor ? { cursor } : {}) })}`);
           items.push(...page.items.filter(item => item.parentExecutionId === parent.id)); cursor = page.nextCursor;
         } while (cursor);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ items, complete: true })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ items, complete: true }); return;
       }
       if (['/agent/questions', '/agent/answer', '/agent/forward'].includes(path)) {
         requireValue(api, 'backend_unavailable', 'Agent interaction connector unavailable', 503);
@@ -623,7 +633,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           journal.queue(command); await journal.flush(api);
           result = journal.receipt(command.key);
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       requireValue(path.startsWith('/work/'), 'not_found', 'Unknown node route', 404);
       const work = path === '/work/native-api' ? await verifyExecutionScope(body) : await lookupWork(body, { read: path === '/work/read' });
@@ -708,7 +718,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const response = inspection ? { permissions: result.permissions, sourceNamespaces: result.capabilities?.sourceNamespaces ?? [],
           taskActions: result.capabilities?.taskActions ?? [], artifacts: result.capabilities?.artifacts ?? null } :
           { ...result, ...contract, outcomeStaged: Boolean(work.staged) };
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(response)); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(response); return;
       }
       else if (['/work/headless-task', '/work/headless-reference', '/work/headless-artifacts', '/work/headless-observation', '/work/headless-capabilities'].includes(path)) {
         requireValue(api && worker.headlessSetupId && work.execution.state === 'accepted' && !work.execution.cancellationRequested && !work.staged &&
@@ -738,11 +748,11 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           catch (error) {
             const refused = journal.receipt(command.key);
             if (refused?.state === 'refused' && refused.applied === false) {
-              res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(refused)); return;
+              res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(refused); return;
             }
             if (refused?.state === 'conflict' && refused.inspectionRequired === true) {
-              res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ...refused,
-                message: 'Revision conflict requires inspection. This command did not apply; its original key and payload are retained.' })); return;
+              res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ ...refused,
+                message: 'Revision conflict requires inspection. This command did not apply; its original key and payload are retained.' }); return;
             }
             const definitive = ['stale_revision', 'headless_task_busy', 'headless_task_forbidden', 'headless_operation_forbidden', 'reference_conflict', 'task_blocked', 'execution_unsettled', 'acceptance_required'];
             if (refused?.state !== 'conflict' || !definitive.includes(refused.error)) throw error;
@@ -824,13 +834,31 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         });
         result = { state: 'staged', nativeSettlementRequired: true, instruction: 'Finish this native turn without further work.' };
       } else throw new RelayError('not_found', 'Unknown worker route', 404);
-      res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result));
+      res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result);
     } catch (error) {
+      errorCode = error.code ?? (failed ? 'stream_interrupted' : 'node_error');
+      if (failed) span.recordException(error);
       if (res.destroyed || res.headersSent) { if (!res.destroyed) res.destroy(); return; }
       if (req.method === 'PUT' && !req.complete) res.setHeader('Connection', 'close');
       res.writeHead(error instanceof RelayError ? error.status : 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ code: error.code ?? 'node_error', message: error instanceof RelayError ? error.message : 'Node request failed' }));
+      endJson({ code: errorCode, message: error instanceof RelayError ? error.message : 'Node request failed' });
+    } finally {
+      const status = res.headersSent ? res.statusCode : undefined, durationMs = performance.now() - started;
+      span.setAttributes({ 'http.response.status_code': status, 'http.response.body.size': responseBytes,
+        'http.request.body.size': requestBytes, 'error.code': errorCode });
+      if (failed || status >= 500 || (!status && errorCode)) span.setStatus({ code: 2 });
+      recordHttpServerMetric({ method, route, status, errorCode, failed, durationMs, requestBytes, responseBytes });
+      if (status >= 500) logTelemetry('error', 'node.request_failed', { route, method, status, error_code: errorCode, duration_ms: durationMs });
     }
+  };
+  const handle = (req, res) => {
+    const started = performance.now();
+    let url, urlError;
+    try { url = new URL(req.url, 'http://node'); } catch (error) { urlError = error; }
+    const method = req.method, route = normaliseNodeRoute(method, url?.pathname);
+    return withSpan(httpSpanName(method, route, 'server'), { kind: SPAN_KIND.SERVER,
+      parentContext: extractContext(req.headers), attributes: { 'http.request.method': method, 'http.route': route } },
+      span => handleRequest(req, res, { started, url, urlError, method, route }, span));
   };
   const server = createServer(handle);
   server.on('checkContinue', handle);

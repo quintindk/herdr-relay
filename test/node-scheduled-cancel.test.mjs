@@ -95,10 +95,12 @@ test('running scheduled continuation cancellation requires its own terminal evid
 test('scheduled continuation waits for another unsettled turn even if native service reports idle', async t => {
   const f = await fixture(t);
   f.answer(); f.finish(false);
+  const oldInvocation = f.journal.works()[0].invocation;
   f.journal.save({ id: 'other', bindingId: 'binding', state: 'uncertain', execution: { id: 'other', state: 'accepted' } });
   await f.tick();
   assert.equal(f.sends(), 1);
-  assert.equal(f.journal.works().find(work => work.id !== 'other').invocation, null);
+  assert.deepEqual(f.journal.works().find(work => work.id !== 'other').invocation, oldInvocation);
+  assert.equal(f.store.all('execution')[0].state, 'continuation_ready');
   const other = f.journal.work('other');
   f.journal.save({ ...other, state: 'settled', execution: { ...other.execution, state: 'completed' } });
   await f.tick();

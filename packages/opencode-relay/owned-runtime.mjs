@@ -9,6 +9,7 @@ import { processGroupMembers } from '../../src/process-identity.mjs';
 import { requireValue, canonical } from '../../src/protocol.mjs';
 import { checkV2Version } from './native.mjs';
 import { releaseInfo } from '../../src/release-info.mjs';
+import { createOpencodeFetch } from '../../src/telemetry.mjs';
 
 const configuration = config => ({ ...config, $schema: 'https://opencode.ai/config.json', update: 'disable', share: 'disabled' });
 function relayPluginOnly(before, after) {
@@ -117,7 +118,7 @@ export async function launchOwnedV2({ directory, executable, workspace, config, 
         requireValue(start && processGroupMembers(child.pid).some(member => member.pid === child.pid), 'runtime_identity_mismatch', 'Dedicated process group missing');
         const ready = { ...descriptor, state: 'ready', pid: child.pid, start, origin };
         writeFileSync(join(directory, 'auth.json'), JSON.stringify({ password }), { flag: previous ? 'w' : 'wx', mode: 0o600 });
-        const client = OpenCode.make({ baseUrl: origin, headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` } });
+        const client = ownedClient(origin, password);
         const info = await client.server.info({ signal: AbortSignal.timeout(5000) });
         checkV2Version(info.version);
         requireValue(info.pid === child.pid || processGroupMembers(child.pid).some(member => member.pid === info.pid),
@@ -141,11 +142,13 @@ export async function launchOwnedV2({ directory, executable, workspace, config, 
   }
 }
 
+const ownedClient = (baseUrl, password) => OpenCode.make({ baseUrl,
+  headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` }, fetch: createOpencodeFetch() });
+
 function ownedV2Handle(descriptorPath, descriptor) {
   const directory = join(descriptorPath, '..');
   const password = JSON.parse(readFileSync(join(directory, 'auth.json'), 'utf8')).password;
-  const client = OpenCode.make({ baseUrl: descriptor.origin,
-    headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` } });
+  const client = ownedClient(descriptor.origin, password);
   const verify = () => {
     const current = JSON.parse(readFileSync(descriptorPath, 'utf8'));
     requireValue(current.nonce === descriptor.nonce && current.pid === descriptor.pid && current.start === descriptor.start &&
