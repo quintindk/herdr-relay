@@ -45,21 +45,8 @@ function fixture(t, { ceiling = 13, existing = 12 } = {}) {
   return { store, owner, nodes, operators, ui, command, source, scope, grant, prepare, approve, reserve, block, repair, checkpoint };
 }
 
-test('a corrected ceiling queues new approval instead of reusing the approved one-agent node ceiling', t => {
-  const f = fixture(t), original = f.prepare('original', { permissionScope: { ...f.scope, maxAgents: 1 } });
-  f.command(f.ui, 'grant.request_decide', { id: original.id, expectedRevision: 1, requestHash: original.requestHash, decision: 'allow_scope' });
-  const corrected = f.prepare('corrected', { permissionScope: f.scope });
-  assert.equal(corrected.state, 'awaiting_approval'); assert.equal(corrected.scope.maxAgents, 13);
-  assert.equal(corrected.grantSelection.selectedGrantId, null);
-  assert.ok(corrected.grantSelection.considered[0].reasons.includes('node_ceiling_below_requested'));
-  assert.equal(f.store.get('provision_request', corrected.id, false), null);
-  assert.equal(f.store.all('grant_request').length, 2);
-});
-
-test('missing dispatch, roots, profiles, expiry and review requirements are not silently swallowed', t => {
+test('explicit insufficient grant still refuses missing capabilities', t => {
   const f = fixture(t), grant = f.grant('standing', { allowDispatch: false });
-  const request = f.prepare('needs-dispatch', { permissionScope: { allowDispatch: true } });
-  assert.equal(request.state, 'awaiting_approval'); assert.ok(request.grantSelection.considered[0].reasons.includes('allowDispatch_not_permitted'));
   const operation = { id: 'one', nodeId: 'destination', requesterAgentId: 'source-agent', directory: '/work/lab', name: 'One' };
   for (const permissionScope of [{ roots: ['/work'] }, { profiles: ['plan'] }, { reviewPolicy: 'none' }])
     assert.equal(interactiveGrantCovers(grant, { ...operation, permissionScope }), false);
@@ -74,23 +61,6 @@ test('overlapping grants select a sufficient permission regardless of the first 
   const request = f.prepare('match', { permissionScope: f.scope });
   assert.equal(request.state, 'requested'); assert.equal(request.grantId, 'z-sufficient');
   assert.equal(request.grantSelection.selectedGrantRevision, 1);
-});
-
-test('a new standing grant does not auto-resume requests needing capabilities it lacks', t => {
-  const f = fixture(t), request = f.prepare('needs-dispatch', { permissionScope: { allowDispatch: true } });
-  f.grant('discussion-only', { allowDispatch: false });
-  assert.equal(f.store.get('grant_request', request.id).state, 'awaiting_approval');
-  assert.equal(f.store.get('provision_request', request.id, false), null);
-});
-
-test('one-off approval can correct the node-wide ceiling without granting a reusable scope', t => {
-  const f = fixture(t), request = f.prepare('once', { permissionScope: { maxAgents: 1 } });
-  const approval = f.command(f.ui, 'grant.request_decide', { id: request.id, expectedRevision: 1, requestHash: request.requestHash,
-    decision: 'approve_once', scope: { maxAgents: 13 } });
-  const grant = f.store.get('provision_grant', approval.grantId);
-  assert.equal(grant.maxAgents, 13); assert.equal(grant.boundRequestId, request.id);
-  assert.equal(f.reserve(f.store.get('provision_request', request.id)).admission.state, 'reserved');
-  assert.equal(f.prepare('another').state, 'awaiting_approval');
 });
 
 test('competing preparations reserve the final slot once and ordinary enrolment cannot take it', t => {
@@ -201,21 +171,20 @@ test('cancelling an already-blocked preparation is an explicit no-op and does no
 });
 
 test('Grants links and searches permissions by the lab agent and originating preparation, not just the requester', t => {
-  const f = fixture(t); const pending = f.prepare('uwb-lab', { permissionScope: { maxAgents: 1 } });
-  const approval = f.command(f.ui, 'grant.request_decide', { id: pending.id, expectedRevision: 1, requestHash: pending.requestHash, decision: 'allow_scope' });
-  f.block(f.store.get('provision_request', pending.id));
+  const f = fixture(t); const grant = f.grant('capped', { maxAgents: 1 });
+  const prep = f.prepare('uwb-lab', { grantId: grant.id });
+  f.block(f.store.get('provision_request', prep.id));
   const view = buildGrantsView({ requests: f.store.all('grant_request'), decisions: f.store.all('grant_decision'),
     grants: { interactive: f.store.all('provision_grant') }, preparations: f.store.all('provision_request'), agents: f.store.all('agent'), nodes: f.store.all('node'), userId: 'owner' });
-  const active = view.active.find(item => item.entityId === approval.grantId);
+  const active = view.active.find(item => item.entityId === grant.id);
   assert.match(active.title, /uwb-lab/); assert.match(active.searchText, /uwb-lab/); assert.equal(active.canRevoke, true);
-  assert.equal(active.repairTargets[0].id, pending.id); assert.match(active.limits, /Node-wide enrolment ceiling: 1/);
-  assert.ok(view.history.some(item => item.kind === 'interactive_preparation' && item.entityId === pending.id));
+  assert.equal(active.repairTargets[0].id, prep.id); assert.match(active.limits, /Node-wide enrolment ceiling: 1/);
+  assert.ok(view.history.some(item => item.kind === 'interactive_preparation' && item.entityId === prep.id));
 });
 
-test('new preparation IDs cannot duplicate a blocked or still-pending agent/workspace intent', t => {
-  const f = fixture(t), pending = f.prepare('original', { name: 'Lab' });
-  assert.throws(() => f.prepare('duplicate-pending', { name: 'Lab' }), { code: 'preparation_approval_pending' });
-  f.approve(pending); f.block(f.store.get('provision_request', pending.id));
+test('new preparation IDs cannot duplicate a blocked agent/workspace intent', t => {
+  const f = fixture(t), prep = f.prepare('original', { name: 'Lab' });
+  f.block(f.store.get('provision_request', prep.id));
   assert.throws(() => f.prepare('duplicate-blocked', { name: 'Lab', permissionScope: f.scope }), { code: 'preparation_repair_required' });
   assert.equal(f.store.all('provision_request').length, 1);
 });

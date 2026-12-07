@@ -74,7 +74,9 @@ export function planHeadless({ manifest, configFile = nativeNodeConfig() }) {
       text(s.cron) && text(s.timezone) && ['none', 'human'].includes(s.reviewPolicy),
     'invalid_schedule', 'Explicit schedule ID, instructions, cron, timezone and review policy required');
     previewCron(s.cron, s.timezone);
-    const reporting = runResultNotifications(s.runResultNotifications);
+    const reporting = s.runResultNotifications === undefined
+      ? { inbox: true, requester: false }
+      : runResultNotifications(s.runResultNotifications);
     requireValue(!reporting.requester, 'invalid_run_result_notifications', 'Requester reporting requires authenticated coordinator setup; local provisioning has no requester agent. Inbox reporting is available');
     schedule = { id: s.id, definition: { nodeId: config.nodeId, targetAgentId: agentId, instructions: s.instructions,
       cron: s.cron, timezone: s.timezone, reviewPolicy: s.reviewPolicy, enabled: false,
