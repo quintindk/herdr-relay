@@ -39,6 +39,7 @@ export function headlessCronFixture(t) {
     if (path === '/v1/info') return { features: { scheduledHeadlessAdmission: true } };
     const url = new URL(path, 'http://fixture');
     if (url.pathname === '/v1/events') return store.events({ cursor: url.searchParams.get('cursor') ?? undefined });
+    if (url.pathname === '/v1/snapshot') return store.snapshot();
     const [, , plural, id] = url.pathname.split('/'); return store.get(plural.slice(0, -1), decodeURIComponent(id));
   };
   const binding = { id: setup.bindingId, headlessSetupId: setup.id, identity: { sessionId: setup.sessionId },

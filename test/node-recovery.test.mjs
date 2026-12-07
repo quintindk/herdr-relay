@@ -33,7 +33,10 @@ function fixture(t) {
 test('cancelled backend projection is terminal-unresolved, then explicit audited abandonment preserves native evidence and cannot replay', async t => {
   const f = fixture(t), original = f.seedWork();
   f.journal.save({ ...original, execution: f.execution });
-  await tickNode(f.journal, async method => { if (method === 'GET') return { items: [], cursor: 'one', hasMore: false }; assert.fail('No terminal command may be posted'); },
+  await tickNode(f.journal, async (method, path) => {
+    if (method === 'GET' && path === '/v1/snapshot') return { instanceId: f.identity.instanceId, protocol: 'relay/0.2', cursor: 'one', collections: {} };
+    assert.fail('No terminal command may be posted');
+  },
     async () => assert.fail('A terminal backend assignment must not resolve or dispatch its native binding'));
   const unresolved = f.journal.work('execution');
   assert.equal(unresolved.state, 'terminal_unresolved'); assert.deepEqual(unresolved.invocation, original.invocation);

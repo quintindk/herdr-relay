@@ -38,6 +38,7 @@ async function fixture(t) {
   const api = async (method, path, body) => {
     if (method === 'POST') return store.command(node, body);
     if (path.startsWith('/v1/events')) return store.events({ cursor: new URL(path, 'http://local').searchParams.get('cursor') ?? undefined });
+    if (path === '/v1/snapshot') return store.snapshot();
     if (path.endsWith('/authority')) return headlessAuthority(store, node, path.split('/')[3]);
     const [, , collection, id] = path.split('/'); return store.get(collection.slice(0, -1), id);
   };

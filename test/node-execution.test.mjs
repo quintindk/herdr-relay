@@ -16,6 +16,7 @@ test('node retries backend admission but never resends an uncertain native promp
   const journal = new NodeJournal(':memory:', { nodeId: 'node', instanceId: backend.instance });
   let messages = [], sends = 0, lost = true;
   const api = async (method, path, body) => {
+    if (method === 'GET' && path === '/v1/snapshot') return backend.snapshot();
     if (method === 'GET' && path.startsWith('/v1/executions/')) return backend.get('execution', path.split('/').at(-1));
     if (method === 'GET' && path.startsWith('/v1/tasks/')) return backend.get('task', path.split('/').at(-1));
     if (method === 'GET') return backend.events({ cursor: new URL(path, 'http://local').searchParams.get('cursor') ?? undefined });

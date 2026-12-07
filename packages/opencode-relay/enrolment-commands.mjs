@@ -15,6 +15,8 @@ const execute = promisify(execFile);
 const launcher = fileURLToPath(new URL('../../scripts/plugin-launch.sh', import.meta.url));
 const enrolmentCommands = new Set(['agent', 'node']);
 const enrolmentActions = new Set(['enrol', 'attach', 'enrolments', 'relocate', 'ensure']);
+const definitiveRefusals = new Set(['attachment_refused', 'attachment_superseded', 'stale_binding', 'native_session_reserved', 'agent_deleted',
+  'enrolment_scope_mismatch', 'workspace_relocation_required', 'enrolment_exists', 'invalid_enrolment', 'invalid_attachment']);
 export const runEnrolmentCli = args => {
   if (!telemetryEnabled()) return executeEnrolmentCli(args);
   const attributes = { 'cli.command': args?.[0] == null ? 'unknown' : enrolmentCommands.has(args[0]) ? args[0] : 'other',
@@ -31,7 +33,7 @@ const executeEnrolmentCli = async args => {
     let refusal;
     try { refusal = JSON.parse(error.stderr.trim()); } catch {}
     throw Object.assign(new Error(refusal?.message ?? 'Relay CLI failed. Check the local node and retry the saved operation.'),
-      { code: refusal?.code ?? 'cli_failed' });
+      { code: refusal?.code ?? 'cli_failed', ...(Number.isInteger(refusal?.status) ? { status: refusal.status } : {}) });
   }
 };
 
@@ -249,9 +251,13 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
       await publish(pending, origin, scope);
     } catch (error) {
       fail?.();
-      if (scope && ['attachment_refused', 'attachment_superseded', 'stale_binding', 'native_session_reserved'].includes(error.code)) {
+      const deleted = error.code === 'agent_deleted' && (error.status === 410 || error.status === undefined);
+      const definitive = !(Number.isInteger(error.status) && error.status >= 500) && definitiveRefusals.has(error.code) &&
+        (error.code !== 'agent_deleted' || deleted);
+      if (scope && definitive) {
         await scope.updateOutbox(draft => { if (draft.pending?.key === operationKey) draft.pending = null; });
       }
+      if (deleted) await refresh().catch(() => {});
       // execFile's default error includes its argv. Never show the context file,
       // stack, child stdout or credentials in a toast or retained evidence.
       toast(scope?.outbox.pending ? 'Relay attachment needs reconciliation. Retry the command with its saved operation.' : error.message, 'error');

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1 — 7 December 2026
+
+- Bootstrap fresh nodes from `GET /v1/snapshot` instead of replaying `changes`
+  from `seq=0`. Use the snapshot to fast-forward lagging nodes when five event
+  pages have been read and more remain. Reconciliation settles materialised
+  published occurrences idempotently, preserves repair permission notices and
+  refreshes cached closed questions.
+- Handle HTTP `410 agent_deleted` during interactive attachment, re-enrolment
+  and provisioning. Reject only the exact refused attachment receipt and record
+  any local tombstone atomically, using backend deletion evidence. Preserve HTTP
+  status across the CLI error boundary so `5xx` responses retain pending intent
+  and a verified `410 agent_deleted` clears the matching TUI enrolment outbox
+  entry.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged.
+
 ## 0.4.0 — 7 December 2026
 
 - Add opt-in OpenTelemetry traces, rate/error/duration (RED) metrics, SQLite

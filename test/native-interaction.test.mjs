@@ -24,6 +24,7 @@ function fixture(t) {
   f.api = async (method, path, body) => {
     if (method === 'POST') return store.command(node, body);
     if (path.startsWith('/v1/events')) return store.events({ cursor: new URL(path, 'http://local').searchParams.get('cursor') ?? undefined });
+    if (path === '/v1/snapshot') return store.snapshot();
     if (path.startsWith('/v1/command-receipts/')) { const url = new URL(path, 'http://local'); return store.commandReceipt(node, decodeURIComponent(url.pathname.split('/')[3]), url.searchParams.get('executionId')); }
     const [, , collection, id] = path.split('/'); return store.get(collection.slice(0, -1), id);
   };

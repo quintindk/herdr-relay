@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
 import { existsSync, realpathSync } from 'node:fs';
-import { requireValue } from './protocol.mjs';
+import { RelayError, requireValue } from './protocol.mjs';
 import { maintenanceCli, upgradeHelp } from './upgrade-cli.mjs';
 import { releaseVersion } from './release-info.mjs';
 import { nativeAdministrationGroups, nativeCliCollections } from './native-cli-surface.mjs';
@@ -54,6 +54,10 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
     }
     await main();
   }
-  catch (error) { console.error(JSON.stringify({ code: error.code ?? 'cli_failed', message: error.message })); process.exitCode = 1; }
+  catch (error) {
+    console.error(JSON.stringify({ code: error.code ?? 'cli_failed', message: error.message,
+      ...(error instanceof RelayError && Number.isInteger(error.status) ? { status: error.status } : {}) }));
+    process.exitCode = 1;
+  }
   finally { await shutdownTelemetry(); }
 }

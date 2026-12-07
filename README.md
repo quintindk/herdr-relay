@@ -3,9 +3,9 @@
 Native tasks, agent collaboration and durable node services for **Herdr and
 OpenCode**. Relay owns its task backend. No external task tracker is required.
 
-**[0.4.0](docs/release-0.4.0.md)** adds opt-in OpenTelemetry diagnostics and
-reduces database work for schedule publication, Board refreshes and receiver
-polling. Install only published, verified assets from
+**[0.4.1](docs/release-0.4.1.md)** uses snapshots to bring fresh and lagging nodes
+up to date and fixes interactive enrolment recovery after agent deletion.
+Install only published, verified assets from
 [GitHub Releases](https://github.com/quintindk/herdr-relay/releases).
 Existing installations must be on **0.2.1-rc4 or later** to upgrade.
 
@@ -47,8 +47,8 @@ for managed skills and local Herdr panel setup.
 - **Two-agent work:** [Bounded collaboration](docs/collaboration.md).
 - **Commands:** `herdr-relay --help`, `herdr-relay native --help` and
   [CLI usage](docs/native-cli.md).
-- **Release details:** [0.4.0 notes](docs/release-0.4.0.md), [0.3.2 notes](docs/release-0.3.2.md),
-  [0.3.1 notes](docs/release-0.3.1.md) and
+- **Release details:** [0.4.1 notes](docs/release-0.4.1.md), [0.4.0 notes](docs/release-0.4.0.md),
+  [0.3.2 notes](docs/release-0.3.2.md) and
   [the changelog](CHANGELOG.md).
 
 Do not reset a backend, delete a journal or repeat bootstrap to perform an upgrade.

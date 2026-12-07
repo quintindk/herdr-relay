@@ -100,7 +100,8 @@ export function approveInteractiveRepair(store, actor, permission, grant, change
   const requester = store.get('agent', request.requesterAgentId);
   const attempt = (request.repair?.attempt ?? 0) + 1;
   const history = { state: request.state, reason: request.reason ?? null, revision: request.revision, grantId: request.grantId,
-    grantRevision: request.grantRevision, checkpoint: request.checkpoint, repairRequestId: permission.id, at: now() };
+    grantRevision: request.grantRevision, checkpoint: request.checkpoint, repairRequestId: permission.id, at: now(),
+    ...(request.approvalRequestId ? { approvalRequestId: request.approvalRequestId } : {}) };
   const resumed = changed('provision_request', request, { grantId: grant.id, grantRevision: grant.revision,
     approvalRequestId: permission.id, sourceConversationId: requester.conversationId, sourceBindingRevision: requester.bindingRevision,
     state: 'requested', reason: undefined, admissionRequired: true, admission: { protocol: 1, state: 'required' },
