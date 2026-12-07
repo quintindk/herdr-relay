@@ -7,8 +7,14 @@ import { registerEnrolmentCommands } from './enrolment-commands.mjs';
 import { registerHerdrSession } from './herdr-session.mjs';
 import { registerAttachmentSidebar } from './attachment-sidebar.mjs';
 import { registerStatusClock } from './status-clock.mjs';
+import { initTelemetry, telemetryEnabled } from '../../src/telemetry.mjs';
+import { withPluginOperation } from './operation-telemetry.mjs';
 
 export async function setupTui(ctx, { renderAttachment, renderClock } = {}) {
+    if (telemetryEnabled()) {
+      const { releaseVersion } = await import('../../src/release-info.mjs');
+      await initTelemetry({ serviceName: 'herdr-relay-tui', serviceVersion: releaseVersion });
+    }
     const clientId = randomUUID();
     const rpc = ctx.client.rpc(RelayRuntime);
     const location = ctx.location ?? ctx.data.location.default();
@@ -56,18 +62,18 @@ export async function setupTui(ctx, { renderAttachment, renderClock } = {}) {
       commands: [{
         id: 'herdr.relay.status', title: 'Relay: runtime status', palette: true,
         slash: { name: 'relay-status' },
-        async run() {
+        run: () => withPluginOperation('tui.command.status', {}, async () => {
           const selected = sessionId();
           if (!selected || closed) return;
           const status = await rpc.inspect({}, { location });
           if (closed || sessionId() !== selected) return;
           record({ type: 'rpc', sessionId: selected, version: status.version });
           await rpc.notify({ clientId, sessionId: selected, message: `Relay: OpenCode ${status.version}` }, { location });
-        },
+        }),
       }, {
         id: 'herdr.relay.diagnostic-confirm', title: 'Relay: diagnostic confirmation', palette: true,
         slash: { name: 'relay-diagnostic-confirm' },
-        async run() {
+        run: () => withPluginOperation('tui.command.diagnostic_confirm', {}, async fail => {
           const selected = sessionId();
           if (!selected || closed) return;
           const page = await ctx.client.message.list({ sessionID: selected, order: 'desc', type: 'user', limit: 1 });
@@ -79,9 +85,10 @@ export async function setupTui(ctx, { renderAttachment, renderClock } = {}) {
             record({ type: 'decision', sessionId: selected, decision: receipt.decision,
               authority: receipt.authority, proposalDigest: receipt.proposalDigest });
           } catch (error) {
+            fail?.();
             record({ type: 'decision_refused', sessionId: selected, reason: error.code ?? 'decision_failed' });
           }
-        },
+        }),
       }],
     }));
     record({ type: 'loaded', sessionId: sessionId(), enrolmentCommandsVersion: 3 });

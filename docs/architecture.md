@@ -30,6 +30,12 @@ without fetching messages. Admission and observation still check the full
 transcript when they need evidence. The node scheduler and status endpoints use
 indexed projections instead of parsing settled work history on each poll.
 
+Enrolment listing and receiver preparation use indexed open-work lookups and
+single-pass schedule queries. The node batches receiver settings reads and skips
+refresh when neither SQLite `PRAGMA data_version` nor the local write epoch has
+changed. `outbox_state` and `notices_state` index active-state lookups. These
+additions keep the node schema version at 1.
+
 [Task attachment](task-attachments.md) metadata is revisioned in the backend
 `entities` table as `task_attachment` records. Bytes live outside SQLite in
 the private content-addressed `blobs/<aa>/<sha256>` store. Binary HTTP routes
@@ -60,10 +66,24 @@ does not prove a future tick was admitted. Downtime skips old recurring ticks;
 active occurrences prevent overlap. Admission waits for an approved headless
 contract to be applied and pinned to the run.
 
+The backend stores exact schedule installation revisions in `schedule_revisions`.
+Legacy revisions are recovered from `changes` on demand, not backfilled at
+startup. Occurrence and notification pages batch result-delivery reads. These
+additions keep the backend schema version at 2.
+
 Result notifications are optional per schedule. Inbox entries persist until read.
 Requester messages are online-only and use bounded memory while busy. Disconnect,
 restart and uncertain sends may drop them without changing the execution outcome.
 See [reporting semantics](run-result-notifications.md).
+
+## Observability
+
+Relay telemetry is off by default. The OpenTelemetry SDK loads only when enabled.
+Relay carries W3C `traceparent` and `tracestate` across backend HTTP, `node.sock`,
+the CLI, Native Board and OpenCode plugins. Traces, rate/error/duration metrics,
+SQLite query diagnostics and structured logs use allowlisted diagnostic fields.
+See the [0.4.0 release notes](release-0.4.0.md#observability) for OTLP/HTTP export
+and private local reporting.
 
 ## Native state and historical metadata
 

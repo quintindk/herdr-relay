@@ -3,6 +3,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { attachmentRequest } from './attachment-transport.mjs';
 import { validateAttachmentSize, validateSha256 } from './task-attachments.mjs';
+import { httpSpanName, injectHeaders, normaliseBackendRoute, withHttpClientSpan } from './telemetry.mjs';
 
 export function nativeBackendClient({ url, token, ingressKey, cloudflareAccess, trustedHttpProxyOrigin, fetch: request = fetch }) {
   const origin = new URL(url);
@@ -25,26 +26,47 @@ export function nativeBackendClient({ url, token, ingressKey, cloudflareAccess, 
     const target = new URL(path, origin);
     requireValue(target.origin === origin.origin && target.pathname.startsWith('/v1/') && !target.hash,
       'invalid_request', 'Native backend route must remain inside the configured origin');
-    const timeout = AbortSignal.timeout(10000);
-    const response = await request(target, { method, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(ingressKey ? { 'X-API-Key': ingressKey } : {}),
-        ...(cloudflareAccess ? { 'CF-Access-Client-Id': cloudflareAccess.clientId, 'CF-Access-Client-Secret': cloudflareAccess.clientSecret } : {}) },
-      body: body === undefined ? undefined : JSON.stringify(body) });
-    let result;
-    if (response.headers.get('content-type')?.includes('application/json')) result = await response.json();
-    else {
-      await response.body?.cancel();
-      throw new RelayError(response.status >= 300 && response.status < 400 ? 'access_authentication_required' : 'invalid_backend_response',
-        'Native backend returned a non-JSON response', response.status >= 300 && response.status < 400 ? 401 : 502);
-    }
-    if (!response.ok) throw new RelayError(result.code ?? 'backend_error', result.message ?? 'Native backend request failed', response.status);
-    return result;
+    const route = normaliseBackendRoute(method, target.pathname);
+    const commandAction = method === 'POST' && route === '/v1/commands' && typeof body?.action === 'string' ? body.action : undefined;
+    return withHttpClientSpan(httpSpanName(method, route, 'client'),
+      { target: 'backend', method, route, commandAction }, async observation => {
+        const timeout = AbortSignal.timeout(10000);
+        const response = await request(target, { method, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          headers: injectHeaders({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(ingressKey ? { 'X-API-Key': ingressKey } : {}),
+            ...(cloudflareAccess ? { 'CF-Access-Client-Id': cloudflareAccess.clientId, 'CF-Access-Client-Secret': cloudflareAccess.clientSecret } : {}) }),
+          body: body === undefined ? undefined : JSON.stringify(body) });
+        if (observation) {
+          observation.status = response.status;
+          const length = response.headers.get('content-length');
+          if (/^\d+$/.test(length ?? '')) observation.bytes = Number(length);
+        }
+        let result;
+        if (response.headers.get('content-type')?.includes('application/json')) result = await response.json();
+        else {
+          await response.body?.cancel();
+          throw new RelayError(response.status >= 300 && response.status < 400 ? 'access_authentication_required' : 'invalid_backend_response',
+            'Native backend returned a non-JSON response', response.status >= 300 && response.status < 400 ? 401 : 502);
+        }
+        // The native backend serialises JSON compactly, including when its HTTP
+        // response is chunked and provides no Content-Length.
+        if (observation && observation.bytes === undefined && response instanceof Response) {
+          try { observation.bytes = Buffer.byteLength(JSON.stringify(result)); } catch { /* Measurement must not affect the response. */ }
+        }
+        if (!response.ok) {
+          const error = new RelayError(result.code ?? 'backend_error', result.message ?? 'Native backend request failed', response.status);
+          Object.defineProperty(error, 'remote', { value: true });
+          throw error;
+        }
+        return result;
+      });
   };
-  const binaryRequest = (method, path, headers, options) => attachmentRequest(origin.protocol === 'https:' ? httpsRequest : httpRequest, {
-    protocol: origin.protocol, hostname: origin.hostname.replace(/^\[|\]$/g, ''), port: origin.port, agent: false, method, path,
-    headers: { Authorization: `Bearer ${token}`, ...(ingressKey ? { 'X-API-Key': ingressKey } : {}),
-      ...(cloudflareAccess ? { 'CF-Access-Client-Id': cloudflareAccess.clientId, 'CF-Access-Client-Secret': cloudflareAccess.clientSecret } : {}), ...headers },
-  }, options);
+  const binaryRequest = (method, path, headers, options) => withHttpClientSpan(method === 'PUT' ? 'attachment.upload_blob' : 'attachment.download_blob',
+    { target: 'backend', method, route: normaliseBackendRoute(method, path), streamDownload: method === 'GET' }, observation =>
+      attachmentRequest(origin.protocol === 'https:' ? httpsRequest : httpRequest, {
+        protocol: origin.protocol, hostname: origin.hostname.replace(/^\[|\]$/g, ''), port: origin.port, agent: false, method, path,
+        headers: injectHeaders({ Authorization: `Bearer ${token}`, ...(ingressKey ? { 'X-API-Key': ingressKey } : {}),
+          ...(cloudflareAccess ? { 'CF-Access-Client-Id': cloudflareAccess.clientId, 'CF-Access-Client-Secret': cloudflareAccess.clientSecret } : {}), ...headers }),
+      }, { ...options, observation }));
   client.uploadBlob = async (sha256, readable, { size, signal, timeoutMs = 120000 } = {}) => {
     validateSha256(sha256);
     validateAttachmentSize(size);

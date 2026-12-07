@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { recordOperationMetric, withSpan } from './telemetry.mjs';
 import { digest, requireValue } from './protocol.mjs';
 import { previewCron } from './cron-schedule.mjs';
 import { nativeAgentLabel, nativeAttention } from './native-board-attention.mjs';
@@ -27,22 +28,28 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
     try { return await approvalApi(method, path, body); }
     catch (error) { if (error.status === 401) approvalSession = null; throw error; }
   };
-  const all = async (collection, signal, filters = {}) => {
+  const all = (collection, signal, filters = {}) => withSpan('board.load_collection', { attributes: { kind: collection } },
+    span => readCollection(collection, signal, filters, span));
+  const readCollection = async (collection, signal, filters, span) => {
     const items = [];
     const cursors = new Set(), ids = new Set();
-    let cursor;
-    do {
-      const page = await api('GET', `/v1/${collection}?${new URLSearchParams({ limit: '100', ...filters, ...(cursor ? { cursor } : {}) })}`, undefined, { signal });
-      requireValue(page && Array.isArray(page.items), 'invalid_backend_response', 'Native board requires a complete collection page');
-      for (const item of page.items) {
-        requireValue(item && typeof item.id === 'string' && !ids.has(item.id), 'invalid_backend_response', 'Native board collection contains duplicate or invalid identities');
-        ids.add(item.id);
-      }
-      items.push(...page.items); cursor = page.nextCursor;
-      requireValue(items.length <= 100000 && (!cursor || typeof cursor === 'string' && !cursors.has(cursor)),
-        'incomplete_collection', 'Native board collection is too large or has a repeated cursor');
-      if (cursor) cursors.add(cursor);
-    } while (cursor);
+    let cursor, pageCount = 0;
+    try {
+      do {
+        const page = await api('GET', `/v1/${collection}?${new URLSearchParams({ limit: '100', ...filters, ...(cursor ? { cursor } : {}) })}`, undefined, { signal });
+        pageCount++;
+        requireValue(page && Array.isArray(page.items), 'invalid_backend_response', 'Native board requires a complete collection page');
+        for (const item of page.items) {
+          requireValue(item && typeof item.id === 'string' && !ids.has(item.id), 'invalid_backend_response', 'Native board collection contains duplicate or invalid identities');
+          ids.add(item.id);
+        }
+        items.push(...page.items); cursor = page.nextCursor;
+        requireValue(items.length <= 100000 && (!cursor || typeof cursor === 'string' && !cursors.has(cursor)),
+          'incomplete_collection', 'Native board collection is too large or has a repeated cursor');
+        if (cursor) cursors.add(cursor);
+      } while (cursor);
+    }
+    finally { span.setAttributes({ page_count: pageCount, item_count: items.length }); }
     return items;
   };
   const scoped = task => ({ ...task, companyId: 'native',
@@ -58,7 +65,8 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
     from: 'This terminal', stateLabel: p.state === 'conflict' ? 'Decision refused' : 'Publication unconfirmed', publicationState: p.state,
     action: p.state === 'conflict' ? 'dismiss' : 'retry', error: p.error, command: p.command, instanceId: p.instance,
   }));
-  const load = async signal => {
+  const load = signal => withSpan('board.load', {}, () => readBoardData(signal));
+  const readBoardData = async signal => {
     const collections = ['tasks', 'agents', 'nodes', 'schedules', 'questions', 'executions', 'occurrences', 'notifications', 'monitor_results', 'headless_setups'];
     const [info, ...values] = await Promise.all([api('GET', '/v1/info', undefined, { signal }), ...collections.map(name => all(name, signal))]);
     requireValue(info.userId && info.instanceId, 'invalid_backend_response', 'Native board requires backend and human identity');
@@ -123,19 +131,28 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
            : workerBlocked ? `Worker setup ${setup?.state ?? 'unavailable'}${setup?.blocker ? `: ${setup.blocker}` : ''}. No admission readiness established.`
              : `Requested revision ${schedule.revision}, applied ${schedule.appliedRevision ?? 0}. Local node owns admission and clock.` } };
   };
+  const readBoard = async signal => {
+    const { tasks, agents, nodes, schedules, inbox, attention, info, grants, nodePolicies, headless_setups } = await load(signal);
+    return { companies: [{ id: 'native', name: 'Relay' }], projects: [], nodes, routines: schedules.map(s => routine(s, agents, headless_setups)),
+      inbox, grants, grantsAvailable: !!info.features?.grantsManagement, collaborationAvailable: !!info.features?.boundedCollaboration,
+      interactiveRecoveryAvailable: !!info.features?.interactiveRecovery, agentRenamingAvailable: !!info.features?.agentRename,
+      agentDeletionAvailable: !!info.features?.agentDeletion, scheduleManagementAvailable: !!info.features?.humanScheduleManagement, nodePolicies,
+      tasks: tasks.map(t => ({ ...scoped(t), instanceId: info.instanceId, ...attention(t), responsibleName: t.responsibleUserId === info.userId ? 'You' : t.responsibleUserId })),
+      showEmptyLocalBoard: false,
+      localNode: localNode(nodes, info) ? { id: localNodeId, name: localNode(nodes, info).name ?? localNodeId } : null,
+      agents: agents.map(agent => presentAgent(agent, nodes, info)), fetchedAt: new Date().toISOString(), warnings: ['Native task view. Assignment is separate from execution.',
+        'Schedule next times are clock previews, not admission receipts. Occurrence history contains published receipts, not all local pending/running work.'] };
+  };
   const board = {
     ...nativeBoardLifecycle(api, { decisionJournal, all }),
-    async read(signal) {
-      const { tasks, agents, nodes, schedules, inbox, attention, info, grants, nodePolicies, headless_setups } = await load(signal);
-      return { companies: [{ id: 'native', name: 'Relay' }], projects: [], nodes, routines: schedules.map(s => routine(s, agents, headless_setups)),
-        inbox, grants, grantsAvailable: !!info.features?.grantsManagement, collaborationAvailable: !!info.features?.boundedCollaboration,
-        interactiveRecoveryAvailable: !!info.features?.interactiveRecovery, agentRenamingAvailable: !!info.features?.agentRename,
-        agentDeletionAvailable: !!info.features?.agentDeletion, scheduleManagementAvailable: !!info.features?.humanScheduleManagement, nodePolicies,
-        tasks: tasks.map(t => ({ ...scoped(t), instanceId: info.instanceId, ...attention(t), responsibleName: t.responsibleUserId === info.userId ? 'You' : t.responsibleUserId })),
-        showEmptyLocalBoard: false,
-        localNode: localNode(nodes, info) ? { id: localNodeId, name: localNode(nodes, info).name ?? localNodeId } : null,
-        agents: agents.map(agent => presentAgent(agent, nodes, info)), fetchedAt: new Date().toISOString(), warnings: ['Native task view. Assignment is separate from execution.',
-          'Schedule next times are clock previews, not admission receipts. Occurrence history contains published receipts, not all local pending/running work.'] };
+    read(signal) {
+      return withSpan('board.read', {}, async () => {
+        const started = performance.now();
+        let status = 'ok';
+        try { return await readBoard(signal); }
+        catch (error) { status = 'error'; throw error; }
+        finally { recordOperationMetric({ name: 'board.read', durationMs: performance.now() - started, status }); }
+      });
     },
     async detailAgent({ agentId }) {
       const { agents, nodes, tasks, executions, schedules, attention, info } = await load();

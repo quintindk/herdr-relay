@@ -1,3 +1,4 @@
+import { SPAN_KIND, withSpan } from './telemetry.mjs';
 import { connect } from 'node:net';
 import { existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -9,24 +10,26 @@ import { digest, now, requireValue } from './protocol.mjs';
 import { inspectInteractiveCheckpoint } from './node-interactive-recovery.mjs';
 
 export function herdrRpc(socketPath, method, params) {
-  requireValue(isAbsolute(socketPath), 'invalid_herdr_config', 'Explicit local Herdr socket required');
-  return new Promise((resolve, reject) => {
-    const id = randomUUID(), socket = connect(socketPath);
-    let data = '', finished = false;
-    const finish = (error, result) => { if (finished) return; finished = true; clearTimeout(timer); socket.destroy(); error ? reject(error) : resolve(result); };
-    const timer = setTimeout(() => finish(Object.assign(Error('Herdr request outcome is uncertain'), { code: 'herdr_uncertain' })), 40000);
-    socket.setEncoding('utf8');
-    socket.on('connect', () => socket.write(`${JSON.stringify({ id, method, params })}\n`));
-    socket.on('error', error => finish(error)); socket.on('close', () => finish(Object.assign(Error('Herdr disconnected'), { code: 'herdr_uncertain' })));
-    socket.on('data', chunk => {
-      data += chunk;
-      if (data.length > 4 * 1024 * 1024) { finish(Error('Herdr response too large')); return; }
-      const end = data.indexOf('\n'); if (end < 0) return;
-      try {
-        const response = JSON.parse(data.slice(0, end));
-        requireValue(response.id === id && !response.error && response.result, 'herdr_uncertain', 'Herdr outcome was not verified');
-        finish(null, response.result);
-      } catch (error) { finish(error); }
+  return withSpan('herdr.rpc', { kind: SPAN_KIND.CLIENT, attributes: { 'herdr.operation': method } }, () => {
+    requireValue(isAbsolute(socketPath), 'invalid_herdr_config', 'Explicit local Herdr socket required');
+    return new Promise((resolve, reject) => {
+      const id = randomUUID(), socket = connect(socketPath);
+      let data = '', finished = false;
+      const finish = (error, result) => { if (finished) return; finished = true; clearTimeout(timer); socket.destroy(); error ? reject(error) : resolve(result); };
+      const timer = setTimeout(() => finish(Object.assign(Error('Herdr request outcome is uncertain'), { code: 'herdr_uncertain' })), 40000);
+      socket.setEncoding('utf8');
+      socket.on('connect', () => socket.write(`${JSON.stringify({ id, method, params })}\n`));
+      socket.on('error', error => finish(error)); socket.on('close', () => finish(Object.assign(Error('Herdr disconnected'), { code: 'herdr_uncertain' })));
+      socket.on('data', chunk => {
+        data += chunk;
+        if (data.length > 4 * 1024 * 1024) { finish(Error('Herdr response too large')); return; }
+        const end = data.indexOf('\n'); if (end < 0) return;
+        try {
+          const response = JSON.parse(data.slice(0, end));
+          requireValue(response.id === id && !response.error && response.result, 'herdr_uncertain', 'Herdr outcome was not verified');
+          finish(null, response.result);
+        } catch (error) { finish(error); }
+      });
     });
   });
 }
@@ -57,6 +60,10 @@ const exactPlacement = (snapshot, op, ready = false) => {
 // owner credentials or sends native work. Filesystem, pane and process effects
 // have their own durable intent; absent observations never permit replay.
 export async function tickInteractive(journal, api, config, resolveBinding, dependencies = {}) {
+  return withSpan('node.interactive_loop', {}, () => runInteractiveTick(journal, api, config, resolveBinding, dependencies));
+}
+
+async function runInteractiveTick(journal, api, config, resolveBinding, dependencies) {
   const records = new NativeReceivers(journal);
   let driverSocket = config.interactive?.herdrSocketPath;
   const rpc = dependencies.rpc ?? ((method, params) => herdrRpc(driverSocket, method, params));

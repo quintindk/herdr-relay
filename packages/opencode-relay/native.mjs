@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { supportingInput, humanInput, agentReference, agentSelectionInput, modelReference, modelSelectionInput } from './native-input.mjs';
 import { digest, requireValue } from '../../src/protocol.mjs';
+import { SPAN_KIND, withSpan } from '../../src/telemetry.mjs';
 
 function check(condition, code) {
   if (!condition) throw Object.assign(new Error(code), { code });
@@ -25,66 +26,76 @@ export class NativeOpenCodeV2 {
     this.identity = structuredClone(identity);
   }
 
-  async verify() {
-    const session = await this.client.session.get({ sessionID: this.identity.sessionId });
-    requireValue(session?.id === this.identity.sessionId && typeof session.projectID === 'string' && session.projectID.trim() &&
-      session.location?.directory === this.identity.directory && session.time?.created === this.identity.createdAt &&
-      !session.time.archived && !session.revert, 'native_identity_mismatch',
-      '[native_identity_mismatch] The saved OpenCode conversation identity no longer matches. Stop and ask the human or coordinator to inspect the exact chat, workspace and pinned binding. Do not automatically reattach, replace the agent or replay work.', 409);
-    requireValue(session.projectID === this.identity.projectId, 'native_project_identity_changed',
-      '[native_project_identity_changed] OpenCode reports a different project ID for the same conversation, workspace and creation time. The saved binding is no longer verified. Ask the human or coordinator to inspect and refresh that binding explicitly. Do not adopt the new project ID or replay work automatically.', 409);
-    return session;
+  verify() {
+    return withSpan('opencode.session_verify', { kind: SPAN_KIND.CLIENT }, async span => {
+      const session = await this.client.session.get({ sessionID: this.identity.sessionId });
+      requireValue(session?.id === this.identity.sessionId && typeof session.projectID === 'string' && session.projectID.trim() &&
+        session.location?.directory === this.identity.directory && session.time?.created === this.identity.createdAt &&
+        !session.time.archived && !session.revert, 'native_identity_mismatch',
+        '[native_identity_mismatch] The saved OpenCode conversation identity no longer matches. Stop and ask the human or coordinator to inspect the exact chat, workspace and pinned binding. Do not automatically reattach, replace the agent or replay work.', 409);
+      requireValue(session.projectID === this.identity.projectId, 'native_project_identity_changed',
+        '[native_project_identity_changed] OpenCode reports a different project ID for the same conversation, workspace and creation time. The saved binding is no longer verified. Ask the human or coordinator to inspect and refresh that binding explicitly. Do not adopt the new project ID or replay work automatically.', 409);
+      if (span.isRecording()) span.setAttribute('session.id', session.id);
+      return session;
+    });
   }
 
   // Presence is not observation evidence. Do not page the transcript to learn
   // whether this exact chat is running.
-  async availability() {
-    await this.verify();
-    const active = await this.client.session.active();
-    check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
-    return Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available';
+  availability() {
+    return withSpan('opencode.session_availability', { kind: SPAN_KIND.CLIENT }, async () => {
+      await this.verify();
+      const active = await this.client.session.active();
+      check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
+      return Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available';
+    });
   }
 
-  async snapshot() {
-    await this.verify();
-    const messages = [];
-    const cursors = new Set();
-    const ids = new Set();
-    let cursor;
-    do {
-      const page = await this.client.message.list({ sessionID: this.identity.sessionId,
-        ...(cursor ? { cursor } : { order: 'asc', limit: 100 }) });
-      check(page && Array.isArray(page.data) && page.cursor, 'invalid_native_response');
-      for (const message of page.data) {
-        check(message && typeof message.id === 'string' && !ids.has(message.id), 'invalid_native_response');
-        ids.add(message.id);
-      }
-      messages.push(...page.data);
-      cursor = page.cursor.next;
-      check(!cursor || typeof cursor === 'string' && !cursors.has(cursor), 'invalid_native_cursor');
-      if (cursor) cursors.add(cursor);
-      check(messages.length <= 10000, 'native_snapshot_incomplete');
-    } while (cursor);
-    const [active, inbox] = await Promise.all([
-      this.client.session.active(), this.client.session.inbox.list({ sessionID: this.identity.sessionId }),
-    ]);
-    check(active && typeof active === 'object' && !Array.isArray(active) && Array.isArray(inbox), 'invalid_native_response');
-    const session = await this.verify();
-    return { messages, idle: !active[this.identity.sessionId], inbox,
-      ...(agentReference(session.agent) ? { agent: session.agent } : {}),
-      ...(session.model ? { model: structuredClone(session.model) } : {}) };
+  snapshot() {
+    return withSpan('opencode.session_snapshot', { kind: SPAN_KIND.CLIENT }, async span => {
+      await this.verify();
+      const messages = [];
+      const cursors = new Set();
+      const ids = new Set();
+      let cursor;
+      do {
+        const page = await this.client.message.list({ sessionID: this.identity.sessionId,
+          ...(cursor ? { cursor } : { order: 'asc', limit: 100 }) });
+        check(page && Array.isArray(page.data) && page.cursor, 'invalid_native_response');
+        for (const message of page.data) {
+          check(message && typeof message.id === 'string' && !ids.has(message.id), 'invalid_native_response');
+          ids.add(message.id);
+        }
+        messages.push(...page.data);
+        cursor = page.cursor.next;
+        check(!cursor || typeof cursor === 'string' && !cursors.has(cursor), 'invalid_native_cursor');
+        if (cursor) cursors.add(cursor);
+        check(messages.length <= 10000, 'native_snapshot_incomplete');
+      } while (cursor);
+      if (span.isRecording()) span.setAttributes({ page_count: cursors.size + 1, item_count: messages.length });
+      const [active, inbox] = await Promise.all([
+        this.client.session.active(), this.client.session.inbox.list({ sessionID: this.identity.sessionId }),
+      ]);
+      check(active && typeof active === 'object' && !Array.isArray(active) && Array.isArray(inbox), 'invalid_native_response');
+      const session = await this.verify();
+      return { messages, idle: !active[this.identity.sessionId], inbox,
+        ...(agentReference(session.agent) ? { agent: session.agent } : {}),
+        ...(session.model ? { model: structuredClone(session.model) } : {}) };
+    });
   }
 
-  async send(invocation, options) {
-    await this.verify();
-    check(typeof invocation.messageId === 'string' && invocation.messageId &&
-      typeof invocation.prompt === 'string' && invocation.prompt, 'invalid_native_invocation');
-    // Durable callers persist intent; explicitly best-effort run notices do not.
-    // All callers enforce local admission. No retry or atomic idle-and-send claim.
-    return this.client.session.prompt({ sessionID: this.identity.sessionId,
-      id: invocation.messageId, text: invocation.prompt, delivery: 'queue', metadata: { herdrRelayInvocation: invocation.messageId,
-        ...(invocation.noticeKind ? { herdrRelayNotice: invocation.noticeKind } : {}),
-        ...(invocation.runResultNotice ? { herdrRelayRunResult: invocation.runResultNotice } : {}) } }, options);
+  send(invocation, options) {
+    return withSpan('opencode.session_prompt', { kind: SPAN_KIND.CLIENT }, async () => {
+      await this.verify();
+      check(typeof invocation.messageId === 'string' && invocation.messageId &&
+        typeof invocation.prompt === 'string' && invocation.prompt, 'invalid_native_invocation');
+      // Durable callers persist intent; explicitly best-effort run notices do not.
+      // All callers enforce local admission. No retry or atomic idle-and-send claim.
+      return this.client.session.prompt({ sessionID: this.identity.sessionId,
+        id: invocation.messageId, text: invocation.prompt, delivery: 'queue', metadata: { herdrRelayInvocation: invocation.messageId,
+          ...(invocation.noticeKind ? { herdrRelayNotice: invocation.noticeKind } : {}),
+          ...(invocation.runResultNotice ? { herdrRelayRunResult: invocation.runResultNotice } : {}) } }, options);
+    });
   }
 }
 

@@ -1,5 +1,81 @@
 import { randomUUID } from 'node:crypto';
+import { renameSync, writeFileSync } from 'node:fs';
 import { digest, now, requireValue } from './protocol.mjs';
+
+export function onReceiverSettingsChange(journal, refresh, clock = Date.now) {
+  let lastVersion, failure;
+  return async () => {
+    const version = journal.settingsVersion();
+    if (version === lastVersion || (failure?.version === version && clock() < failure.retryAt)) return;
+    // A writer can change the registry while a binding is being loaded. Do not
+    // mark that newer version as consumed by the refresh's earlier snapshot.
+    let observed;
+    const versionUnchanged = () => (observed ??= journal.settingsVersion()) === version;
+    if (await refresh(versionUnchanged) === false) {
+      failure = { version, retryAt: clock() + 5_000 };
+      return;
+    }
+    failure = undefined;
+    if (versionUnchanged()) lastVersion = version;
+  };
+}
+
+export function receiverWorkerIndex({ path, nodeId, bindings, historicalBindings, contextFiles }) {
+  let previousDigest;
+  return deleted => {
+    const sessions = {};
+    for (const binding of historicalBindings.values()) if (!deleted.has(binding.agentId)) sessions[binding.identity.sessionId] = contextFiles.get(binding.id);
+    for (const binding of bindings.values()) if (binding.receiverGeneration) sessions[binding.identity.sessionId] = contextFiles.get(binding.id);
+    const value = { nodeId, sessions }, hash = digest(value);
+    if (hash === previousDigest) return;
+    writeFileSync(`${path}.new`, JSON.stringify(value), { mode: 0o600 });
+    renameSync(`${path}.new`, path);
+    previousDigest = hash;
+  };
+}
+
+export function receiverHotLoad({ receivers, loadBinding, publishWorkerIndex }) {
+  return async entry => {
+    const binding = await loadBinding(entry);
+    if (binding) {
+      // A live load changes the index outside the settings-gated refresh.
+      receivers.journal.bumpSettingsEpoch();
+      publishWorkerIndex(receivers.deletedSet());
+    }
+    return binding;
+  };
+}
+
+export function receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, loadBinding, publishWorkerIndex, reportError, clock }) {
+  const prune = ({ deleted, active }) => {
+    for (const [agentId, binding] of bindings) {
+      if (deleted.has(agentId) || (active.has(agentId) && active.get(agentId)?.id !== binding.id)) bindings.delete(agentId);
+    }
+    for (const [identity, agentId] of nativeEndpoints) if (deleted.has(agentId)) nativeEndpoints.delete(identity);
+  };
+  return onReceiverSettingsChange(receivers.journal, async versionUnchanged => {
+    let registry = receivers.resolveAll();
+    // A durable designation fences the old receiver even if its replacement
+    // cannot be loaded. Historical bindings remain available to pinned work.
+    prune(registry);
+    let complete = true;
+    for (const entry of registry.loadable) {
+      if (historicalBindings.has(entry.id)) continue;
+      try { await loadBinding(entry); }
+      catch (error) { complete = false; reportError(error); }
+    }
+    if (!versionUnchanged()) {
+      registry = receivers.resolveAll();
+      prune(registry);
+    }
+    for (const [agentId, entry] of registry.active) {
+      const binding = entry && historicalBindings.get(entry.id);
+      if (binding && !registry.deleted.has(binding.agentId)) bindings.set(agentId, binding);
+    }
+    publishWorkerIndex(registry.deleted);
+    return complete;
+  }, clock);
+}
 
 // These records share the node journal's transaction boundary with admission.
 // An attachment fences new admissions before its backend mutation is attempted.
@@ -12,11 +88,28 @@ export class NativeReceivers {
   }
   put(key, value) {
     this.journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value));
+    if (/^(enrolment|receiver|native-binding|agent-deleted|attachment|retired-binding):/.test(key)) this.journal.bumpSettingsEpoch();
     return value;
   }
+  entries(prefix) {
+    return this.journal.db.prepare('SELECT key,value FROM settings WHERE key LIKE ? ORDER BY key').all(`${prefix}:%`)
+      .map(row => [row.key.slice(prefix.length + 1), JSON.parse(row.value)]);
+  }
   list(prefix) {
-    return this.journal.db.prepare('SELECT value FROM settings WHERE key LIKE ? ORDER BY key').all(`${prefix}:%`).map(row => JSON.parse(row.value))
-      .filter(item => prefix !== 'enrolment' || !this.isDeleted(item.id));
+    const deleted = prefix === 'enrolment' ? this.deletedSet() : null;
+    return this.entries(prefix).map(([, item]) => item).filter(item => !deleted?.has(item.id));
+  }
+  deletedSet() {
+    return new Set(this.journal.db.prepare("SELECT key FROM settings WHERE key LIKE 'agent-deleted:%'").all()
+      .map(row => row.key.slice('agent-deleted:'.length)));
+  }
+  resolveAll() {
+    const deleted = this.deletedSet();
+    const stored = new Map(this.entries('native-binding'));
+    const receivers = new Map(this.entries('receiver'));
+    const active = new Map(this.entries('enrolment').map(([, { id }]) => [id, receivers.get(id)])
+      .filter(([id]) => !deleted.has(id)).map(([id, receiver]) => [id, receiver?.state === 'active' ? stored.get(receiver.bindingId) : null]));
+    return { deleted, active, loadable: this.loadableBindings(deleted, stored.values()) };
   }
   isDeleted(agentId) { return !!this.get(`agent-deleted:${agentId}`); }
   markDeleted(agent) {
@@ -37,15 +130,15 @@ export class NativeReceivers {
     });
   }
   receiver(agentId) { return this.get(`receiver:${agentId}`); }
-  loadableBindings() {
+  loadableBindings(deleted = this.deletedSet(), bindings = this.list('native-binding')) {
     const operations = new Map();
     for (const operation of this.list('attachment')) {
       const id = operation.binding?.id;
       if (!operations.has(id)) operations.set(id, []);
       operations.get(id).push(operation);
     }
-    return this.list('native-binding').filter(binding => {
-      if (this.isDeleted(binding.agentId)) return false;
+    return [...bindings].filter(binding => {
+      if (deleted.has(binding.agentId)) return false;
       const linked = operations.get(binding.id);
       if (!linked?.length || linked.some(operation => operation.state !== 'refused')) return true;
       // A rejected preparation is retained evidence, not a historical receiver.
@@ -78,8 +171,7 @@ export class NativeReceivers {
         digest(currentBinding.identity) === digest(identity)) {
         return this.put(`attachment:${key}`, { key, digest: digest(request), expectedGeneration, state: 'existing', binding: currentBinding });
       }
-      requireValue(!this.journal.works().some(work => work.state !== 'administratively_abandoned' && work.nativeConversationId === identity.sessionId &&
-        !['completed', 'cancelled', 'failed', 'rejected', 'in_review'].includes(work.execution.state)),
+      requireValue(!this.journal.openWorkForConversation(identity.sessionId).some(work => work.execution.state !== 'in_review'),
         'native_session_reserved', 'This historical chat still has pinned work. Resume it without claiming a new binding', 409);
       const generation = expectedGeneration + 1;
       const originalId = `binding_${digest([agentId, generation, identity.sessionId])}`;

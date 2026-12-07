@@ -1,9 +1,14 @@
 import { connect } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { RelayRuntime } from './rpc.mjs';
+import { SPAN_KIND, withSpan } from '../../src/telemetry.mjs';
 
 let sequence = Date.now();
-export const requestHerdr = (environment, method, params) => new Promise((resolve, reject) => {
+const herdrMethods = new Set(['session.snapshot', 'workspace.rename', 'pane.report_agent_session']);
+export const requestHerdr = (environment, method, params) => withSpan('herdr.rpc', { kind: SPAN_KIND.CLIENT,
+  attributes: { 'herdr.operation': herdrMethods.has(method) ? method : 'other' } }, () => sendRequest(environment, method, params));
+
+const sendRequest = (environment, method, params) => new Promise((resolve, reject) => {
   const id = `relay-tui-${++sequence}`, socket = connect(environment.HERDR_SOCKET_PATH);
   let data = '', done = false;
   const finish = (error, result) => { if (done) return; done = true; clearTimeout(timer); socket.destroy(); error ? reject(error) : resolve(result); };
@@ -20,6 +25,10 @@ export const requestHerdr = (environment, method, params) => new Promise((resolv
 });
 
 export async function renameHerdrWorkspace(ctx, receipt, { environment = process.env, current, request = requestHerdr } = {}) {
+  return withSpan('herdr.rename_workspace', {}, span => renameWorkspace(ctx, receipt, environment, current, request, span));
+}
+
+async function renameWorkspace(ctx, receipt, environment, current, request, span) {
   if (environment.HERDR_ENV !== '1') return { state: 'not_in_herdr' };
   if (!isAbsolute(environment.HERDR_SOCKET_PATH ?? '') || !environment.HERDR_PANE_ID || !environment.HERDR_WORKSPACE_ID || !environment.HERDR_TAB_ID) throw Error('Herdr caller placement is unavailable');
   const name = receipt.agentName;
@@ -41,6 +50,7 @@ export async function renameHerdrWorkspace(ctx, receipt, { environment = process
     if (agent?.agent !== 'opencode' || agent.agent_session?.kind !== 'id' || agent.agent_session?.value !== receipt.sessionId) throw Error('Herdr has not confirmed this receiving chat');
   }
   check();
+  if (span.isRecording()) span.setAttribute('session.id', receipt.sessionId);
   if (workspace.label === name) return { state: 'already_named', workspaceId: pane.workspace_id };
   await request(environment, 'workspace.rename', { workspace_id: pane.workspace_id, label: name });
   return { state: 'renamed', workspaceId: pane.workspace_id };
@@ -59,6 +69,9 @@ export function registerHerdrSession(ctx, { selectedSession, record = () => {}, 
     if (fingerprint === reported && driverReported) return;
     if (fingerprint !== reported) driverReported = false;
     busy = true;
+    return withSpan('herdr.report_session', {}, span => publishSession(selected, fingerprint, span));
+  };
+  const publishSession = async (selected, fingerprint, span) => {
     try {
       const snapshot = (await report('session.snapshot', {})).snapshot;
       const pane = snapshot?.panes?.find(p => p.pane_id === environment.HERDR_PANE_ID);
@@ -66,6 +79,7 @@ export function registerHerdrSession(ctx, { selectedSession, record = () => {}, 
       if (selected) {
         const session = await ctx.client.session.get({ sessionID: selected });
         if (session.location?.directory !== pane.cwd) throw Error('Native session and caller workspace differ');
+        if (span.isRecording() && session.id === selected) span.setAttribute('session.id', session.id);
       }
       if (closed || selectedSession() !== selected) return;
       // Herdr's installed OpenCode integration v12 defines this selection
@@ -78,7 +92,10 @@ export function registerHerdrSession(ctx, { selectedSession, record = () => {}, 
       if (selected && ctx.client?.rpc) await ctx.client.rpc(RelayRuntime).interactiveDriver({ sessionId: selected, herdrSocketPath: environment.HERDR_SOCKET_PATH },
         { location: ctx.location ?? ctx.data.location.default() });
       if (!closed && selectedSession() === selected) driverReported = true;
-    } catch { nextRetry = Date.now() + 5000; record({ type: 'herdr_session_report_failed', sessionId: selected }); }
+    } catch {
+      if (span.isRecording()) span.setStatus({ code: 2 });
+      nextRetry = Date.now() + 5000; record({ type: 'herdr_session_report_failed', sessionId: selected });
+    }
     finally { busy = false; }
   };
   const timer = interval(() => tick(), 500); timer.unref?.(); void tick();

@@ -1,3 +1,5 @@
+import { instrumentDatabase } from './telemetry-sqlite.mjs';
+import { withSpan, withSpanSync } from './telemetry.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -7,6 +9,19 @@ import { publicationOutcome, definitivePublicationRefusal } from './publication-
 import { assertNotCompacting } from './compact-lock.mjs';
 
 export const abandonedWork = work => work?.state === 'administratively_abandoned';
+export const hasBackendExecution = execution => Boolean(execution.headlessScheduled || Number.isSafeInteger(execution.revision));
+// Older offline schedules retained a synthetic `accepted` projection on
+// completed work even though there was no backend execution to settle.
+const localOnlySettled = ({ execution, state }) => state === 'settled' && execution.localOccurrence === true && !hasBackendExecution(execution);
+const readOpenWork = rows => rows.map(row => JSON.parse(row.data)).filter(work => !localOnlySettled(work));
+// Acceptance reserves the binding even before native intent and after local
+// settlement, until the backend terminal state is projected into the journal.
+export const reservesBinding = work => {
+  const { execution, state } = work;
+  return !localOnlySettled(work) && !abandonedWork(work) &&
+    !['completed', 'cancelled', 'rejected', 'failed', 'in_review'].includes(execution.state) &&
+    (execution.state === 'accepted' || ['intent', 'observing', 'uncertain', 'conflict', 'admitted', 'native_finished'].includes(state));
+};
 export const commandWorkId = command => command.payload?.executionId ?? command.payload?.parentExecutionId ??
   (command.action === 'schedule.ask' ? command.payload?.occurrenceId :
     command.action.startsWith('execution.') || ['schedule.publish', 'schedule.fail'].includes(command.action) ? command.payload?.id : undefined);
@@ -14,6 +29,8 @@ export const commandWorkId = command => command.payload?.executionId ?? command.
 const workField = path => `CASE WHEN json_valid(data) THEN json_extract(data,'$.${path}') END`;
 const openExecution = `COALESCE(${workField('execution.state')},'') NOT IN ('completed','cancelled','failed','rejected')`;
 const workAgent = workField('execution.targetAgentId');
+const workBinding = workField('bindingId');
+const workConversation = workField('nativeConversationId');
 const openWork = `state <> 'administratively_abandoned' AND ${openExecution}`;
 // Terminal backend state is not always local settlement. Keep rows that still
 // need a terminal-unresolved record, as well as all interactive continuations.
@@ -31,7 +48,7 @@ export class NodeJournal {
     requireValue(Number.isSafeInteger(maxPending) && maxPending > 0, 'invalid_capacity', 'Positive outbox capacity required');
     this.stateDirectory = path === ':memory:' ? null : dirname(resolve(path));
     if (this.stateDirectory) assertNotCompacting(this.stateDirectory);
-    this.db = new DatabaseSync(path);
+    this.db = instrumentDatabase(new DatabaseSync(path), { name: 'node' });
     if (path !== ':memory:') chmodSync(path, 0o600);
     requireValue(this.db.prepare('PRAGMA user_version').get().user_version <= 1,
       'unsupported_schema', 'Node journal schema is newer than this build');
@@ -47,7 +64,11 @@ export class NodeJournal {
     this.db.exec('CREATE TABLE IF NOT EXISTS execution_history(id TEXT PRIMARY KEY,data TEXT NOT NULL)');
     this.db.exec('CREATE TABLE IF NOT EXISTS cached_entities(kind TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(kind,id))');
     this.db.exec(`CREATE INDEX IF NOT EXISTS work_for_tick ON work(id) WHERE ${tickWork};
-      CREATE INDEX IF NOT EXISTS open_work_by_agent ON work(${workAgent},id) WHERE ${openWork};`);
+      CREATE INDEX IF NOT EXISTS open_work_by_agent ON work(${workAgent},id) WHERE ${openWork};
+      CREATE INDEX IF NOT EXISTS open_work_by_binding ON work(${workBinding},id) WHERE ${openWork};
+      CREATE INDEX IF NOT EXISTS open_work_by_conversation ON work(${workConversation},id) WHERE ${openWork};
+      CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state);
+      CREATE INDEX IF NOT EXISTS notices_state ON notices(state);`);
     this.db.exec('PRAGMA user_version=1');
     const identity = canonical({ nodeId, instanceId });
     const existing = this.db.prepare('SELECT value FROM settings WHERE key=?').get('identity');
@@ -56,49 +77,60 @@ export class NodeJournal {
     this.nodeId = nodeId;
     this.instanceId = instanceId;
     this.maxPending = maxPending;
+    this.localSettingsEpoch = 0;
   }
+  bumpSettingsEpoch() { this.localSettingsEpoch++; }
+  settingsVersion() { return `${this.db.prepare('PRAGMA data_version').get().data_version}:${this.localSettingsEpoch}`; }
   close() { this.db.close(); }
   transaction(fn) {
     if (this.inTransaction) return fn();
-    if (this.stateDirectory) assertNotCompacting(this.stateDirectory);
-    this.db.exec('BEGIN IMMEDIATE');
-    this.inTransaction = true;
-    try { const result = fn(); this.db.exec('COMMIT'); return result; }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    finally { this.inTransaction = false; }
+    return withSpanSync('store.transaction', { 'db.name': 'node' }, () => {
+      if (this.stateDirectory) assertNotCompacting(this.stateDirectory);
+      this.db.exec('BEGIN IMMEDIATE');
+      this.inTransaction = true;
+      try { const result = fn(); this.db.exec('COMMIT'); return result; }
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      finally { this.inTransaction = false; }
+    });
   }
   cursor() { return this.db.prepare('SELECT value FROM settings WHERE key=?').get('cursor')?.value; }
   reconcileSnapshot(snapshot) {
-    requireValue(snapshot.instanceId === this.instanceId && snapshot.protocol === 'relay/0.2' && snapshot.collections &&
-      typeof snapshot.cursor === 'string', 'snapshot_identity_mismatch', 'Snapshot must belong to the pinned native backend');
-    const events = [];
-    for (const kind of ['task', 'comment', 'agent', 'node']) for (const entity of snapshot.collections[kind] ?? []) {
-      const seen = kind === 'node' ? snapshot.presence?.nodes?.[entity.id] :
-        kind === 'agent' && !entity.deletedAt ? snapshot.presence?.agents?.[entity.id] : undefined;
-      events.push({ id: `snapshot:${kind}:${entity.id}:${entity.revision}`, type: `${kind}.snapshot`, entityId: entity.id,
-        revision: entity.revision, data: typeof seen === 'string' ? { ...entity, lastSeenAt: seen } : entity });
-    }
-    for (const execution of snapshot.collections.execution ?? []) events.push({ id: `snapshot:execution:${execution.id}:${execution.revision}`,
-      type: 'execution.snapshot', entityId: execution.id, revision: execution.revision, data: execution });
-    for (const question of snapshot.collections.question ?? []) if (question.status === 'open') events.push({
-      id: `snapshot:question:${question.id}:${question.revision}`, type: 'question.ask', entityId: question.id, revision: question.revision, data: question });
-    for (const schedule of snapshot.collections.schedule ?? []) events.push({ id: `snapshot:schedule:${schedule.id}:${schedule.revision}`,
-      type: schedule.transfer?.state === 'requested' ? 'schedule.transfer_request' : schedule.cancelled ? 'schedule.cancel' : 'schedule.install',
-      entityId: schedule.id, revision: schedule.revision, data: schedule });
-    for (const request of snapshot.collections.provision_request ?? []) events.push({ id: `snapshot:provision:${request.id}:${request.revision}`,
-      type: 'interactive.request', entityId: request.id, revision: request.revision, data: request });
-    for (const request of snapshot.collections.grant_request ?? []) events.push({
-      id: `snapshot:grant-request:${request.id}:${request.revision}`, type: 'grant.request_decide', entityId: request.id, revision: request.revision, data: request });
-    for (const setup of snapshot.collections.headless_setup ?? []) events.push({ id: `snapshot:headless:${setup.id}:${setup.revision}`,
-      type: 'headless.request', entityId: setup.id, revision: setup.revision, data: setup });
-    for (const message of snapshot.collections.message ?? []) events.push({ id: `snapshot:message:${message.id}:${message.revision}`,
-      type: 'message.snapshot', entityId: message.id, revision: message.revision, data: message });
-    // Native delivery intent/history is never replaced from a shared snapshot.
-    // Only newer backend projections and new addressed work are merged. Node
-    // and agent snapshots are cache projections, not immutable inbox records.
-    this.consume({ items: events, cursor: snapshot.cursor });
+    return withSpanSync('node.reconcile_snapshot', {}, () => {
+      requireValue(snapshot.instanceId === this.instanceId && snapshot.protocol === 'relay/0.2' && snapshot.collections &&
+        typeof snapshot.cursor === 'string', 'snapshot_identity_mismatch', 'Snapshot must belong to the pinned native backend');
+      const events = [];
+      for (const kind of ['task', 'comment', 'agent', 'node']) for (const entity of snapshot.collections[kind] ?? []) {
+        const seen = kind === 'node' ? snapshot.presence?.nodes?.[entity.id] :
+          kind === 'agent' && !entity.deletedAt ? snapshot.presence?.agents?.[entity.id] : undefined;
+        events.push({ id: `snapshot:${kind}:${entity.id}:${entity.revision}`, type: `${kind}.snapshot`, entityId: entity.id,
+          revision: entity.revision, data: typeof seen === 'string' ? { ...entity, lastSeenAt: seen } : entity });
+      }
+      for (const execution of snapshot.collections.execution ?? []) events.push({ id: `snapshot:execution:${execution.id}:${execution.revision}`,
+        type: 'execution.snapshot', entityId: execution.id, revision: execution.revision, data: execution });
+      for (const question of snapshot.collections.question ?? []) if (question.status === 'open') events.push({
+        id: `snapshot:question:${question.id}:${question.revision}`, type: 'question.ask', entityId: question.id, revision: question.revision, data: question });
+      for (const schedule of snapshot.collections.schedule ?? []) events.push({ id: `snapshot:schedule:${schedule.id}:${schedule.revision}`,
+        type: schedule.transfer?.state === 'requested' ? 'schedule.transfer_request' : schedule.cancelled ? 'schedule.cancel' : 'schedule.install',
+        entityId: schedule.id, revision: schedule.revision, data: schedule });
+      for (const request of snapshot.collections.provision_request ?? []) events.push({ id: `snapshot:provision:${request.id}:${request.revision}`,
+        type: 'interactive.request', entityId: request.id, revision: request.revision, data: request });
+      for (const request of snapshot.collections.grant_request ?? []) events.push({
+        id: `snapshot:grant-request:${request.id}:${request.revision}`, type: 'grant.request_decide', entityId: request.id, revision: request.revision, data: request });
+      for (const setup of snapshot.collections.headless_setup ?? []) events.push({ id: `snapshot:headless:${setup.id}:${setup.revision}`,
+        type: 'headless.request', entityId: setup.id, revision: setup.revision, data: setup });
+      for (const message of snapshot.collections.message ?? []) events.push({ id: `snapshot:message:${message.id}:${message.revision}`,
+        type: 'message.snapshot', entityId: message.id, revision: message.revision, data: message });
+      // Native delivery intent/history is never replaced from a shared snapshot.
+      // Only newer backend projections and new addressed work are merged. Node
+      // and agent snapshots are cache projections, not immutable inbox records.
+      this.consume({ items: events, cursor: snapshot.cursor });
+    });
   }
   consume(page) {
+    return withSpanSync('node.journal_consume', {}, () => this.#consume(page));
+  }
+
+  #consume(page) {
     requireValue(Array.isArray(page.items) && typeof page.cursor === 'string' &&
       page.items.every(event => event && typeof event.id === 'string' && event.id && typeof event.type === 'string' &&
         typeof event.entityId === 'string' && Number.isSafeInteger(event.revision) && event.revision > 0 && event.data &&
@@ -149,16 +181,20 @@ export class NodeJournal {
           if (!oldEntity || oldEntity.revision <= event.revision) {
             this.db.prepare(`INSERT INTO cached_entities VALUES (?,?,?)
               ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data`).run(cacheKind, event.entityId, JSON.stringify({ entity: event.data, fetchedAt: now() }));
-            if (cacheKind === 'agent' && event.data.nodeId === this.nodeId && event.data.deletedAt)
+            if (cacheKind === 'agent' && event.data.nodeId === this.nodeId && event.data.deletedAt) {
               this.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
                 .run(`agent-deleted:${event.entityId}`, JSON.stringify(event.data));
+              this.bumpSettingsEpoch();
+            }
             // The backend owns confirmed display-name changes. Apply them to
             // local enrolment metadata, never to receiver identity or policy.
             if (cacheKind === 'agent' && event.data.nodeId === this.nodeId && Number.isSafeInteger(event.data.nameRevision) && event.data.nameRevision > 0) {
               const key = `enrolment:${event.entityId}`, row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
               const enrolment = row && JSON.parse(row.value);
-              if (enrolment && enrolment.directory === event.data.directory && (enrolment.nameRevision ?? 0) < event.data.nameRevision)
+              if (enrolment && enrolment.directory === event.data.directory && (enrolment.nameRevision ?? 0) < event.data.nameRevision) {
                 this.db.prepare('UPDATE settings SET value=? WHERE key=?').run(JSON.stringify({ ...enrolment, name: event.data.name, nameRevision: event.data.nameRevision }), key);
+                this.bumpSettingsEpoch();
+              }
             }
           }
         }
@@ -230,7 +266,25 @@ export class NodeJournal {
   works() { return this.db.prepare('SELECT data FROM work ORDER BY id').all().map(row => JSON.parse(row.data)); }
   workForTick() { return this.db.prepare(`SELECT data FROM work WHERE ${tickWork} ORDER BY id`).all().map(row => JSON.parse(row.data)); }
   openWorkForAgent(agentId) {
-    return this.db.prepare(`SELECT data FROM work WHERE ${openWork} AND ${workAgent}=? ORDER BY id`).all(agentId).map(row => JSON.parse(row.data));
+    return readOpenWork(this.db.prepare(`SELECT data FROM work WHERE ${openWork} AND ${workAgent}=? ORDER BY id`).all(agentId));
+  }
+  openWorkForBinding(bindingId) {
+    return readOpenWork(this.db.prepare(`SELECT data FROM work WHERE ${openWork} AND ${workBinding}=? ORDER BY id`).all(bindingId));
+  }
+  openWorkForConversation(sessionId) {
+    return readOpenWork(this.db.prepare(`SELECT data FROM work WHERE ${openWork} AND ${workConversation}=? ORDER BY id`).all(sessionId));
+  }
+  unsettledWorkForBinding(bindingId) {
+    return this.db.prepare(`SELECT data FROM work WHERE ${tickWork} AND ${workBinding}=? ORDER BY id`).all(bindingId).map(row => JSON.parse(row.data));
+  }
+  terminalUnresolvedWorkForBinding(bindingId) {
+    return !!this.db.prepare(`SELECT 1 FROM work WHERE state='terminal_unresolved' AND ${workBinding}=? LIMIT 1`).get(bindingId);
+  }
+  worksForBinding(bindingId) {
+    return this.db.prepare(`SELECT data FROM work WHERE ${workBinding}=? ORDER BY id`).all(bindingId).map(row => JSON.parse(row.data));
+  }
+  retainedWorkForAgent(agentId) {
+    return this.db.prepare(`SELECT data FROM work WHERE state <> 'administratively_abandoned' AND ${workAgent}=? ORDER BY id`).all(agentId).map(row => JSON.parse(row.data));
   }
   assertReceiver(binding) {
     requireValue(!this.db.prepare('SELECT 1 FROM settings WHERE key=?').get(`agent-deleted:${binding.agentId}`),
@@ -367,61 +421,65 @@ export class NodeJournal {
     return this.flushing;
   }
   async flushPending(api) {
-    for (const row of this.db.prepare("SELECT data FROM outbox WHERE state='pending' ORDER BY rowid").all()) {
-      const item = JSON.parse(row.data);
-      const ownerId = commandWorkId(item.command);
-      if (typeof ownerId === 'string' && abandonedWork(this.work(ownerId))) continue;
-      let requestStarted = false, backendReplied = false;
-      // Native backend commands compare payloads and persist idempotency receipts.
-      // The same immutable command can therefore be retried after a lost reply.
-      try {
-        const admission = await this.beforePublish?.(item);
-        if (admission === false) continue;
-        if (admission === 'supersede' || admission?.refused) {
-          this.recordPublication({ ...item, state: 'superseded', outcome: 'refused', applied: false,
-            error: admission.reason ?? 'stale_input_revision', ...(admission.executionRevision ? { fencedExecutionRevision: admission.executionRevision } : {}) });
-          continue;
+    return withSpan('node.journal_flush', {}, async () => {
+      for (const row of this.db.prepare("SELECT data FROM outbox WHERE state='pending' ORDER BY rowid").all()) {
+        const item = JSON.parse(row.data);
+        const ownerId = commandWorkId(item.command);
+        if (typeof ownerId === 'string' && abandonedWork(this.work(ownerId))) continue;
+        let requestStarted = false, backendReplied = false;
+        // Native backend commands compare payloads and persist idempotency receipts.
+        // The same immutable command can therefore be retried after a lost reply.
+        try {
+          const admission = await this.beforePublish?.(item);
+          if (admission === false) continue;
+          if (admission === 'supersede' || admission?.refused) {
+            this.recordPublication({ ...item, state: 'superseded', outcome: 'refused', applied: false,
+              error: admission.reason ?? 'stale_input_revision', ...(admission.executionRevision ? { fencedExecutionRevision: admission.executionRevision } : {}) });
+            continue;
+          }
+          if (admission?.recordedReceipt) {
+            this.recordPublication({ ...item, state: 'recorded', receipt: admission.recordedReceipt, reconciledWithoutReplay: true });
+            continue;
+          }
+          item.attemptedAt ??= now();
+          if (this.receipt(item.command.key)?.state !== 'pending' || this.recordPublication(item).state !== 'pending') continue;
+          requestStarted = true;
+          const receipt = await api('POST', '/v1/commands', item.command); backendReplied = true;
+          if (item.command.action === 'interactive.dispatch') requireValue(receipt?.id === item.command.payload.executionId && receipt.taskId === item.command.payload.taskId,
+            'invalid_backend_response', 'Interactive dispatch receipt differs from the original task/execution', 502);
+          const recorded = { ...item, state: 'recorded', receipt, ...(item.command.action === 'interactive.dispatch' ? { outcome: 'applied', applied: true, error: undefined } : {}) };
+          this.recordPublication(recorded);
+        } catch (error) {
+          if (['execution.monitor_result', 'execution.submit'].includes(item.command.action) && error.code === 'monitor_expired') {
+            const skipped = { ...item, state: 'superseded', error: error.code };
+            this.recordPublication(skipped);
+            continue;
+          }
+          const outcome = requestStarted && !backendReplied ? publicationOutcome(item.command, error) : { state: 'pending', outcome: 'uncertain', effectsUncertain: true };
+          const next = { ...item, ...outcome, error: error.code ?? 'transport_uncertain' };
+          this.recordPublication(next);
+          throw error;
         }
-        if (admission?.recordedReceipt) {
-          this.recordPublication({ ...item, state: 'recorded', receipt: admission.recordedReceipt, reconciledWithoutReplay: true });
-          continue;
-        }
-        item.attemptedAt ??= now();
-        if (this.receipt(item.command.key)?.state !== 'pending' || this.recordPublication(item).state !== 'pending') continue;
-        requestStarted = true;
-        const receipt = await api('POST', '/v1/commands', item.command); backendReplied = true;
-        if (item.command.action === 'interactive.dispatch') requireValue(receipt?.id === item.command.payload.executionId && receipt.taskId === item.command.payload.taskId,
-          'invalid_backend_response', 'Interactive dispatch receipt differs from the original task/execution', 502);
-        const recorded = { ...item, state: 'recorded', receipt, ...(item.command.action === 'interactive.dispatch' ? { outcome: 'applied', applied: true, error: undefined } : {}) };
-        this.recordPublication(recorded);
-      } catch (error) {
-        if (['execution.monitor_result', 'execution.submit'].includes(item.command.action) && error.code === 'monitor_expired') {
-          const skipped = { ...item, state: 'superseded', error: error.code };
-          this.recordPublication(skipped);
-          continue;
-        }
-        const outcome = requestStarted && !backendReplied ? publicationOutcome(item.command, error) : { state: 'pending', outcome: 'uncertain', effectsUncertain: true };
-        const next = { ...item, ...outcome, error: error.code ?? 'transport_uncertain' };
-        this.recordPublication(next);
-        throw error;
       }
-    }
+    });
   }
   async poll(api) {
-    let page;
-    const cursors = new Set();
-    do {
-      const cursor = this.cursor();
-      try { page = await api('GET', `/v1/events${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`); }
-      catch (error) {
-        if (error.code !== 'cursor_expired') throw error;
-        this.reconcileSnapshot(await api('GET', '/v1/snapshot'));
-        page = null;
-        continue;
-      }
-      requireValue(!page.hasMore || page.cursor !== cursor && !cursors.has(page.cursor), 'invalid_cursor', 'Event cursor did not advance');
-      cursors.add(page.cursor);
-      this.consume(page);
-    } while (!page || page.hasMore);
+    return withSpan('node.journal_poll', {}, async () => {
+      let page;
+      const cursors = new Set();
+      do {
+        const cursor = this.cursor();
+        try { page = await api('GET', `/v1/events${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`); }
+        catch (error) {
+          if (error.code !== 'cursor_expired') throw error;
+          this.reconcileSnapshot(await api('GET', '/v1/snapshot'));
+          page = null;
+          continue;
+        }
+        requireValue(!page.hasMore || page.cursor !== cursor && !cursors.has(page.cursor), 'invalid_cursor', 'Event cursor did not advance');
+        cursors.add(page.cursor);
+        this.consume(page);
+      } while (!page || page.hasMore);
+    });
   }
 }

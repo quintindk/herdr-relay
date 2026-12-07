@@ -69,7 +69,7 @@ export async function tickHeadlessContractUpdates(journal, api, resolveBinding) 
       if (setup.appliedContractRevision === setup.contract.revision) continue;
       if (receipt?.state === 'recorded') { wait('awaiting_backend_projection', { publicationKeys: [key] }); continue; }
       if (receipt?.state === 'conflict') { wait('activation_acknowledgement_conflict', { publicationKeys: [key] }); continue; }
-      const active = journal.works().filter(w => w.state !== 'administratively_abandoned' && w.execution.targetAgentId === setup.agentId);
+      const active = journal.retainedWorkForAgent(setup.agentId);
       const unsettled = active.filter(w => !['completed', 'cancelled', 'failed', 'rejected'].includes(w.execution.state) ||
         ['conflict', 'uncertain', 'intent', 'observing', 'terminal_unresolved'].includes(w.state));
       if (unsettled.length) { wait('unsettled_work', { executionIds: unsettled.map(w => w.id) }); continue; }

@@ -1,4 +1,5 @@
 import { digest, now, requireValue } from './protocol.mjs';
+import { saveIncompleteSnapshot, snapshotIncomplete } from './native-snapshot-recovery.mjs';
 import { observeV2 } from '../packages/opencode-relay/native.mjs';
 
 export const interactiveWork = (binding, work) => binding?.interactive === true && !binding.headlessSetupId &&
@@ -10,8 +11,8 @@ export const interactiveWork = (binding, work) => binding?.interactive === true 
 // original invocation is immutable, including when recovering a retained conflict.
 export async function reconcileInteractiveWork(journal, binding, work) {
   if (!interactiveWork(binding, work) || work.execution.cancellationRequested) return work;
-  if (work.state === 'conflict' && !work.invocation.interactive && !work.interactiveOwnership) return work;
-  if (journal.workForTick().some(other => other.id !== work.id && other.bindingId === work.bindingId && other.execution.state === 'accepted'))
+  if (work.state === 'conflict' && (work.error === snapshotIncomplete || !work.invocation.interactive && !work.interactiveOwnership)) return work;
+  if (journal.openWorkForBinding(work.bindingId).some(other => other.id !== work.id && other.execution.state === 'accepted'))
     return journal.save({ ...work, state: 'conflict', observation: { state: 'conflict', reason: 'ambiguous_execution_ownership' } });
   const observation = observeV2(await binding.native.snapshot(), { ...work.invocation, interactive: true,
     interactiveModelSelection: work.invocation.interactiveModelSelection === true || work.interactiveModelSelection === true,
@@ -46,7 +47,7 @@ export async function reconcileInteractiveWork(journal, binding, work) {
 export async function previewInteractiveRecovery(journal, binding, work) {
   requireValue(interactiveWork(binding, work) && work.state === 'conflict' && work.observation?.reason === 'concurrent_native_input' &&
     !work.execution.cancellationRequested, 'recovery_ineligible', 'Exact conflicted, uncancelled interactive assignment required');
-  requireValue(!journal.workForTick().some(other => other.id !== work.id && other.bindingId === work.bindingId && other.execution.state === 'accepted'),
+  requireValue(!journal.openWorkForBinding(work.bindingId).some(other => other.id !== work.id && other.execution.state === 'accepted'),
     'recovery_ineligible', 'Multiple accepted assignments on this binding require separate disposition');
   const observation = observeV2(await binding.native.snapshot(), { ...work.invocation, interactive: true,
     interactiveModelSelection: true, interactiveAgentSelection: true });
@@ -80,9 +81,17 @@ export function installInteractionPublicationGuard(journal, resolveBinding, api)
     if (!item.inputRevision) return true;
     const work = journal.work(item.command.payload.executionId ?? item.command.payload.id);
     if (!work) return false;
-    const binding = await resolveBinding(work.execution.targetAgentId, work);
-    if (!binding) return false;
-    const current = await reconcileInteractiveWork(journal, binding, work);
+    if (work.state === 'conflict' && work.error === snapshotIncomplete) return false;
+    let current;
+    try {
+      const binding = await resolveBinding(work.execution.targetAgentId, work);
+      if (!binding) return false;
+      current = await reconcileInteractiveWork(journal, binding, work);
+    } catch (error) {
+      if (error.code !== snapshotIncomplete) throw error;
+      if (work.invocation) saveIncompleteSnapshot(journal, work);
+      return false;
+    }
     if (current.interaction?.revision === item.inputRevision && current.state !== 'conflict') return true;
     if (item.attemptedAt) {
       if (api) {

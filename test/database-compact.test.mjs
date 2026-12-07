@@ -171,6 +171,7 @@ test('backend compaction preserves the complete durable ledger and a node cursor
       for (const [i, raw] of ambiguousEvents.entries()) change.run(90 + i, `ambiguous-${i}`, at, raw);
     });
     durableTables = snapshotTables(store.db, ['changes', 'receipts']);
+    assert.equal(durableTables.schedule_revisions.length, 1);
     durableChanges = rows(store.db, 'changes');
     durableReceipts = rows(store.db, 'receipts');
     store.transaction(() => {
@@ -236,6 +237,7 @@ test('backend compaction preserves the complete durable ledger and a node cursor
 
   const compacted = new BackendStore(path);
   try {
+    assert.equal(compacted.scheduleRevision('schedule', 1).definition.instructions, 'Check again');
     assert.equal(compacted.authenticate(token).id, owner.id);
     assert.deepEqual(compacted.events({ cursor }).items, []);
     // 0.3.0 uses this bound in the otherwise identical events cursor guard.

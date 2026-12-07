@@ -30,6 +30,10 @@ test('installed automation records native results offline and later publishes th
     await tickAutomation(journal, async () => binding, start + 60000);
     await tickAutomation(journal, async () => binding, start + 60000);
     assert.equal(sends, 1);
+    assert.equal(journal.work(work.id).execution.state, 'completed');
+    binding.observe = () => ({ state: 'observed' });
+    await tickAutomation(journal, async () => binding, start + 120000);
+    assert.equal(sends, 2, 'Locally completed work must not block the next offline occurrence while publication awaits connectivity');
     await journal.flush(async (_method, _path, body) => backend.command(node, body));
     assert.equal(backend.all('occurrence').length, 1);
     assert.equal(backend.get('schedule', 'job').appliedRevision, 1);

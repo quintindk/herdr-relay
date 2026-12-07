@@ -1,3 +1,5 @@
+import { instrumentDatabase } from './telemetry-sqlite.mjs';
+import { withSpanSync } from './telemetry.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync } from 'node:fs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -42,12 +44,13 @@ export class BackendStore {
     this.runResultMessages = new OnlineRunResultMessages();
     this.nodePresence = new Map();
     this.agentPresence = new Map();
+    this.scheduleRevisionCache = new Map();
     this.pendingNodePresence = null;
     this.pendingAgentPresence = null;
     requireValue(validId(userId), 'invalid_user', 'Explicit user identity required');
     this.stateDirectory = path === ':memory:' ? null : dirname(resolve(path));
     if (this.stateDirectory) assertNotCompacting(this.stateDirectory);
-    this.db = new DatabaseSync(path);
+    this.db = instrumentDatabase(new DatabaseSync(path), { name: 'backend' });
     this.db.exec('PRAGMA busy_timeout=5000');
     if (path !== ':memory:') chmodSync(path, 0o600);
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
@@ -64,6 +67,7 @@ export class BackendStore {
       CREATE TABLE IF NOT EXISTS entities (kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
       CREATE TABLE IF NOT EXISTS receipts (actor TEXT NOT NULL, key TEXT NOT NULL, hash TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(actor,key));
       CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS schedule_revisions (schedule_id TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(schedule_id, revision));
       CREATE INDEX IF NOT EXISTS changes_at ON changes(at,seq);
       ${taskIdentitySchema}
       PRAGMA user_version=${backendSchema};`);
@@ -81,28 +85,30 @@ export class BackendStore {
   close() { try { this.blobs?.close?.(); } finally { this.db.close(); } }
   transaction(fn) {
     if (this.inTransaction) return fn();
-    if (this.stateDirectory) assertNotCompacting(this.stateDirectory);
-    this.db.exec('BEGIN IMMEDIATE');
-    this.inTransaction = true;
-    this.pendingNodePresence = new Map();
-    this.pendingAgentPresence = new Map();
-    const effects = []; this.afterCommit = effects;
-    let result;
-    try {
-      result = fn(); this.db.exec('COMMIT');
-      for (const [id, seen] of this.pendingNodePresence) this.nodePresence.set(id, seen);
-      for (const [id, seen] of this.pendingAgentPresence) {
-        if (seen === null) this.agentPresence.delete(id);
-        else this.agentPresence.set(id, seen);
+    return withSpanSync('store.transaction', {}, () => {
+      if (this.stateDirectory) assertNotCompacting(this.stateDirectory);
+      this.db.exec('BEGIN IMMEDIATE');
+      this.inTransaction = true;
+      this.pendingNodePresence = new Map();
+      this.pendingAgentPresence = new Map();
+      const effects = []; this.afterCommit = effects;
+      let result;
+      try {
+        result = fn(); this.db.exec('COMMIT');
+        for (const [id, seen] of this.pendingNodePresence) this.nodePresence.set(id, seen);
+        for (const [id, seen] of this.pendingAgentPresence) {
+          if (seen === null) this.agentPresence.delete(id);
+          else this.agentPresence.set(id, seen);
+        }
       }
-    }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    finally {
-      this.inTransaction = false; this.afterCommit = null;
-      this.pendingNodePresence = null; this.pendingAgentPresence = null;
-    }
-    for (const effect of effects) try { effect(); } catch { /* Best-effort effects cannot undo a committed result. */ }
-    return result;
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      finally {
+        this.inTransaction = false; this.afterCommit = null;
+        this.pendingNodePresence = null; this.pendingAgentPresence = null;
+      }
+      for (const effect of effects) try { effect(); } catch { /* Best-effort effects cannot undo a committed result. */ }
+      return result;
+    });
   }
   notifyRunResult(occurrence, actor) {
     if (!['completed', 'failed'].includes(occurrence.state)) return;
@@ -152,20 +158,55 @@ export class BackendStore {
       Number(this.db.prepare("SELECT COALESCE(MAX(seq),0) AS seq FROM sqlite_sequence WHERE name='changes'").get()?.seq ?? 0));
   }
   snapshot() {
-    return this.transaction(() => ({ instanceId: this.instance, protocol: backendProtocol,
-      collections: Object.fromEntries(['task', 'task_attachment', 'comment', 'execution', 'question', 'agent', 'node', 'schedule', 'occurrence', 'notification', 'artifact']
-        .concat(['provision_grant', 'provision_request', 'headless_grant', 'headless_setup', 'task_reference_grant', 'review_grant', 'grant_request', 'grant_decision', 'message']).map(kind => [kind, this.durableEntities(kind)])),
-      // Snapshot event IDs are revision-based. Keep their records byte-stable.
-      presence: { nodes: Object.fromEntries([...this.nodePresence, ...this.pendingNodePresence]),
-        agents: Object.fromEntries([...new Map([...this.agentPresence, ...this.pendingAgentPresence])].filter(([, seen]) => seen !== null)) },
-      cursor: Buffer.from(JSON.stringify({ instance: this.instance,
-        after: this.highWaterSeq() })).toString('base64url'), fetchedAt: now() }));
+    return withSpanSync('store.snapshot', {}, () => {
+      return this.transaction(() => ({ instanceId: this.instance, protocol: backendProtocol,
+        collections: Object.fromEntries(['task', 'task_attachment', 'comment', 'execution', 'question', 'agent', 'node', 'schedule', 'occurrence', 'notification', 'artifact']
+          .concat(['provision_grant', 'provision_request', 'headless_grant', 'headless_setup', 'task_reference_grant', 'review_grant', 'grant_request', 'grant_decision', 'message']).map(kind => [kind, this.durableEntities(kind)])),
+        // Snapshot event IDs are revision-based. Keep their records byte-stable.
+        presence: { nodes: Object.fromEntries([...this.nodePresence, ...this.pendingNodePresence]),
+          agents: Object.fromEntries([...new Map([...this.agentPresence, ...this.pendingAgentPresence])].filter(([, seen]) => seen !== null)) },
+        cursor: Buffer.from(JSON.stringify({ instance: this.instance,
+          after: this.highWaterSeq() })).toString('base64url'), fetchedAt: now() }));
+    });
   }
   scheduleRevision(id, revision) {
-    const row = this.db.prepare(`SELECT data FROM changes WHERE json_extract(data,'$.entityId')=? AND
-      json_extract(data,'$.revision')=? AND json_extract(data,'$.type') IN ('schedule.install','schedule.transfer_activate','schedule.pause','schedule.resume') ORDER BY seq LIMIT 1`)
-      .get(id, revision);
-    return row ? JSON.parse(row.data).data : null;
+    const numericRevision = typeof revision === 'bigint' ? Number(revision) : revision;
+    const typed = typeof id === 'string' && typeof numericRevision === 'number';
+    const key = typed ? JSON.stringify([id, numericRevision]) : null;
+    if (typed && this.scheduleRevisionCache.has(key)) return structuredClone(this.scheduleRevisionCache.get(key));
+    const indexed = this.db.prepare('SELECT data FROM schedule_revisions WHERE schedule_id=? AND revision=?').get(id, revision);
+    // The old JSON-expression comparisons had no column affinity. Do not let
+    // SQLite's coercion of a string such as "1" authorise a new request.
+    if (!typed) return null;
+    let installation = indexed ? JSON.parse(indexed.data) : null;
+    if (!indexed) {
+      const current = this.get('schedule', id, false);
+      // An acknowledgement changes the entity without changing its revision.
+      // Never substitute that projection for the exact installation event.
+      if (current?.revision === numericRevision && current.appliedRevision === 0 && !current.appliedAt &&
+        !current.cancelled && (!current.transfer || current.transfer.state === 'completed')) installation = current;
+      else {
+        const row = this.db.prepare(`SELECT data FROM changes WHERE json_extract(data,'$.entityId')=? AND
+          json_extract(data,'$.revision')=? AND json_extract(data,'$.type') IN ('schedule.install','schedule.transfer_activate','schedule.pause','schedule.resume') ORDER BY seq LIMIT 1`)
+          .get(id, revision);
+        installation = row ? JSON.parse(row.data).data : null;
+      }
+      if (installation && this.inTransaction) this.indexScheduleRevision(installation);
+    }
+    // A standalone legacy read must not cache away a later transactional backfill.
+    if (installation && (indexed || this.inTransaction)) {
+      const snapshot = structuredClone(installation);
+      const cache = () => {
+        this.scheduleRevisionCache.set(key, snapshot);
+        if (this.scheduleRevisionCache.size > 512) this.scheduleRevisionCache.delete(this.scheduleRevisionCache.keys().next().value);
+      };
+      if (this.inTransaction) this.afterCommit.push(cache);
+      else cache();
+    }
+    return installation;
+  }
+  indexScheduleRevision(entity) {
+    this.db.prepare('INSERT OR IGNORE INTO schedule_revisions VALUES (?,?,?)').run(entity.id, entity.revision, JSON.stringify(entity));
   }
   save(kind, value) {
     if (kind === 'task') return this.transaction(() => {
@@ -189,6 +230,7 @@ export class BackendStore {
     const event = { id: randomUUID(), type, entityId: entity.id, revision: entity.revision, at: now(),
       actor: { type: actor.type, id: actor.id }, causation: requestKey, data: entity };
     this.db.prepare('INSERT INTO changes(id,at,data) VALUES (?,?,?)').run(event.id, event.at, JSON.stringify(event));
+    if (['schedule.install', 'schedule.transfer_activate', 'schedule.pause', 'schedule.resume'].includes(type)) this.indexScheduleRevision(entity);
   }
   issueCredential(actor) {
     const token = randomBytes(32).toString('hex');
@@ -300,8 +342,12 @@ export class BackendStore {
   }
 
   command(actor, { key, action, payload }) {
+    return withSpanSync('backend.command', { 'relay.command_action': action }, () => this.#executeCommand(actor, { key, action, payload }));
+  }
+
+  #executeCommand(actor, { key, action, payload }) {
     const presence = ['node.heartbeat', 'agent.advertise'].includes(action);
-    if (!presence && !this.inTransaction) return this.transaction(() => this.command(actor, { key, action, payload }));
+    if (!presence && !this.inTransaction) return this.transaction(() => this.#executeCommand(actor, { key, action, payload }));
     string(action, 'action', 100);
     requireValue(payload && typeof payload === 'object' && !Array.isArray(payload), 'invalid_request', 'Payload required');
     authoriseOperator(this, actor, action, payload);
@@ -1362,6 +1408,10 @@ export class BackendStore {
   }
 
   activity({ from, to, taskId, cursor, limit = 100 }) {
+    return withSpanSync('store.activity', {}, () => this.#readActivity({ from, to, taskId, cursor, limit }));
+  }
+
+  #readActivity({ from, to, taskId, cursor, limit }) {
     requireValue(typeof from === 'string' && typeof to === 'string' && Number.isFinite(Date.parse(from)) &&
       Date.parse(from) < Date.parse(to) && Number.isInteger(limit) && limit > 0 && limit <= 500,
     'invalid_query', 'Explicit from/to interval and bounded limit required');
@@ -1383,24 +1433,30 @@ export class BackendStore {
   }
 
   events({ cursor, limit = 100 } = {}) {
-    requireValue(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500, 'invalid_request', 'Limit must be 1..500');
-    let after = 0;
-    if (cursor) {
-      let value;
-      try { value = JSON.parse(Buffer.from(cursor, 'base64url').toString()); } catch {}
-      requireValue(value?.instance === this.instance && Number.isSafeInteger(value.after) && value.after >= 0,
-        'invalid_cursor', 'Cursor belongs to another backend or is malformed');
-      after = value.after;
-      requireValue(after <= this.highWaterSeq(), 'invalid_cursor', 'Event cursor is ahead of this backend');
-    }
-    const rows = this.db.prepare('SELECT seq,data FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(after, limit + 1);
-    const page = rows.slice(0, limit);
-    return { items: page.map(row => JSON.parse(row.data)), cursor: Buffer.from(JSON.stringify({ instance: this.instance,
-      after: page.at(-1)?.seq ?? after })).toString('base64url'), hasMore: rows.length > limit,
-    fetchedAt: now(), retention: 'all_events_since_backend_creation' };
+    return withSpanSync('store.events', {}, () => {
+      requireValue(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500, 'invalid_request', 'Limit must be 1..500');
+      let after = 0;
+      if (cursor) {
+        let value;
+        try { value = JSON.parse(Buffer.from(cursor, 'base64url').toString()); } catch {}
+        requireValue(value?.instance === this.instance && Number.isSafeInteger(value.after) && value.after >= 0,
+          'invalid_cursor', 'Cursor belongs to another backend or is malformed');
+        after = value.after;
+        requireValue(after <= this.highWaterSeq(), 'invalid_cursor', 'Event cursor is ahead of this backend');
+      }
+      const rows = this.db.prepare('SELECT seq,data FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(after, limit + 1);
+      const page = rows.slice(0, limit);
+      return { items: page.map(row => JSON.parse(row.data)), cursor: Buffer.from(JSON.stringify({ instance: this.instance,
+        after: page.at(-1)?.seq ?? after })).toString('base64url'), hasMore: rows.length > limit,
+      fetchedAt: now(), retention: 'all_events_since_backend_creation' };
+    });
   }
 
   query(kind, { cursor, limit = 100, taskId, status } = {}) {
+    return withSpanSync('store.query', { attributes: { kind } }, () => this.#query(kind, { cursor, limit, taskId, status }));
+  }
+
+  #query(kind, { cursor, limit, taskId, status }) {
     requireValue(['task', 'task_attachment', 'comment', 'execution', 'question', 'agent', 'node', 'schedule', 'occurrence', 'notification', 'owner_message', 'monitor_result', 'artifact', 'provision_grant', 'provision_request', 'headless_grant', 'headless_setup', 'task_reference_grant', 'review_grant', 'grant_request', 'grant_decision'].includes(kind), 'invalid_query', 'Unknown collection');
     const filterTask = kind === 'task_attachment' ? taskId !== undefined : Boolean(taskId);
     const filterStatus = kind === 'task_attachment' ? status !== undefined : Boolean(status);
