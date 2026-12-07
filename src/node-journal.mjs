@@ -289,7 +289,7 @@ export class NodeJournal {
           }
         }
         if (event.type.startsWith('execution.') && !event.id.startsWith('snapshot:') && !event.data?.parentExecutionId &&
-          !event.data?.id?.startsWith('probe_') &&
+          !event.data?.id?.startsWith('probe_') && !event.data?.id?.startsWith('occurrence_') &&
           event.data?.originNodeId === this.nodeId && event.data.originAgentId && event.data.originAgentId !== event.data.targetAgentId &&
           ['completed', 'failed', 'cancelled', 'rejected', 'in_review'].includes(event.data.state)) {
           const id = `execution-outcome:${event.data.id}:${event.data.state}`;
