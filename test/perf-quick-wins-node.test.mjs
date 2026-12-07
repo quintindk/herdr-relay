@@ -457,6 +457,7 @@ function executionSnapshotFixture(t, overflowProbe) {
     }
     const url = new URL(path, 'http://fixture');
     if (url.pathname === '/v1/events') return backend.events({ cursor: url.searchParams.get('cursor') ?? undefined });
+    if (url.pathname === '/v1/snapshot') return backend.snapshot();
     const [, , collection, id] = url.pathname.split('/');
     return backend.get({ executions: 'execution', tasks: 'task' }[collection], id);
   };
@@ -741,7 +742,10 @@ test('execution and notice snapshot conflicts do not stop healthy siblings', asy
     journal.save({ id, bindingId: id, invocation, state: 'observing', execution: { id, targetAgentId: id, state: 'accepted' } });
     journal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run(id, 'observing', JSON.stringify({ id, agentId: id, bindingId: id, state: 'observing', invocation }));
   }
-  const api = async () => ({ cursor: 'tail', items: [] });
+  const api = async (_method, path) => {
+    if (path === '/v1/snapshot') throw Object.assign(new Error('Missing endpoint'), { status: 404 });
+    return { cursor: 'tail', items: [] };
+  };
   await tickNode(journal, api, resolve);
   assert.equal(journal.work(bad).state, 'conflict');
   assert.equal(journal.work(good).observation.state, 'observed');

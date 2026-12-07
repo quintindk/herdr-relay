@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from
 import { dirname, join, resolve, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { requireValue, digest } from './protocol.mjs';
+import { requireValue, digest, RelayError } from './protocol.mjs';
 import { NativeOpenCodeV2, checkV2Version } from '../packages/opencode-relay/native.mjs';
 import { NodeJournal } from './node-journal.mjs';
 import { NativeReceivers } from './native-receivers.mjs';
@@ -11,6 +11,7 @@ import { canonicalDirectory } from './interactive-contract.mjs';
 import { writePrivateJson as writePrivate } from './private-files.mjs';
 
 export const nativeNodeConfig = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'herdr-relay-native/node.json');
+const deletedAgentError = () => new RelayError('agent_deleted', 'Agent was deleted. Re-enrol a new agent for this workspace', 410);
 
 export function configureInteractiveNode({ configFile = nativeNodeConfig(), policy }) {
   requireValue(policy && typeof policy === 'object' && !Array.isArray(policy) && Object.keys(policy).every(k =>
@@ -139,8 +140,17 @@ export async function enrolInteractive(input, dependencies = {}) {
       requireValue(!moved, 'workspace_relocation_required', 'This chat already belongs to an enrolled agent in another workspace. Use explicit relocation instead of creating another agent');
       const name = input.name ?? basename(native.identity.directory);
       requireValue(typeof name === 'string' && name.trim() && name.length <= 256, 'invalid_enrolment', 'Bounded agent name required');
-      existed = receivers.list('enrolment').some(e => e.directory === native.identity.directory && e.name === name);
-      enrolment = receivers.enrol({ directory: native.identity.directory, name, transport });
+      const previous = receivers.list('enrolment').find(e => e.directory === native.identity.directory && e.name === name);
+      let existingAgent;
+      if (previous) {
+        try { existingAgent = await input.api('GET', `/v1/agents/${encodeURIComponent(previous.id)}`); }
+        catch (error) { if (error.status !== 404 && error.code !== 'not_found') throw error; }
+      }
+      enrolment = journal.transaction(() => {
+        if (existingAgent?.deletedAt && existingAgent.nodeId === config.nodeId) receivers.markDeleted(existingAgent);
+        return receivers.enrol({ directory: native.identity.directory, name, transport });
+      });
+      existed = previous?.id === enrolment.id;
       await input.api('POST', '/v1/commands', { key: `standing:${enrolment.id}`, action: 'agent.enrol',
         payload: { id: enrolment.id, nodeId: config.nodeId, name, directory: native.identity.directory } });
     } finally { journal.close(); }
@@ -211,21 +221,34 @@ export async function attachInteractive(input, dependencies = {}) {
         operation = receivers.prepare({ agentId: input.agentId, identity: native.identity, url: native.url, authFile,
           expectedGeneration: input.expectedGeneration, key: input.key });
       }
+      if (operation.state !== 'pending' && receivers.isDeleted(input.agentId)) throw deletedAgentError();
       requireValue(operation.state !== 'refused', 'attachment_refused', 'This attachment was definitively refused. Inspect and confirm a new claim', 409);
       if (operation.state === 'pending') {
         let receipt;
         try { receipt = await input.api('POST', '/v1/commands', operation.command); }
         catch (error) {
-          if ([400, 403, 404, 409].includes(error.status)) {
+          if ([400, 403, 404, 409, 410].includes(error.status)) {
             // A native-backend refusal is atomic. Read its current designation
             // before restoring the old receiver, never roll back a lost reply.
             const agent = await input.api('GET', `/v1/agents/${encodeURIComponent(input.agentId)}`);
-            receivers.reject(operation, error, agent);
+            const deleted = Boolean(agent?.deletedAt && agent.nodeId === config.nodeId);
+            journal.transaction(() => {
+              receivers.reject(operation, error, agent);
+              if (deleted) receivers.markDeleted(agent);
+            });
+            if (deleted) throw deletedAgentError();
             requireValue(false, 'attachment_refused', `Backend refused attachment (${error.code}). Inspect and confirm a new claim`, 409);
           }
           throw error;
         }
         receivers.confirm(operation, receipt);
+      } else if (operation.state === 'existing') {
+        // A same-chat no-op produces no backend command to detect deletion.
+        const agent = await input.api('GET', `/v1/agents/${encodeURIComponent(input.agentId)}`);
+        if (agent?.deletedAt && agent.nodeId === config.nodeId) {
+          journal.transaction(() => receivers.markDeleted(agent));
+          throw deletedAgentError();
+        }
       }
       const current = receivers.receiver(input.agentId);
       requireValue(current.state === 'active' && current.bindingId === operation.binding.id,

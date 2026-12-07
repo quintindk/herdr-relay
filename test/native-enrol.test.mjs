@@ -52,6 +52,72 @@ test('native enrolment checks explicit reservation and exact identity before bac
   await assert.rejects(enrolInteractive(f.input, { ...f.dependencies, discover: async () => ({ url: 'https://remote.invalid', auth: { type: 'basic', username: 'opencode', password: 'secret' } }) }), { code: 'invalid_binding' });
 });
 
+async function deleteAgent(api, id) {
+  const agent = await api('GET', `/v1/agents/${id}`);
+  return api('POST', '/v1/commands', { key: `delete:${id}`, action: 'agent.delete',
+    payload: { id, expectedRevision: agent.revision, reason: 'No longer needed' } });
+}
+
+for (const status of [503, 410]) test(`Attachment with agent_deleted code and HTTP ${status} does not tombstone a live agent`, async t => {
+  const f = await fixture(t), first = await enrolInteractive(f.input, f.dependencies);
+  f.session.id = 'ses_retry'; f.session.time.created = 2;
+  let agentReads = 0;
+  const api = async (method, path, body) => {
+    if (body?.action === 'agent.attach') throw Object.assign(Error('Contradictory response'), { status, code: 'agent_deleted' });
+    if (path === `/v1/agents/${first.agentId}`) agentReads++;
+    return f.api(method, path, body);
+  };
+  const input = { ...f.input, api, sessionId: f.session.id, agentId: first.agentId, expectedGeneration: 1, key: 'contradictory-attach' };
+  await assert.rejects(attachInteractive(input, f.dependencies), status === 503 ? { code: 'agent_deleted', status: 503 } : { code: 'attachment_refused', status: 409 });
+  const journal = new NodeJournal(join(f.root, 'node.sqlite'), { nodeId: first.nodeId, instanceId: f.backend.store.instance });
+  t.after(() => journal.close());
+  const receivers = new NativeReceivers(journal);
+  assert.equal(receivers.isDeleted(first.agentId), false);
+  assert.equal(receivers.get(`attachment:${input.key}`).state, status === 503 ? 'pending' : 'refused');
+  assert.equal(receivers.receiver(first.agentId).state, status === 503 ? 'pending' : 'active');
+  assert.equal(agentReads, status === 503 ? 0 : 1);
+  assert.equal((await listEnrolments(input)).length, 1);
+  if (status === 503) assert.equal((await attachInteractive({ ...input, api: f.api }, f.dependencies)).generation, 2);
+});
+
+for (const sameChat of [false, true]) test(`Attach detects deletion before the journal polls (${sameChat ? 'same chat' : 'replacement chat'})`, async t => {
+  const f = await fixture(t);
+  const first = await enrolInteractive(f.input, f.dependencies);
+  const deleted = await deleteAgent(f.api, first.agentId);
+  assert.deepEqual((await listEnrolments(f.input)).map(e => e.id), [first.agentId]);
+  if (!sameChat) { f.session.id = 'ses_replacement'; f.session.time.created = 2; }
+  const input = { ...f.input, sessionId: f.session.id, agentId: first.agentId, expectedGeneration: 1, key: 'attach-deleted' };
+  const isDeleted = { code: 'agent_deleted', status: 410, message: 'Agent was deleted. Re-enrol a new agent for this workspace' };
+  await assert.rejects(attachInteractive(input, f.dependencies), isDeleted);
+  await assert.rejects(attachInteractive(input, f.dependencies), isDeleted);
+  const journal = new NodeJournal(join(f.root, 'node.sqlite'), { nodeId: first.nodeId, instanceId: f.backend.store.instance });
+  t.after(() => journal.close());
+  const receivers = new NativeReceivers(journal);
+  assert.deepEqual(receivers.get(`agent-deleted:${first.agentId}`), deleted);
+  assert.equal(receivers.get('attachment:attach-deleted').state, sameChat ? 'existing' : 'refused');
+  assert.notEqual(receivers.receiver(first.agentId).state, 'pending');
+  assert.equal(receivers.resolve(first.agentId), null);
+  assert.deepEqual(await listEnrolments(f.input), []);
+});
+
+test('Enrolling the same name replaces a backend-deleted local enrolment on the first attempt', async t => {
+  const f = await fixture(t), input = { ...f.input, name: 'Relay Agent' };
+  const first = await enrolInteractive(input, f.dependencies);
+  const deleted = await deleteAgent(f.api, first.agentId);
+  assert.deepEqual((await listEnrolments(input)).map(e => e.id), [first.agentId]);
+  const next = await enrolInteractive({ ...input, key: 're-enrol' }, f.dependencies);
+  assert.equal(next.state, 'enrolled');
+  assert.notEqual(next.agentId, first.agentId);
+  assert.equal(next.generation, 1);
+  const journal = new NodeJournal(join(f.root, 'node.sqlite'), { nodeId: first.nodeId, instanceId: f.backend.store.instance });
+  t.after(() => journal.close());
+  const receivers = new NativeReceivers(journal);
+  assert.deepEqual(receivers.get(`agent-deleted:${first.agentId}`), deleted);
+  assert.equal(receivers.resolve(next.agentId).identity.sessionId, input.sessionId);
+  assert.deepEqual((await listEnrolments(input)).map(e => e.id), [next.agentId]);
+  assert.deepEqual((await f.api('GET', '/v1/agents')).items.map(a => a.id), [next.agentId]);
+});
+
 test('native enrolment recovers a lost node-credential reply using the same backend operation identity', async t => {
   const f = await fixture(t);
   let lost = false;

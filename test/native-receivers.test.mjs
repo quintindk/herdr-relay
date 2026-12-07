@@ -47,6 +47,7 @@ function fixture(t, disk = false) {
   f.api = async (method, path, body) => {
     if (method === 'POST') return store.command(node, body);
     if (path.startsWith('/v1/events')) return store.events({ cursor: new URL(path, 'http://local').searchParams.get('cursor') ?? undefined });
+    if (path === '/v1/snapshot') return store.snapshot();
     const [collection, id] = path.slice('/v1/'.length).split('/');
     return store.get({ executions: 'execution', tasks: 'task', questions: 'question' }[collection], id);
   };

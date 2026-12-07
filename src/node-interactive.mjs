@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { NativeReceivers } from './native-receivers.mjs';
 import { nativeConnection } from './native-enrol.mjs';
 import { canonicalDirectory, withinRoots, interactiveTerminal } from './interactive-contract.mjs';
-import { digest, now, requireValue } from './protocol.mjs';
+import { digest, now, RelayError, requireValue } from './protocol.mjs';
 import { inspectInteractiveCheckpoint } from './node-interactive-recovery.mjs';
 
 export function herdrRpc(socketPath, method, params) {
@@ -74,23 +74,33 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
       'invalid_herdr_snapshot', 'A complete supported Herdr snapshot is required');
     return value;
   };
+  const rejectAttachment = async (operation, error) => {
+    const agent = await api('GET', `/v1/agents/${encodeURIComponent(operation.binding.agentId)}`);
+    journal.transaction(() => {
+      records.reject(operation, error, agent);
+      if (agent?.deletedAt && agent.nodeId === journal.nodeId) records.markDeleted(agent);
+    });
+  };
   for (const request of records.list('interactive-request')) {
     // Receipt reconciliation is not a fresh permission to mutate. Finish a
     // proved local attachment (or restore after a definitive refusal) even if
     // cancellation/revocation arrived while its reply was lost.
-    const attachment = records.get(`attachment:interactive-${digest(request.id)}`);
+    const attempt = request.repair?.attempt;
+    const attachmentKey = `interactive-${digest(request.id)}${attempt ? `-repair-${attempt}` : ''}`;
+    const publicationKey = key => `interactive:${request.id}:${attempt ? `attempt-${attempt}:` : ''}${key}`;
+    const attachment = records.get(`attachment:${attachmentKey}`);
     if (attachment?.state === 'pending') {
-      const publication = journal.receipt(`interactive:${request.id}:attach`);
+      const publication = journal.receipt(publicationKey('attach'));
       if (publication?.state === 'recorded') records.confirm(attachment, publication.receipt);
-      else if (publication?.state === 'conflict') {
-        try { records.reject(attachment, { code: publication.error }, await api('GET', `/v1/agents/${encodeURIComponent(request.agentId)}`)); } catch {}
+      else if (['conflict', 'refused'].includes(publication?.state)) {
+        try { await rejectAttachment(attachment, { code: publication.error }); } catch {}
       }
     }
     let op = records.get(`interactive-op:${request.id}`) ?? { id: request.id, directory: request.directory, phase: 'initial' };
     const save = patch => { op = records.put(`interactive-op:${request.id}`, { ...op, ...patch }); return op; };
     const authority = () => api('GET', `/v1/provision_requests/${encodeURIComponent(request.id)}/authority?driverProtocol=1`);
     const command = async (key, action, payload) => {
-      const fullKey = `interactive:${request.id}:${request.repair?.attempt ? `attempt-${request.repair.attempt}:` : ''}${key}`;
+      const fullKey = publicationKey(key);
       journal.queue({ key: fullKey, action, payload }); await journal.flush(api);
       const receipt = journal.receipt(fullKey);
       requireValue(receipt?.state === 'recorded', 'publication_pending', 'Provisioning mutation awaits a receipt');
@@ -159,7 +169,7 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         const receiver = records.receiver(request.agentId);
         if (op.bindingId) requireValue(receiver?.state === 'active' && receiver.bindingId === op.bindingId, 'stale_binding', 'The prepared receiver was replaced');
         else requireValue((receiver?.generation ?? 0) === request.expectedBindingRevision && receiver?.state !== 'pending' ||
-          receiver?.key === `interactive-${digest(request.id)}`, 'stale_binding', 'Receiving chat changed during preparation');
+          receiver?.key === attachmentKey, 'stale_binding', 'Receiving chat changed during preparation');
       };
       if (op.phase === 'initial') {
         if (grant.managed) {
@@ -309,13 +319,19 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         if (!existsSync(authFile)) writeFileSync(authFile, JSON.stringify({ password: connection.password }), { mode: 0o600, flag: 'wx', flush: true });
         const operation = records.prepare({ agentId: request.agentId, identity: { sessionId: currentSession.id, projectId: currentSession.projectID,
           directory: op.directory, createdAt: currentSession.time.created }, url: connection.url, authFile,
-          expectedGeneration: request.expectedBindingRevision, key: `interactive-${digest(request.id)}${request.repair?.attempt ? `-repair-${request.repair.attempt}` : ''}` });
+          expectedGeneration: request.expectedBindingRevision, key: attachmentKey });
         if (operation.state === 'pending') {
           let agent;
           try { agent = await command('attach', 'interactive.attach', { id: request.id, attachment: operation.command.payload }); }
           catch (error) {
-            if ([400, 403, 404, 409].includes(error.status)) records.reject(operation, error, await api('GET', `/v1/agents/${encodeURIComponent(request.agentId)}`));
-            throw error;
+            const publication = journal.receipt(publicationKey('attach'));
+            // Flush may fail on a different command, before or after this one.
+            if (publication?.state === 'pending') continue;
+            if (publication?.state === 'recorded') agent = publication.receipt;
+            else if (['conflict', 'refused'].includes(publication?.state)) {
+              await rejectAttachment(operation, { code: publication.error });
+              throw new RelayError(publication.error, 'Backend refused this attachment', publication.refusal?.status ?? 409);
+            } else throw error;
           }
           records.confirm(operation, agent);
         }

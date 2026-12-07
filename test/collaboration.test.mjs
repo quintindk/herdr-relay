@@ -26,6 +26,7 @@ function fixture(t, options = {}) {
     const url = new URL(path, 'http://fixture');
     if (url.pathname === '/v1/info') return { instanceId: store.instance, protocol: 'relay/0.2' };
     if (url.pathname === '/v1/events') return store.events({ cursor: url.searchParams.get('cursor') ?? undefined });
+    if (url.pathname === '/v1/snapshot') return store.snapshot();
     const [, , collection, entityId] = url.pathname.split('/');
     const kind = collection === 'executions' ? 'execution' : 'task';
     return entityId ? store.get(kind, entityId) : store.query(kind, { limit: Number(url.searchParams.get('limit') ?? 100), cursor: url.searchParams.get('cursor') ?? undefined });

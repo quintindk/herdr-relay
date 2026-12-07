@@ -36,6 +36,10 @@ const openWork = `state <> 'administratively_abandoned' AND ${openExecution}`;
 // need a terminal-unresolved record, as well as all interactive continuations.
 const tickWork = `state <> 'administratively_abandoned' AND
   (state NOT IN ('settled','native_finished','settled_waiting','terminal_unresolved') OR ${openExecution})`;
+const needsTick = `${tickWork} AND NOT (state = 'settled' AND COALESCE(${workField('execution.localOccurrence')},0) = 1
+  AND COALESCE(${workField('execution.state')},'') = 'in_review')`;
+const permissionOutcomeStates = new Set(['ready', 'blocked', 'cancelled']);
+const scheduledPublicationStates = new Set(['completed', 'failed', 'in_review', 'rejected']);
 
 function durablePresenceFields(data) {
   const { lastSeenAt: _ignored, ...durable } = data;
@@ -96,7 +100,7 @@ export class NodeJournal {
   cursor() { return this.db.prepare('SELECT value FROM settings WHERE key=?').get('cursor')?.value; }
   reconcileSnapshot(snapshot) {
     return withSpanSync('node.reconcile_snapshot', {}, () => {
-      requireValue(snapshot.instanceId === this.instanceId && snapshot.protocol === 'relay/0.2' && snapshot.collections &&
+      requireValue(snapshot?.instanceId === this.instanceId && snapshot.protocol === 'relay/0.2' && snapshot.collections &&
         typeof snapshot.cursor === 'string', 'snapshot_identity_mismatch', 'Snapshot must belong to the pinned native backend');
       const events = [];
       for (const kind of ['task', 'comment', 'agent', 'node']) for (const entity of snapshot.collections[kind] ?? []) {
@@ -107,11 +111,22 @@ export class NodeJournal {
       }
       for (const execution of snapshot.collections.execution ?? []) events.push({ id: `snapshot:execution:${execution.id}:${execution.revision}`,
         type: 'execution.snapshot', entityId: execution.id, revision: execution.revision, data: execution });
-      for (const question of snapshot.collections.question ?? []) if (question.status === 'open') events.push({
-        id: `snapshot:question:${question.id}:${question.revision}`, type: 'question.ask', entityId: question.id, revision: question.revision, data: question });
-      for (const schedule of snapshot.collections.schedule ?? []) events.push({ id: `snapshot:schedule:${schedule.id}:${schedule.revision}`,
-        type: schedule.transfer?.state === 'requested' ? 'schedule.transfer_request' : schedule.cancelled ? 'schedule.cancel' : 'schedule.install',
+      for (const question of snapshot.collections.question ?? []) events.push({
+        id: `snapshot:question:${question.id}:${question.revision}`, type: question.status === 'open' ? 'question.ask' : 'question.snapshot',
+        entityId: question.id, revision: question.revision, data: question });
+      for (const schedule of snapshot.collections.schedule ?? []) events.push({
+        // Acknowledgement updates schedule fields without incrementing the revision.
+        id: `snapshot:schedule:${schedule.id}:${schedule.revision}:${digest(schedule)}`,
+        type: schedule.transfer?.state === 'requested' ? 'schedule.transfer_request' : schedule.transfer?.state === 'fenced' ? 'schedule.transfer_fenced' :
+          schedule.cancelled ? 'schedule.cancel' : schedule.transfer?.state === 'completed' ? 'schedule.transfer_activate' : 'schedule.install',
         entityId: schedule.id, revision: schedule.revision, data: schedule });
+      for (const occurrence of snapshot.collections.occurrence ?? []) {
+        // Local-only occurrences need the publication payload projected into work.
+        // Materialised executions already carry the richer result or failure.
+        if (occurrence.nodeId !== this.nodeId || occurrence.executionId || !this.work(occurrence.id)?.execution.localOccurrence) continue;
+        events.push({ id: `snapshot:occurrence:${occurrence.id}:${occurrence.revision}`,
+          type: occurrence.state === 'failed' ? 'schedule.fail' : 'schedule.publish', entityId: occurrence.id, revision: occurrence.revision, data: occurrence });
+      }
       for (const request of snapshot.collections.provision_request ?? []) events.push({ id: `snapshot:provision:${request.id}:${request.revision}`,
         type: 'interactive.request', entityId: request.id, revision: request.revision, data: request });
       for (const request of snapshot.collections.grant_request ?? []) events.push({
@@ -123,8 +138,30 @@ export class NodeJournal {
       // Native delivery intent/history is never replaced from a shared snapshot.
       // Only newer backend projections and new addressed work are merged. Node
       // and agent snapshots are cache projections, not immutable inbox records.
-      this.consume({ items: events, cursor: snapshot.cursor });
+      this.transaction(() => {
+        this.consume({ items: events, cursor: snapshot.cursor });
+        // A terminal execution alone does not prove publication. Reconcile from
+        // the occurrence even when its execution snapshot was already consumed.
+        for (const occurrence of snapshot.collections.occurrence ?? []) {
+          if (occurrence.nodeId !== this.nodeId || !occurrence.executionId || !scheduledPublicationStates.has(occurrence.state)) continue;
+          const local = this.work(occurrence.executionId);
+          if (local?.execution?.localOccurrence && local.state !== 'settled' && !abandonedWork(local)) this.save({ ...local, state: 'settled' });
+        }
+        const approvals = new Map((snapshot.collections.grant_request ?? [])
+          .filter(g => g.kind === 'interactive' && g.state === 'approved' && g.provisionRequestId).map(g => [g.provisionRequestId, g.id]));
+        for (const request of snapshot.collections.provision_request ?? []) {
+          if (request.requesterNodeId !== this.nodeId || !request.repairHistory?.length) continue;
+          for (const [i, entry] of request.repairHistory.entries()) {
+            const priorApprovalId = entry.approvalRequestId ?? (i === 0 ? approvals.get(request.id) : request.repairHistory[i - 1]?.repairRequestId);
+            if (priorApprovalId && permissionOutcomeStates.has(entry.state)) this.#recordPermissionNotice(priorApprovalId, entry.state, request.requesterAgentId);
+          }
+        }
+      });
     });
+  }
+  #recordPermissionNotice(requestId, outcome, agentId) {
+    const notice = { id: `permission:${requestId}:${outcome}`, kind: 'permission', permissionRequestId: requestId, agentId, state: 'pending' };
+    this.db.prepare('INSERT OR IGNORE INTO notices VALUES (?,?,?)').run(notice.id, notice.state, JSON.stringify(notice));
   }
   consume(page) {
     return withSpanSync('node.journal_consume', {}, () => this.#consume(page));
@@ -158,12 +195,9 @@ export class NodeJournal {
               .run(key, JSON.stringify(event.data));
         }
         const permissionOutcome = event.type === 'grant.request_decide' && event.data.state === 'rejected' ||
-          ['interactive.progress', 'interactive.request'].includes(event.type) && event.data.approvalRequestId && ['ready', 'blocked', 'cancelled'].includes(event.data.state);
+          ['interactive.progress', 'interactive.request'].includes(event.type) && event.data.approvalRequestId && permissionOutcomeStates.has(event.data.state);
         if (permissionOutcome && event.data.requesterNodeId === this.nodeId) {
-          const requestId = event.data.approvalRequestId ?? event.data.id;
-          const notice = { id: `permission:${requestId}:${event.data.state}`, kind: 'permission', permissionRequestId: requestId,
-            agentId: event.data.requesterAgentId, state: 'pending' };
-          this.db.prepare('INSERT OR IGNORE INTO notices VALUES (?,?,?)').run(notice.id, notice.state, JSON.stringify(notice));
+          this.#recordPermissionNotice(event.data.approvalRequestId ?? event.data.id, event.data.state, event.data.requesterAgentId);
         }
         const cacheKind = presenceProjection ? event.type.split('.')[0] :
           event.data.permissionRequest && event.data.requesterNodeId === this.nodeId ? 'grant_request' :
@@ -213,14 +247,24 @@ export class NodeJournal {
           this.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
             .run(`schedule-transfer:${event.entityId}`, JSON.stringify(event.data));
         }
-        if (event.type === 'schedule.transfer_activate' && event.data?.transfer?.sourceNodeId === this.nodeId) {
+        if ((['schedule.transfer_activate', 'schedule.transfer_fenced'].includes(event.type) || event.type === 'schedule.cancel' && event.data.transfer?.state === 'completed') &&
+          event.data?.transfer?.sourceNodeId === this.nodeId) {
+          this.db.prepare('DELETE FROM settings WHERE key=?').run(`schedule-transfer:${event.entityId}`);
+          this.db.prepare('DELETE FROM settings WHERE key=?').run(`schedule-pending:${event.entityId}`);
           const local = this.db.prepare('SELECT data FROM schedules WHERE id=?').get(event.entityId);
-          if (local) this.db.prepare('UPDATE schedules SET data=? WHERE id=?').run(JSON.stringify({ ...JSON.parse(local.data), state: 'transferred' }), event.entityId);
+          if (local) this.db.prepare('UPDATE schedules SET data=? WHERE id=?').run(JSON.stringify({ ...JSON.parse(local.data),
+            state: event.type === 'schedule.transfer_fenced' ? 'transferring' : 'transferred' }), event.entityId);
         }
         if (['question.ask', 'question.forward'].includes(event.type) && event.data?.addressedTo?.type === 'agent') {
-          const notice = { id: event.id, kind: 'question', questionId: event.data.id, agentId: event.data.addressedTo.id,
-            revision: event.data.revision, prompt: event.data.prompt, state: 'pending' };
-          this.db.prepare('INSERT OR IGNORE INTO notices VALUES (?,?,?)').run(notice.id, notice.state, JSON.stringify(notice));
+          // A catch-up may have just read this exact question from the event feed.
+          // Keep its original notice and correlated native message identity.
+          const prior = event.id.startsWith('snapshot:question:') && this.db.prepare(`SELECT 1 FROM notices
+            WHERE json_extract(data,'$.questionId')=? AND json_extract(data,'$.revision')=?`).get(event.entityId, event.revision);
+          if (!prior) {
+            const notice = { id: event.id, kind: 'question', questionId: event.data.id, agentId: event.data.addressedTo.id,
+              revision: event.data.revision, prompt: event.data.prompt, state: 'pending' };
+            this.db.prepare('INSERT OR IGNORE INTO notices VALUES (?,?,?)').run(notice.id, notice.state, JSON.stringify(notice));
+          }
         }
         if (event.type.startsWith('message.') && event.data.recipient?.nodeId === this.nodeId &&
           ['queued', 'delivering', 'uncertain'].includes(event.data.state)) {
@@ -264,7 +308,7 @@ export class NodeJournal {
     });
   }
   works() { return this.db.prepare('SELECT data FROM work ORDER BY id').all().map(row => JSON.parse(row.data)); }
-  workForTick() { return this.db.prepare(`SELECT data FROM work WHERE ${tickWork} ORDER BY id`).all().map(row => JSON.parse(row.data)); }
+  workForTick() { return this.db.prepare(`SELECT data FROM work WHERE ${needsTick} ORDER BY id`).all().map(row => JSON.parse(row.data)); }
   openWorkForAgent(agentId) {
     return readOpenWork(this.db.prepare(`SELECT data FROM work WHERE ${openWork} AND ${workAgent}=? ORDER BY id`).all(agentId));
   }
@@ -275,7 +319,7 @@ export class NodeJournal {
     return readOpenWork(this.db.prepare(`SELECT data FROM work WHERE ${openWork} AND ${workConversation}=? ORDER BY id`).all(sessionId));
   }
   unsettledWorkForBinding(bindingId) {
-    return this.db.prepare(`SELECT data FROM work WHERE ${tickWork} AND ${workBinding}=? ORDER BY id`).all(bindingId).map(row => JSON.parse(row.data));
+    return this.db.prepare(`SELECT data FROM work WHERE ${needsTick} AND ${workBinding}=? ORDER BY id`).all(bindingId).map(row => JSON.parse(row.data));
   }
   terminalUnresolvedWorkForBinding(bindingId) {
     return !!this.db.prepare(`SELECT 1 FROM work WHERE state='terminal_unresolved' AND ${workBinding}=? LIMIT 1`).get(bindingId);
@@ -463,8 +507,22 @@ export class NodeJournal {
       }
     });
   }
-  async poll(api) {
+  async poll(api, { snapshotAfterPages = 5 } = {}) {
     return withSpan('node.journal_poll', {}, async () => {
+      const trySnapshot = async () => {
+        let snapshot;
+        try { snapshot = await api('GET', '/v1/snapshot'); }
+        catch (error) {
+          if (error.status === 404 || error.code === 'not_found') return false;
+          throw error;
+        }
+        this.reconcileSnapshot(snapshot);
+        return true;
+      };
+      // Probe once per catch-up. A missing endpoint is compatible, but a
+      // malformed snapshot or transport failure must not be silently ignored.
+      let snapshotAttempted = !this.cursor();
+      if (snapshotAttempted && await trySnapshot()) return;
       let page;
       const cursors = new Set();
       do {
@@ -479,6 +537,10 @@ export class NodeJournal {
         requireValue(!page.hasMore || page.cursor !== cursor && !cursors.has(page.cursor), 'invalid_cursor', 'Event cursor did not advance');
         cursors.add(page.cursor);
         this.consume(page);
+        if (page.hasMore && !snapshotAttempted && cursors.size >= snapshotAfterPages) {
+          snapshotAttempted = true;
+          if (await trySnapshot()) return;
+        }
       } while (!page || page.hasMore);
     });
   }

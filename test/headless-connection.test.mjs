@@ -46,6 +46,7 @@ async function fixture(t) {
     if (method === 'POST') return store.command(node, body);
     if (path === '/v1/info') return { features: { activeProviderConnections: true, headlessSetup: true, scheduledHeadlessAdmission: true, headlessContractRevisions: true } };
     if (path.startsWith('/v1/events')) return store.events({ cursor: new URL(path, 'http://fixture').searchParams.get('cursor') ?? undefined });
+    if (path === '/v1/snapshot') return store.snapshot();
     if (path.endsWith('/authority')) return headlessAuthority(store, node, path.split('/')[3]);
     const [, , collection, id] = path.split('/'); return store.get(collection.slice(0, -1), decodeURIComponent(id));
   };

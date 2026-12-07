@@ -14,6 +14,7 @@ import { issueGrantApprovalSession } from '../src/grants.mjs';
 import { createServer } from 'node:net';
 import { tickAgentNotices } from '../src/node-notices.mjs';
 import { interactiveRepairPreview } from '../src/interactive-repair.mjs';
+import { digest } from '../src/protocol.mjs';
 
 function fixture(t, { managed = false } = {}) {
   const root = mkdtempSync('/tmp/opencode/native-interactive-');
@@ -52,7 +53,7 @@ function fixture(t, { managed = false } = {}) {
     if (plural === 'info') return { features: { interactiveRecovery: true, interactiveCapacity: true } };
     if (suffix === 'authority') return interactiveAuthority(store, actor, id, { driverProtocol: Number(url.searchParams.get('driverProtocol') ?? 0) });
     const kind = plural.slice(0, -1);
-    return id ? store.get(kind, id) : store.query(kind, Object.fromEntries([...url.searchParams].map(([k, v]) => [k, k === 'limit' ? Number(v) : v])));
+    return id ? store.get(kind, id, true, true) : store.query(kind, Object.fromEntries([...url.searchParams].map(([k, v]) => [k, k === 'limit' ? Number(v) : v])));
   };
   f.api = f.apiFor(actors.destination);
   f.rpc = async (method, input) => {
@@ -114,6 +115,71 @@ test('addressed interactive preparation opens an empty native chat, enrols/attac
   assert.equal(f.receivers.get(`interactive-context:${ready.receipt.bindingId}`).authority, 'discussion_context_only');
   await f.tick(); assert.equal(f.starts, 1);
   assert.equal(JSON.stringify(ready).includes('disposable'), false);
+});
+
+test('interactive preparation records a deleted-agent attachment refusal without retrying publication', async t => {
+  const f = fixture(t), api = f.api;
+  let attempts = 0, deleted;
+  f.api = async (method, path, body) => {
+    if (body?.action === 'interactive.attach') {
+      attempts++;
+      // Inject a backend tombstone at publication without bypassing any of the driver checks.
+      const agent = f.store.get('agent', body.payload.attachment.id);
+      deleted = f.store.save('agent', { ...agent, revision: agent.revision + 1, deletedAt: '2026-12-07T00:00:00Z' });
+    }
+    return api(method, path, body);
+  };
+  const result = await f.ready();
+  assert.equal(result.state, 'blocked');
+  assert.equal(result.reason, 'agent_deleted');
+  assert.deepEqual(f.receivers.get(`agent-deleted:${deleted.id}`), deleted);
+  assert.equal(f.receivers.get(`attachment:interactive-${digest(result.id)}`).state, 'refused');
+  assert.notEqual(f.receivers.receiver(deleted.id).state, 'pending');
+  assert.equal(f.journal.receipt(`interactive:${result.id}:attach`).state, 'refused');
+  await f.journal.flush(f.api);
+  assert.equal(attempts, 1);
+});
+
+test('a prior deleted attachment cannot refuse or block the exact live attachment behind it', async t => {
+  const f = fixture(t), liveKey = `interactive:${f.request.id}:attach`;
+  const queue = f.journal.queue.bind(f.journal), api = f.api, sent = [];
+  const deletedRequestId = 'unrelated', deletedAgentId = 'unrelated-agent';
+  const deletedKey = `interactive:${deletedRequestId}:attach`, localDeletedKey = `interactive-${digest(deletedRequestId)}`;
+  let deleted;
+  f.api = async (method, path, body) => {
+    if (body?.action === 'interactive.attach') sent.push(body.key);
+    return api(method, path, body);
+  };
+  t.mock.method(f.journal, 'queue', (command, ...args) => {
+    if (command.key === liveKey && !deleted) {
+      const directory = join(f.root, 'unrelated'), name = 'Unrelated', sessionId = 'unrelated-session';
+      const request = f.store.save('provision_request', { ...f.request, id: deletedRequestId, agentId: deletedAgentId, name, directory,
+        desiredSessionId: sessionId, admissionRequired: false, state: 'attaching' });
+      const agent = f.command(f.owner, 'unrelated-enrol', 'agent.enrol', { id: deletedAgentId, nodeId: 'destination', name, directory });
+      f.receivers.enrol({ id: agent.id, name, directory, transport: 'tools' });
+      const operation = f.receivers.prepare({ agentId: agent.id, identity: { sessionId, projectId: 'global', directory, createdAt: 1 },
+        url: 'http://127.0.0.1:1234', authFile: join(f.root, 'unused-auth.json'), expectedGeneration: 0, key: localDeletedKey });
+      deleted = f.store.save('agent', { ...agent, revision: agent.revision + 1, deletedAt: '2026-12-07T00:00:00Z' });
+      f.receivers.put(`interactive-request:${request.id}`, request);
+      queue({ key: deletedKey, action: 'interactive.attach', payload: { id: request.id, attachment: operation.command.payload } });
+    }
+    return queue(command, ...args);
+  });
+
+  for (let i = 0; i < 20 && !deleted; i++) await f.tick();
+  assert.ok(deleted);
+  assert.deepEqual(sent, [deletedKey]);
+  assert.equal(f.journal.receipt(deletedKey).state, 'refused');
+  assert.equal(f.journal.receipt(liveKey).state, 'pending');
+  assert.equal(f.receivers.get(`attachment:interactive-${digest(f.request.id)}`).state, 'pending');
+  assert.equal(f.store.get('provision_request', f.request.id).state, 'attaching');
+  const ready = await f.ready();
+  assert.equal(ready.state, 'ready');
+  assert.equal(f.receivers.get(`attachment:${localDeletedKey}`).state, 'refused');
+  assert.deepEqual(f.receivers.get(`agent-deleted:${deleted.id}`), deleted);
+  assert.equal(f.receivers.get(`attachment:interactive-${digest(f.request.id)}`).state, 'recorded');
+  assert.equal(f.receivers.receiver(f.request.agentId).state, 'active');
+  assert.deepEqual(sent, [deletedKey, liveKey]);
 });
 
 test('human approval resumes the saved operation through Herdr, enrolment, attachment and separate permitted dispatch', async t => {

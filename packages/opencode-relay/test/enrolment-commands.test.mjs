@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { autoAttachmentCandidate, registerEnrolmentCommands } from '../enrolment-commands.mjs';
+import { autoAttachmentCandidate, registerEnrolmentCommands, runEnrolmentCli } from '../enrolment-commands.mjs';
 import { enrolmentOutboxName } from '../enrolment-outbox.mjs';
 
 function fixture(t) {
@@ -158,6 +158,56 @@ test('confirmed lost reply is reconciled with its original key and original chat
   assert.equal(calls[1][calls[1].indexOf('--session') + 1], 'ses_current');
   assert.equal(f.outbox.pending, null);
 });
+
+test('a deleted agent clears the confirmed attachment and a fresh enrolment does not reconcile it', async t => {
+  const f = fixture(t), run = f.runCli, confirmations = [];
+  f.confirm = async ({ title }) => { confirmations.push(title); return true; };
+  const deleted = Object.assign(Error('Agent was deleted. Re-enrol a new agent for this workspace'), { code: 'agent_deleted' });
+  f.runCli = async args => {
+    if (args[1] === 'attach') { f.calls.push(args); f.enrolments = []; throw deleted; }
+    if (args[1] === 'enrol') f.enrolments = [{ id: 'wright', name: 'Wright', directory: '/workspace', installedSchedules: 0, obligations: [] }];
+    return run(args);
+  };
+  await f.run('relay-enrol');
+  assert.equal(f.outbox.pending, null);
+  assert.deepEqual(f.toasts.at(-1), { message: deleted.message, variant: 'error', sessionID: f.session });
+  assert.equal(f.calls.at(-1)[1], 'enrolments');
+  await f.run('relay-enrol');
+  assert.deepEqual(confirmations, ['Replace receiving conversation', 'Enrol and attach Relay agent']);
+  assert.deepEqual(f.calls.filter(args => ['attach', 'enrol'].includes(args[1])).map(args => args[1]), ['attach', 'enrol']);
+  assert.equal(f.outbox.pending, null);
+  assert.equal(f.toasts.at(-1).variant, 'success');
+});
+
+test('the real enrolment CLI launcher preserves RelayError status from stderr', async () => {
+  // Explicit empty context is refused before any backend request.
+  await assert.rejects(runEnrolmentCli(['agent', 'attach', '--context', '']), { code: 'invalid_request', status: 400 });
+});
+
+for (const status of [410, 503, 409]) test(`agent_deleted with HTTP ${status} ${status === 410 ? 'clears' : 'preserves'} the outbox`, async t => {
+  const f = fixture(t), run = f.runCli;
+  f.runCli = async args => {
+    if (args[1] !== 'attach') return run(args);
+    assert.ok(f.outbox.pending);
+    throw Object.assign(Error('Cannot attach'), { code: 'agent_deleted', status });
+  };
+  await f.run('relay-attach');
+  assert.equal(f.outbox.pending === null, status === 410);
+  assert.match(f.toasts.at(-1).message, status === 410 ? /Cannot attach/ : /needs reconciliation/);
+});
+
+for (const [code, terminal] of [['enrolment_scope_mismatch', true], ['workspace_relocation_required', true], ['enrolment_exists', true],
+  ['invalid_enrolment', true], ['invalid_attachment', true], ['cli_failed', false], ['node_not_ready', false], ['timeout', false], ['maintenance', false]]) {
+  test(`attachment outbox ${terminal ? 'clears' : 'preserves'} confirmed intent on ${code}`, async t => {
+    const f = fixture(t), run = f.runCli;
+    f.runCli = async args => {
+      if (args[1] === 'attach') throw Object.assign(Error(code), { code });
+      return run(args);
+    };
+    await f.run('relay-attach');
+    assert.equal(f.outbox.pending === null, terminal);
+  });
+}
 
 test('automatic attachment requires a fresh selected root chat and an unambiguous previously designated origin', () => {
   const enrolment = { id: 'wright', autoAttach: true, directory: '/workspace', receiver: { state: 'active', conversationId: 'ses_old' } };
