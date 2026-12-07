@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0 — 7 December 2026
+
+- Add opt-in OpenTelemetry traces, rate/error/duration (RED) metrics, SQLite
+  slow-query and N+1 diagnostics, and correlated structured logs. Propagate W3C
+  `traceparent` and `tracestate` across backend HTTP, `node.sock`, the CLI,
+  Native Board and OpenCode plugins. Export over OTLP/HTTP or report on private
+  local NDJSON with `scripts/telemetry-report.mjs`. When disabled, Relay does not
+  load the OpenTelemetry SDK or collect telemetry.
+- Replace repeated full `work` table scans in enrolment listing and receiver
+  preparation with indexed open-work lookups and single-pass schedule queries.
+- Use an additive `schedule_revisions` lookup table for `scheduleRevision()`
+  instead of repeatedly scanning `changes`. Backfill exact legacy revisions on
+  demand, not at startup. Backend schema remains at 2.
+- Batch `run_result_delivery` queries on `/v1/occurrences` and
+  `/v1/notifications` collection pages.
+- Isolate `native_snapshot_incomplete` per work item or occurrence with bounded
+  backoff while preserving exclusive backend admission and cancellation
+  guarantees. Isolate daemon tick phases, sanitise daemon stderr error codes and
+  remote startup refusals, and run agent heartbeat and advertisement checks
+  with bounded concurrency and cached revisions.
+- Skip unchanged `refreshReceivers()` passes using SQLite `PRAGMA data_version`
+  and local write epochs. Isolate per-binding load failures, batch receiver
+  `settings` lookups, and index `outbox` and `notices` state for active-row
+  lookups. Node schema remains at 1.
+
 ## 0.3.2 — 25 November 2026
 
 - Check OpenCode chat availability without fetching transcripts. The node tick
