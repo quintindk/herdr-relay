@@ -105,7 +105,7 @@ const model = createServer(async (req, res) => {
     tools: request.tools?.filter(tool => tool.type === 'function').map(tool => ({ function: tool })),
   } : request;
   const last = input.messages.findLastIndex(m => m.role === 'user');
-  if (JSON.stringify(input.messages[last]?.content).includes('Relay run result notification.')) {
+  if (JSON.stringify(input.messages[last]?.content).includes('Relay run result for ')) {
     const called = input.messages.slice(last + 1).filter(message => message.role === 'tool').length;
     if (called === 0) runResultMessages++;
     assert.match(JSON.stringify(input.messages[last]?.content), /Native capability and result submission verified/);
@@ -123,7 +123,7 @@ const model = createServer(async (req, res) => {
     res.end(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: reply ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`); return;
   }
   const called = input.messages.slice(last + 1).filter(m => m.role === 'tool').length;
-  const probe = JSON.stringify(input.messages[last]?.content).includes('Bounded platform readiness');
+  const probe = JSON.stringify(input.messages[last]?.content).includes('Readiness check:');
   const grantTurn = JSON.stringify(input.messages[last]?.content).includes('Create the node-local fixture grant only');
   const contractTurn = JSON.stringify(input.messages[last]?.content).includes('Propose fixture instruction revision');
   if (contractMode && !probe && !grantTurn && !contractTurn) {
