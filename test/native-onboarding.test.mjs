@@ -86,7 +86,8 @@ test('Surface scoped human enrolment/attachment works against an Evo backend and
   await assert.rejects(api('POST', '/v1/commands', { key: 'outside', action: 'agent.enrol', payload: { id: 'outside', nodeId: surface.nodeId, name: 'Outside', directory: f.evo } }), { code: 'operator_scope_mismatch' });
   const evo = await f.bundle('Evo');
   await f.api('POST', '/v1/commands', { key: 'evo-agent', action: 'agent.enrol', payload: { id: 'evo-agent', nodeId: evo.nodeId, name: 'Evo', directory: f.evo } });
-  await assert.rejects(api('POST', '/v1/commands', { key: 'adopt-evo', action: 'agent.attach', payload: { id: 'evo-agent', expectedBindingRevision: 0, directory: f.evo, conversationId: 'ses_evo', bindingId: 'foreign' } }), { code: 'operator_scope_mismatch' });
+  const crossAttached = await api('POST', '/v1/commands', { key: 'adopt-evo', action: 'agent.attach', payload: { id: 'evo-agent', expectedBindingRevision: 0, directory: f.evo, conversationId: 'ses_evo', bindingId: 'cross-node' } });
+  assert.equal(crossAttached.bindingId, 'cross-node');
 });
 
 test('lost bootstrap replies reconcile one node and revocation disables both roles without printing secrets', async t => {

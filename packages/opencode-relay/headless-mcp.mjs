@@ -6,7 +6,7 @@ import { call } from '../../src/client.mjs';
 export function registerMcpTools(editor, ctx, dependencies = {}) {
   const request = dependencies.request ?? call;
   const authority = context => headlessToolScope(ctx, context, dependencies);
-  editor.add({ name: 'relay_mcp_tools', description: 'Inspect the headless grant’s general MCP allow/deny policy and current native MCP tool catalogue. No external tool is executed. MCP allowed includes write-capable tools and subsequently configured tools. Does not grant shell or local file access.', options: { codemode: false },
+  editor.add({ name: 'relay_mcp_tools', description: 'List available MCP tools under the active headless grant.', options: { codemode: false },
     input: { type: 'object', properties: {}, additionalProperties: false },
     async execute(_input, context) {
       const { scope } = await authority(context);
@@ -16,7 +16,7 @@ export function registerMcpTools(editor, ctx, dependencies = {}) {
       return { content: JSON.stringify({ mcpAllowed: scope.permissions.mcp, tools, businessCoverageVerified: false }),
         metadata: { headlessMcpAllowed: scope.permissions.mcp, headlessSetupId: scope.id, headlessMcpCatalogDigest: digest(tools) } };
     } });
-  editor.add({ name: 'relay_mcp_call', description: 'Invoke one current native MCP tool under the exact active headless grant with MCP allowed. Uses the existing authenticated MCP transport, including write-capable tools. Does not expose native shell, file, configuration or authentication APIs. MCP providers may themselves expose powerful actions. Never automatically retry uncertain external effects.', options: { codemode: false },
+  editor.add({ name: 'relay_mcp_call', description: 'Call an MCP tool under the active headless grant.', options: { codemode: false },
     input: { type: 'object', properties: { tool: { type: 'string', minLength: 1, maxLength: 256 }, arguments: { type: 'object', maxProperties: 64, additionalProperties: true }, sourceNamespace: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['tool', 'arguments'], additionalProperties: false },
     async execute(input, context) {
       let { scope, worker, run } = await authority(context);

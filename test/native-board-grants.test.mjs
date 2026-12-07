@@ -23,21 +23,6 @@ async function fixture(t) {
   return { backend, store, owner, operator, node, api, bundle, request, journal, board, command };
 }
 
-test('human Grants transport approves and resumes without an owner file, separately from Inbox', async t => {
-  const f = await fixture(t), snapshot = await f.board.read();
-  assert.equal(snapshot.grantsAvailable, true); assert.deepEqual(snapshot.inbox, []);
-  assert.equal(snapshot.grants.pending.length, 1);
-  const item = await f.board.detailGrant({ id: snapshot.grants.pending[0].id });
-  assert.equal(item.requesterName, 'Mason'); assert.equal(item.nodeName, 'Surface');
-  const result = await f.board.decideGrant({ item, key: 'approve', decision: 'approve_once' });
-  assert.equal(result.state, 'recorded'); assert.equal(f.store.get('provision_request', f.request.id).state, 'requested');
-  const after = await f.board.read();
-  assert.equal(after.grants.pending.length, 0); assert.equal(after.grants.active.length, 1); assert.deepEqual(after.inbox, []);
-  assert.ok(after.grants.history.some(item => item.stateLabel === 'approved_once' && item.decidedBy === 'You'));
-  await f.board.decideGrant({ item: await f.board.detailGrant({ id: after.grants.active[0].id }), key: 'revoke', reason: 'Finished' });
-  assert.equal((await f.board.read()).grants.active.length, 0);
-});
-
 test('approval credentials are restricted by transport, command, expiry and parent revocation', async t => {
   const f = await fixture(t), session = await f.api('POST', '/v1/grants/ui-session', { terminalId: 'terminal' });
   const ui = f.api.withToken(session.token), node = f.api.withToken(f.bundle.nodeToken);
@@ -60,41 +45,8 @@ test('approval credentials are restricted by transport, command, expiry and pare
   await assert.rejects(f.api.withToken(next.token)('GET', '/v1/info'), { status: 401 });
 });
 
-test('lost grant acknowledgement stays in Grants and replays the exact key rather than approving twice', async t => {
-  const f = await fixture(t);
-  let lose = true;
-  const flaky = async (...args) => f.api(...args);
-  flaky.withToken = token => {
-    const api = f.api.withToken(token);
-    return async (method, path, body) => {
-      const result = await api(method, path, body);
-      if (method === 'POST' && body.action === 'grant.request_decide' && lose) { lose = false; throw Error('Lost acknowledgement'); }
-      return result;
-    };
-  };
-  const board = nativeBoard(flaky, { decisionJournal: f.journal });
-  const item = await board.detailGrant({ id: `request:${f.request.id}` });
-  await assert.rejects(board.decideGrant({ item, key: 'original', decision: 'approve_once' }), /Lost acknowledgement/);
-  const snapshot = await board.read();
-  assert.deepEqual(snapshot.inbox, []); assert.equal(snapshot.grants.pending[0].kind, 'publication');
-  assert.equal(board.pendingDecisions().length, 0); assert.equal(board.pendingGrantDecisions().length, 1);
-  await board.decideGrant({ item: await board.detailGrant({ id: snapshot.grants.pending[0].id }), key: 'unused' });
-  assert.equal(f.store.all('provision_grant').length, 1); assert.equal(f.store.all('provision_request').length, 1);
-  assert.equal(board.pendingGrantDecisions().length, 0);
-});
-
-test('new standing permission is journalled through the human transport and covers the pending request', async t => {
-  const f = await fixture(t);
-  await f.board.createGrant({ key: 'new-standing', payload: { id: 'standing', requesterAgentId: 'mason', nodeId: 'node',
-    scope: { ...f.request.scope, roots: ['/work'] } } });
-  assert.equal(f.store.get('grant_request', f.request.id).state, 'approved');
-  assert.equal(f.store.get('provision_request', f.request.id).grantId, 'standing');
-  assert.equal(f.journal.pending().length, 0);
-});
-
 test('all four existing grant families are visible and revocable through Grants without changing work responsibility', async t => {
   const f = await fixture(t);
-  f.command(f.owner, 'interactive.grant', { id: 'interactive', requesterAgentId: 'mason', nodeId: 'node', mode: 'roots', roots: ['/work'] });
   f.command(f.operator, 'headless.grant', { id: 'sweep', requesterAgentId: 'mason', nodeId: 'node', directory: '/work/project', name: 'Existing sweep',
     model: { providerID: 'fixture', id: 'model', integrationID: 'existing', connectionId: 'connection' }, permissions: { mcp: true, shell: false },
     contract: '.opencode/skills/job/SKILL.md', schedule: { id: 'job', cron: '0 7 * * *', timezone: 'Africa/Johannesburg', reviewPolicy: 'none' } });
@@ -117,8 +69,7 @@ test('all four existing grant families are visible and revocable through Grants 
 });
 
 test('human repair transport journals a linked correction, approval and revocation without changing the captured task', async t => {
-  const f = await fixture(t), item = await f.board.detailGrant({ id: `request:${f.request.id}` });
-  await f.board.decideGrant({ item, key: 'allow-wrong-ceiling', decision: 'allow_scope', scope: { ...f.request.scope, maxAgents: 1 } });
+  const f = await fixture(t);
   let request = f.store.get('provision_request', f.request.id);
   request = f.command(f.node, 'interactive.progress', { id: request.id, expectedRevision: request.revision, state: 'blocked', reason: 'agent_limit' });
   f.command(f.node, 'interactive.repair_checkpoint', { id: request.id, expectedRevision: request.revision,
@@ -147,7 +98,6 @@ test('human repair transport journals a linked correction, approval and revocati
 
 test('lost repair acknowledgement retries the original key and never queues a second correction', async t => {
   const f = await fixture(t);
-  await f.board.decideGrant({ item: await f.board.detailGrant({ id: `request:${f.request.id}` }), key: 'allow', decision: 'allow_scope' });
   let request = f.store.get('provision_request', f.request.id);
   request = f.command(f.node, 'interactive.progress', { id: request.id, expectedRevision: request.revision, state: 'blocked', reason: 'agent_limit' });
   f.command(f.node, 'interactive.repair_checkpoint', { id: request.id, expectedRevision: request.revision,
@@ -172,7 +122,6 @@ test('lost repair acknowledgement retries the original key and never queues a se
 
 test('stale revocation is displayed as refused, not an uncertain acknowledgement, and cannot be retried as a new decision', async t => {
   const f = await fixture(t);
-  await f.board.decideGrant({ item: await f.board.detailGrant({ id: `request:${f.request.id}` }), key: 'allow', decision: 'allow_scope' });
   const grant = (await f.board.read()).grants.active[0], item = await f.board.detailGrant({ id: grant.id });
   f.command(f.owner, 'interactive.revoke', { id: item.entityId, expectedRevision: item.revision });
   await assert.rejects(f.board.decideGrant({ item, key: 'stale-revoke' }), { code: 'stale_revision' });

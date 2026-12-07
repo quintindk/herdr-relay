@@ -17,8 +17,8 @@ export const headlessGrantInput = { type: 'object', properties: {
 
 export function registerHeadlessGrantTools(editor, ctx, { connection = workerConnection, request = call } = {}) {
   for (const operation of ['grant', 'revoke']) editor.add({ name: operation === 'grant' ? 'relay_headless_grant' : 'relay_headless_revoke',
-    description: operation === 'grant' ? 'Create a headless grant for this enrolled interactive agent on its own node/workspace using its existing Relay identity, without an owner context. Requester, node and directory are inferred; supplied values must match. Use a stable key. Grant creation does not create a worker, activate a schedule or run a job.' :
-      'Revoke this interactive agent\'s own headless grant using its existing Relay identity, without an owner context. Inspect the exact grant revision first. Pauses its installed schedule and blocks new dispatch, but cannot undo effects or stop processes already started.',
+    description: operation === 'grant' ? 'Create a headless grant for this agent on its node and workspace.' :
+      'Revoke a headless grant and pause its schedule.',
     options: { codemode: false }, input: { type: 'object', properties: { key: { type: 'string', minLength: 1, maxLength: 100 },
       payload: operation === 'grant' ? headlessGrantInput : { type: 'object', properties: { id: text, expectedRevision: { type: 'integer', minimum: 1 } }, required: ['id', 'expectedRevision'], additionalProperties: false },
     }, required: ['key', 'payload'], additionalProperties: false },

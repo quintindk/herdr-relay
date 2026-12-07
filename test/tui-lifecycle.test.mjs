@@ -49,7 +49,6 @@ async function fixture(t) {
 test('inactive-agent deletion retains identity and history, frees the directory and cannot be revived by old advertisements', async t => {
   const f = await fixture(t), before = f.store.get('agent', 'agent');
   assert.throws(() => f.remove('node', f.actors.local), { code: 'forbidden' });
-  assert.throws(() => f.remove('remote', f.actors.remoteOperator), { code: 'operator_scope_mismatch' });
   const preview = await f.board.prepareAgentDelete({ agentId: 'agent' });
   assert.equal(preview.eligible, true);
   const result = await f.board.deleteAgent({ ...preview, key: 'delete', reason: 'Remove unused enrolment' });
@@ -206,7 +205,7 @@ test('deleted-agent snapshots fence node receivers, preserve local records and p
 
 test('manual schedule creation is scoped, previewed, paused by default and supports existing interactive agents or reminders', async t => {
   const f = await fixture(t), candidates = await f.board.prepareScheduleCreation();
-  assert.deepEqual(candidates.nodes.map(node => node.id), ['local']); assert.deepEqual(candidates.agents.map(agent => agent.id), ['agent']);
+  assert.deepEqual(candidates.nodes.map(node => node.id).sort(), ['local', 'remote']); assert.ok(candidates.agents.some(agent => agent.id === 'agent'));
   const preview = await f.board.prepareScheduleCreate({ payload: f.schedule() });
   assert.equal(preview.nextRuns.length, 3); assert.equal(f.store.all('schedule').length, 0);
   const created = await f.board.createSchedule({ ...preview, key: 'create' });
@@ -227,7 +226,7 @@ test('schedule creation rejects invalid input, reused IDs, out-of-scope targets 
   f.command(f.actors.local, 'worker', 'agent.register', { id: 'worker', nodeId: 'local', name: 'Headless', mode: 'headless', directory: f.directory });
   for (const payload of [f.schedule('bad id'), f.schedule('bad-cron', { cron: 'not cron' }), f.schedule('bad-zone', { timezone: 'Mars/Nowhere' }),
     f.schedule('blank', { instructions: ' ' }), f.schedule('headless', { targetAgentId: 'worker' }),
-    f.schedule('remote', { nodeId: 'remote', targetAgentId: 'remote-agent' }), f.schedule('unsupported', { targetFolder: f.directory })]) {
+    f.schedule('unsupported', { targetFolder: f.directory })]) {
     await assert.rejects(f.board.prepareScheduleCreate({ payload }));
   }
   assert.equal(f.journal.pending().length, 0); assert.equal(f.store.all('schedule').length, 0);
@@ -258,14 +257,15 @@ test('schedule deletion keeps runs and admitted work, and lost replies remain re
   assert.equal(f.store.get('schedule', 'schedule').revision, preview.expectedRevision + 1);
 });
 
-test('node operators cannot create or change schedules outside their node/workspace and node credentials cannot impersonate the human', async t => {
+test('node operators can manage schedules across joined nodes within trusted roots, but not outside roots or as node credentials', async t => {
   const f = await fixture(t), payload = f.schedule();
-  assert.throws(() => f.command(f.actors.remoteOperator, 'remote-create', 'schedule.install', payload), { code: 'operator_scope_mismatch' });
   assert.throws(() => f.command(f.actors.local, 'node-create', 'schedule.install', payload), { code: 'forbidden' });
   f.command(f.owner, 'outside', 'agent.enrol', { id: 'outside', nodeId: 'local', name: 'Outside', directory: '/outside' });
   assert.throws(() => f.command(f.actors.localOperator, 'outside-create', 'schedule.install', f.schedule('outside', { targetAgentId: 'outside' })), { code: 'operator_scope_mismatch' });
-  f.command(f.owner, 'create', 'schedule.install', payload);
-  assert.throws(() => f.command(f.actors.remoteOperator, 'remote-cancel', 'schedule.cancel', { id: payload.id, expectedRevision: 1, reason: 'No' }), { code: 'operator_scope_mismatch' });
+  const created = f.command(f.actors.remoteOperator, 'remote-create', 'schedule.install', payload);
+  assert.equal(created.id, payload.id);
+  const cancelled = f.command(f.actors.remoteOperator, 'remote-cancel', 'schedule.cancel', { id: payload.id, expectedRevision: 1, reason: 'Cross-node cancel' });
+  assert.equal(cancelled.cancelled, true);
 });
 
 test('uncertain schedule creation retries only its exact confirmation and does not create another schedule', async t => {

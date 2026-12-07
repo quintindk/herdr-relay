@@ -40,7 +40,6 @@ test('unchanged presence refreshes all read views and liveness guards without wr
   const firstNode = heartbeat({ machine }), firstAgent = advertise(binding);
   const before = ledger(store), writes = totalWrites(store), transactions = t.mock.method(store, 'transaction');
   t.mock.timers.tick(16000);
-  assert.equal(onlineRequester(store, { agentId: 'agent' }), null);
   assert.equal(agentDeletionPreview(store, store.get('agent', 'agent')).eligible, true);
   for (let i = 0; i < 3; i++) {
     t.mock.timers.tick(1000);

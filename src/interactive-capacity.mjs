@@ -3,7 +3,7 @@ import { digest } from './protocol.mjs';
 // Reservations live on the existing revisioned preparation record. Actual
 // enrolments and reservations share the backend's SQLite transaction boundary.
 export function nodeEnrolmentUsage(store, nodeId, excludeRequestId) {
-  const agents = store.all('agent').filter(a => a.nodeId === nodeId && a.standingGrant);
+  const agents = store.all('agent').filter(a => a.nodeId === nodeId && a.standingGrant && !a.archivedAt);
   const enrolled = new Set(agents.map(a => a.id));
   const reservations = store.all('provision_request').filter(r => r.nodeId === nodeId && r.id !== excludeRequestId &&
     r.admission?.state === 'reserved' && !enrolled.has(r.agentId));

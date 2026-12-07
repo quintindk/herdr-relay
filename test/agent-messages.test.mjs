@@ -7,6 +7,7 @@ import { NodeJournal } from '../src/node-journal.mjs';
 import { tickAgentNotices } from '../src/node-notices.mjs';
 import { queryMessages, messageParticipant } from '../src/agent-messages.mjs';
 import { startNodeService } from '../src/node-service.mjs';
+import { headlessSessionPermissions } from '../src/headless-permissions.mjs';
 import { call } from '../src/client.mjs';
 import plugin from '../packages/opencode-relay/server.mjs';
 import { startBackend } from '../src/backend-service.mjs';
@@ -161,8 +162,7 @@ test('offline/busy agent defers a status update then receives one native turn an
   f.offline = false; f.idle = false; await f.tick(); assert.equal(f.sends.length, 0);
   f.idle = true; await f.tick(); await f.tick(); f.consume(); await f.tick();
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0].prompt, /not a human instruction or an execution grant/);
-  assert.match(f.sends[0].prompt, /Do not automatically acknowledge/);
+  assert.match(f.sends[0].prompt, /Relay peer status message-one/);
   assert.match(f.sends[0].prompt, /Workload readiness remains unverified/);
   const message = f.store.get('message', 'message-one');
   assert.equal(message.state, 'delivered'); assert.equal(message.delivery.conversationId, 'ses_target');
@@ -260,4 +260,28 @@ test('enrolled tools send messages after execution completion, read only their o
   sourceJournal.db.prepare('UPDATE settings SET value=? WHERE key=?').run(JSON.stringify({ state: 'active', bindingId: 'new-binding', generation: 2 }), 'receiver:source');
   await assert.rejects(invoke('relay_message_send', { key: 'old-chat', recipientAgentId: 'target', body: 'Hi' }), { code: 'receiver_replaced' });
   assert.equal(f.store.all('task').length, 0); assert.equal(f.store.all('execution').length, 0);
+});
+
+test('headless workers are allowed delegation, peer messaging, and agent discovery tools', t => {
+  const f = fixture(t);
+  const perms = headlessSessionPermissions({ directory: '/work', contract: 'SKILL.md', permissions: { mcp: false, shell: false } });
+  const allowed = new Set(perms.filter(p => p.effect === 'allow').map(p => p.action));
+  for (const tool of ['relay_delegate', 'relay_children', 'relay_message_send', 'relay_messages', 'relay_message_inspect', 'relay_agents', 'relay_owner_message']) {
+    assert.ok(allowed.has(tool), `headless permissions should allow ${tool}`);
+  }
+  f.store.command(f.nodes.source, { key: 'reg-headless', action: 'agent.register', payload: { id: 'headless-worker', nodeId: 'source', name: 'CronWorker', mode: 'headless', directory: '/work' } });
+  const hw = f.store.get('agent', 'headless-worker');
+  f.store.save('agent', { ...hw, conversationId: 'ses_headless', headlessSetupId: 'setup-1' });
+  const msg = f.store.command(f.nodes.source, { key: 'hw-msg', action: 'message.send', payload: {
+    id: 'msg-from-headless', senderAgentId: 'headless-worker', sourceConversationId: 'ses_headless',
+    recipientAgentId: 'target', kind: 'status', body: 'Nightly sync complete',
+  } });
+  assert.equal(msg.state, 'queued');
+  assert.equal(msg.sender.agentId, 'headless-worker');
+  const ownerMsg = f.store.command(f.nodes.source, { key: 'hw-owner-msg', action: 'owner_message.send', payload: {
+    id: 'owner-msg-from-headless', senderAgentId: 'headless-worker', sourceConversationId: 'ses_headless',
+    subject: 'Cron status', body: 'All green',
+  } });
+  assert.equal(ownerMsg.state, 'unread');
+  assert.equal(ownerMsg.sender.agentId, 'headless-worker');
 });

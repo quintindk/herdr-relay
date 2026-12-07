@@ -1,5 +1,6 @@
 import { SPAN_KIND, withSpan } from './telemetry.mjs';
 import { connect } from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -59,8 +60,67 @@ const exactPlacement = (snapshot, op, ready = false) => {
 // The same addressed-request driver runs locally and remotely. It never uses
 // owner credentials or sends native work. Filesystem, pane and process effects
 // have their own durable intent; absent observations never permit replay.
+// Sync confirmed Relay agent renames to their attached Herdr workspace labels.
+// Best-effort: an unavailable Herdr socket or detached session never blocks ticks.
+export async function syncHerdrWorkspaceRenames(journal, config = {}, dependencies = {}) {
+  const records = new NativeReceivers(journal);
+  const pending = records.list('enrolment').filter(enrolment =>
+    Number.isSafeInteger(enrolment.nameRevision) && enrolment.nameRevision > 0 &&
+    (records.get(`herdr-workspace-rename:${enrolment.id}`)?.nameRevision ?? 0) < enrolment.nameRevision);
+  if (!pending.length) return [];
+  const snapshots = new Map(), synced = [];
+  const resolveSocket = agentId => {
+    const own = records.get(`interactive-driver:${agentId}`);
+    if (own?.herdrSocketPath && existsSync(own.herdrSocketPath)) return own.herdrSocketPath;
+    if (config.interactive?.herdrSocketPath && existsSync(config.interactive.herdrSocketPath)) return config.interactive.herdrSocketPath;
+    if (config.herdr?.socketPath && existsSync(config.herdr.socketPath)) return config.herdr.socketPath;
+    const sockets = [...new Set(records.list('interactive-driver').map(d => d.herdrSocketPath).filter(p => p && existsSync(p)))];
+    return sockets.length === 1 ? sockets[0] : null;
+  };
+  const resolveSessionId = agentId => {
+    const cached = journal.db.prepare("SELECT data FROM cached_entities WHERE kind='agent' AND id=?").get(agentId);
+    const entity = cached && JSON.parse(cached.data).entity;
+    if (entity?.conversationId) return entity.conversationId;
+    const receiver = records.receiver(agentId);
+    const binding = receiver?.state === 'active' && receiver.bindingId ? records.get(`native-binding:${receiver.bindingId}`) : null;
+    return binding?.identity?.sessionId ?? null;
+  };
+  for (const enrolment of pending) {
+    try {
+      if (typeof enrolment.name !== 'string' || !enrolment.name.trim() || enrolment.name.length > 256 ||
+        /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(enrolment.name)) continue;
+      const sessionId = resolveSessionId(enrolment.id);
+      if (!sessionId) continue;
+      const socket = dependencies.rpc ? '__injected__' : resolveSocket(enrolment.id);
+      if (!socket) continue;
+      const callRpc = dependencies.rpc ?? ((method, params) => herdrRpc(socket, method, params));
+      let view = snapshots.get(socket);
+      if (!view) {
+        view = (await callRpc('session.snapshot', {})).snapshot;
+        if (!Array.isArray(view?.agents) || !Array.isArray(view?.workspaces)) continue;
+        snapshots.set(socket, view);
+      }
+      const herdrAgent = view.agents.find(item => item.agent === 'opencode' && item.agent_session?.kind === 'id' && item.agent_session?.value === sessionId);
+      if (!herdrAgent?.workspace_id) continue;
+      const workspace = view.workspaces.find(ws => ws.workspace_id === herdrAgent.workspace_id);
+      if (!workspace) continue;
+      if (workspace.label !== enrolment.name) {
+        await callRpc('workspace.rename', { workspace_id: workspace.workspace_id, label: enrolment.name });
+        workspace.label = enrolment.name;
+      }
+      records.put(`herdr-workspace-rename:${enrolment.id}`, { nameRevision: enrolment.nameRevision, name: enrolment.name,
+        workspaceId: workspace.workspace_id, syncedAt: now() });
+      synced.push({ agentId: enrolment.id, workspaceId: workspace.workspace_id, name: enrolment.name, nameRevision: enrolment.nameRevision });
+    } catch {}
+  }
+  return synced;
+}
+
 export async function tickInteractive(journal, api, config, resolveBinding, dependencies = {}) {
-  return withSpan('node.interactive_loop', {}, () => runInteractiveTick(journal, api, config, resolveBinding, dependencies));
+  return withSpan('node.interactive_loop', {}, async () => {
+    await runInteractiveTick(journal, api, config, resolveBinding, dependencies);
+    await syncHerdrWorkspaceRenames(journal, config, dependencies);
+  });
 }
 
 async function runInteractiveTick(journal, api, config, resolveBinding, dependencies) {
@@ -192,12 +252,23 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         await progress('accepted'); await guard();
         if (!existsSync(op.directory)) {
           requireValue(request.createDirectory && policy.allowCreateDirectories && grant.allowCreateDirectories, 'directory_creation_forbidden', 'Directory does not exist and creation is not authorised');
-          requireValue(existsSync(dirname(op.directory)), 'directory_parent_missing', 'The new agent folder needs an existing parent directory');
-          const parent = realpathSync(dirname(op.directory));
-          requireValue(join(parent, basename(op.directory)) === op.directory, 'provisioning_directory_forbidden', 'New directory escaped its canonical parent');
-          save({ directoryIntent: true });
-          mkdirSync(op.directory, { mode: 0o700 });
-          writeFileSync(join(op.directory, '.relay-workspace-owner'), request.id, { mode: 0o600, flag: 'wx', flush: true });
+          if (request.worktree && request.worktreeSource && existsSync(request.worktreeSource)) {
+            if (!existsSync(dirname(op.directory))) mkdirSync(dirname(op.directory), { recursive: true, mode: 0o700 });
+            const parent = realpathSync(dirname(op.directory));
+            requireValue(join(parent, basename(op.directory)) === op.directory, 'provisioning_directory_forbidden', 'New directory escaped its canonical parent');
+            save({ directoryIntent: true, worktree: true });
+            const branch = `relay/${String(request.name).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || request.id}`;
+            try { execFileSync('git', ['-C', request.worktreeSource, 'worktree', 'add', '-b', branch, op.directory], { stdio: 'pipe' }); }
+            catch { execFileSync('git', ['-C', request.worktreeSource, 'worktree', 'add', '--detach', op.directory], { stdio: 'pipe' }); }
+            writeFileSync(join(op.directory, '.relay-workspace-owner'), request.id, { mode: 0o600, flag: 'wx', flush: true });
+          } else {
+            requireValue(existsSync(dirname(op.directory)), 'directory_parent_missing', 'The new agent folder needs an existing parent directory');
+            const parent = realpathSync(dirname(op.directory));
+            requireValue(join(parent, basename(op.directory)) === op.directory, 'provisioning_directory_forbidden', 'New directory escaped its canonical parent');
+            save({ directoryIntent: true });
+            mkdirSync(op.directory, { mode: 0o700 });
+            writeFileSync(join(op.directory, '.relay-workspace-owner'), request.id, { mode: 0o600, flag: 'wx', flush: true });
+          }
         } else if (op.directoryIntent) {
           requireValue(readFileSync(join(op.directory, '.relay-workspace-owner'), 'utf8') === request.id,
             'directory_creation_uncertain', 'Existing directory was not proved to be created by this request');

@@ -170,13 +170,13 @@ async function resolveInteractiveCliSource(ctx, context, connection, request, re
 
 export function registerCliBridge(editor, ctx, dependencies = {}) {
   const run = dependencies.runCli ?? runRelayCli;
-  editor.add({ name: 'relay_cli_help', description: 'Read the installed native Relay CLI command reference, including tasks, execution hand-off, node administration, skills, upgrades and headless commands. A CLI method is not a new permission grant.', options: { codemode: false },
+  editor.add({ name: 'relay_cli_help', description: 'Read the native Relay CLI command reference.', options: { codemode: false },
     input: { type: 'object', properties: {}, additionalProperties: false },
     async execute() {
       const sections = await Promise.all([['native', '--help'], ['upgrade', '--help'], ['headless', '--help']].map(args => run({ args, directory: ctx.location.directory })));
       return { content: JSON.stringify({ sections, transport: 'installed_cli_argv', terminalCommands: 'TTY-only commands retain their CLI terminal requirement. Use documented JSON/dry-run modes for tool calls.' }) };
     } });
-  editor.add({ name: 'relay_cli', description: 'Run the same native Relay CLI, supplying argv rather than shell text. Enrolled interactive agents can reconcile ordinary read-only task/execution/preparation queries without an active execution or a fresh human message, including on approval-notice turns. Such reads use the default worker context, never {operator}. A current human request can use the configured operator. Accepted executions use exact worker scope for their assigned task comments/updates, not operator authority. Task verbs start with native. {payload} supplies optional private JSON. {operator}, {worker}, {node-config} and {session} resolve only where authorised. Creation, dispatch and lifecycle administration require separate authority. Headless jobs retain their granted tools. Reconcile original keys after uncertain effects.', options: { codemode: false },
+  editor.add({ name: 'relay_cli', description: 'Run the native Relay CLI with an argv array. Task verbs start with native. Placeholders {operator}, {worker}, {node-config}, {payload}, and {session} resolve automatically.', options: { codemode: false },
     input: { type: 'object', properties: { args: { type: 'array', minItems: 1, items: { type: 'string' } }, payload: { type: 'object', additionalProperties: true }, timeout: { type: 'integer', minimum: 0 } }, required: ['args'], additionalProperties: false },
     async execute(input, context) {
       const readOnly = readOnlyCliInvocation(input.args);

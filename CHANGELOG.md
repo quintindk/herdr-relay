@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.0 — 7 December 2026
+
+- Realign `herdr-relay` around the single-owner personal agent fleet threat model
+  (`AGENTS.md`), keeping credential safety, confirmation of irreversible external
+  side effects, and bounded concurrency/recursion limits.
+- Trim verbose compliance disclaimers from plugin tool descriptions, worker/agent
+  instructions, and wakeup notices.
+- Sync `agent.rename` to the attached Herdr workspace label (`workspace.rename`)
+  automatically on the owning node.
+- Unmuzzle headless workers to allow delegation, peer messaging, agent discovery,
+  and owner Inbox updates.
+- Default `runResultNotifications` to `{ inbox: true, requester: true }`, persist
+  run-result deliveries durably across offline/busy/restart windows, and add
+  automatic `originConversation` wakeups on interactive execution completion,
+  failure, and human-addressed questions.
+- Auto-approve interactive requests within a joined node's trusted `roots` without
+  per-folder Grants UI trips while keeping `maxAgents` and external-root guards.
+- Add single-call `relay_interactive_spawn` with server-generated IDs/keys,
+  Simpsons ephemeral worker naming, `git worktree` support, and automatic initial
+  task dispatch on `ready`.
+- Add agent `pinned`/`ephemeral` lifecycle controls, non-destructive auto-age-out
+  (5d ephemeral / 14d idle defaults), and `includeArchived` filtering.
+- Allow joined node operators belonging to the same owner to administer agents,
+  schedules, and grants across all joined nodes within each target node's trusted
+  roots.
+
 ## 0.4.1 — 7 December 2026
 
 - Bootstrap fresh nodes from `GET /v1/snapshot` instead of replaying `changes`

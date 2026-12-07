@@ -98,7 +98,7 @@ test('coordinator delegates, automatically waits and resumes with a peer result 
   assert.equal(result.state, 'completed'); assert.equal(f.sends.a.length, 2); assert.equal(f.sends.b.length, 1);
   assert.equal(f.store.get('execution', 'child').state, 'completed');
   assert.equal(f.journals.a.work('parent').children[0].result.candidate, 'peer-report');
-  assert.match(f.sends.a[1].prompt, /Peer outcomes for this job/);
+  assert.match(f.sends.a[1].prompt, /Peer outcomes:/);
   assert.equal(f.store.get('task', 'root').status, 'done');
   assert.equal(f.store.all('execution').filter(e => !e.parentExecutionId).length, 1);
 });

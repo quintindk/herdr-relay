@@ -3,7 +3,7 @@ import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 import { previewCron } from './cron-schedule.mjs';
 
 const inScope = (identity, nodeId, directory, reminder = false) => !identity.scope || identity.scope.kind === 'node_operator' &&
-  identity.scope.nodeId === nodeId && (reminder || identity.scope.mode === 'localUser' || canonicalDirectory(directory) && withinRoots(directory, identity.scope.roots ?? []));
+  (identity.scope.nodeId !== nodeId || reminder || identity.scope.mode === 'localUser' || canonicalDirectory(directory) && withinRoots(directory, identity.scope.roots ?? []));
 
 export function nativeBoardLifecycle(api, { decisionJournal, all }) {
   const context = async feature => {

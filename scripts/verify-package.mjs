@@ -335,9 +335,7 @@ execFileSync(process.execPath, ['--input-type=module', '-e', `
     command(operator,'attach','agent.attach',{id:'requester',expectedBindingRevision:0,conversationId:'ses_fixture',directory:'/work/project',bindingId:'binding'});
     command(node,'prepare','interactive.request',{id:'discussion',nodeId:'node',requesterAgentId:'requester',sourceConversationId:'ses_fixture',sourceBindingRevision:1,directory:'/work/discussion',name:'Discussion'});
     const board=nativeBoard(nativeBackendClient({url:backend.origin,token:joined.operatorToken}),{decisionJournal:journal});
-    const pending=await board.read(); assert.equal(pending.inbox.length,0); assert.equal(pending.grants.pending.length,1);
-    const item=await board.detailGrant({id:pending.grants.pending[0].id});
-    await board.decideGrant({item,key:'approve',decision:'approve_once'});
+    const pending=await board.read(); assert.equal(pending.inbox.length,0); assert.equal(pending.grants.active.length,1);
     assert.equal(store.get('provision_request','discussion').state,'requested');
      assert.equal(journal.pending().length,0);
      command(owner,'schedule','schedule.install',{id:'result-job',definition:{nodeId:'node',targetAgentId:'requester',

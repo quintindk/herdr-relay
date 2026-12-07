@@ -266,6 +266,14 @@ export class NodeJournal {
             this.db.prepare('INSERT OR IGNORE INTO notices VALUES (?,?,?)').run(notice.id, notice.state, JSON.stringify(notice));
           }
         }
+        if (event.type === 'question.ask' && !event.id.startsWith('snapshot:') && event.data?.addressedTo?.type === 'user' &&
+          event.data.originNodeId === this.nodeId && event.data.originAgentId && event.data.originAgentId !== event.data.requestingAgentId) {
+          const id = `exec-question:${event.data.id}:${event.data.revision}`;
+          const notice = { id, kind: 'execution_question', questionId: event.data.id, executionId: event.data.executionId,
+            taskId: event.data.taskId, targetAgentId: event.data.requestingAgentId, agentId: event.data.originAgentId,
+            originConversation: event.data.originConversation ?? null, prompt: event.data.prompt, state: 'pending' };
+          this.db.prepare('INSERT OR IGNORE INTO notices VALUES (?,?,?)').run(id, notice.state, JSON.stringify(notice));
+        }
         if (event.type.startsWith('message.') && event.data.recipient?.nodeId === this.nodeId &&
           ['queued', 'delivering', 'uncertain'].includes(event.data.state)) {
           const message = event.data, id = `message:${message.id}`;
@@ -279,6 +287,19 @@ export class NodeJournal {
             const work = { ...old, id: event.entityId, execution: event.data, state: old?.state ?? 'pending', updatedAt: now() };
             this.save(work);
           }
+        }
+        if (event.type.startsWith('execution.') && !event.id.startsWith('snapshot:') && !event.data?.parentExecutionId &&
+          !event.data?.id?.startsWith('probe_') && !event.data?.id?.startsWith('occurrence_') &&
+          event.data?.originNodeId === this.nodeId && event.data.originAgentId && event.data.originAgentId !== event.data.targetAgentId &&
+          ['completed', 'failed', 'cancelled', 'rejected', 'in_review'].includes(event.data.state)) {
+          const id = `execution-outcome:${event.data.id}:${event.data.state}`;
+          const notice = { id, kind: 'execution_outcome', executionId: event.data.id, taskId: event.data.taskId,
+            targetAgentId: event.data.targetAgentId, agentId: event.data.originAgentId,
+            originConversation: event.data.originConversation ?? null, outcome: event.data.state,
+            candidate: event.data.result?.candidate ?? null,
+            summary: event.data.result?.summary ?? event.data.settlement?.evidence ?? event.data.cancellationReason ?? '',
+            state: 'pending' };
+          this.db.prepare('INSERT OR IGNORE INTO notices VALUES (?,?,?)').run(id, notice.state, JSON.stringify(notice));
         }
         if (['schedule.publish', 'schedule.fail'].includes(event.type) && event.data?.nodeId === this.nodeId) {
           const local = this.work(event.entityId);

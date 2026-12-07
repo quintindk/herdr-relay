@@ -29,10 +29,12 @@ export function applyOwnerMessage(store, actor, action, p, { created, changed })
       'stale_binding', 'Only the exact sending conversation may message its owner', 409);
     let execution;
     if (sender.headlessSetupId) {
-      const authority = headlessRunAuthority(store, actor, p);
-      requireValue(authority.agent.id === sender.id && authority.execution.id !== headlessProbeId(authority.setup),
-        'headless_probe_forbidden', 'Readiness cannot send real owner messages', 403);
-      execution = authority.execution;
+      if (p.executionId !== undefined || p.runId !== undefined) {
+        const authority = headlessRunAuthority(store, actor, p);
+        requireValue(authority.agent.id === sender.id && authority.execution.id !== headlessProbeId(authority.setup),
+          'headless_probe_forbidden', 'Readiness cannot send real owner messages', 403);
+        execution = authority.execution;
+      }
     } else requireValue(sender.standingGrant && sender.mode === 'interactive' && sender.bindingId &&
       sender.bindingRevision === p.sourceBindingRevision && p.executionId === undefined && p.runId === undefined,
     'stale_binding', 'Current interactive enrolment or exact accepted headless run required', 409);

@@ -9,13 +9,20 @@ const text = (value, max) => requireValue(typeof value === 'string' && value.tri
 export function applyMessage(store, actor, action, p, { created, changed }) {
   if (action === 'message.send') {
     fields(p, ['id', 'senderAgentId', 'sourceConversationId', 'sourceBindingRevision', 'recipientAgentId', 'kind', 'subject', 'body', 'replyPolicy', 'replyToMessageId'],
-      ['id', 'senderAgentId', 'sourceConversationId', 'sourceBindingRevision', 'recipientAgentId', 'body']);
+      ['id', 'senderAgentId', 'sourceConversationId', 'recipientAgentId', 'body']);
     const sender = store.get('agent', p.senderAgentId), recipient = store.get('agent', p.recipientAgentId);
     store.nodeOnly(actor, sender.nodeId);
-    requireValue(sender.standingGrant && sender.mode === 'interactive' && sender.conversationId === p.sourceConversationId &&
-      sender.bindingRevision === p.sourceBindingRevision && sender.bindingId, 'stale_binding', 'Only the designated sending chat may send a message', 409);
-    requireValue(recipient.id !== sender.id && recipient.standingGrant && recipient.mode === 'interactive' &&
-      recipient.ownerId === sender.ownerId && recipient.bindingId, 'invalid_recipient', 'A different enrolled receiving agent with the same owner is required');
+    if (sender.mode === 'headless' || sender.headlessSetupId) {
+      requireValue(sender.ownerId === store.owner && sender.conversationId === p.sourceConversationId,
+        'stale_binding', 'Only the exact headless conversation may send a message', 409);
+    } else {
+      requireValue(sender.standingGrant && sender.mode === 'interactive' && sender.conversationId === p.sourceConversationId &&
+        sender.bindingRevision === p.sourceBindingRevision && sender.bindingId, 'stale_binding', 'Only the designated sending chat may send a message', 409);
+    }
+    requireValue(recipient.id !== sender.id && recipient.ownerId === sender.ownerId &&
+      ((recipient.standingGrant && recipient.mode === 'interactive' && recipient.bindingId) ||
+        ((recipient.mode === 'headless' || recipient.headlessSetupId) && recipient.conversationId)),
+      'invalid_recipient', 'A different receiving agent with the same owner is required');
     requireValue(['message', 'status'].includes(p.kind ?? 'message'), 'invalid_request', 'Use message or status, not a task or instruction');
     text(p.body, 8000);
     if (p.subject !== undefined) text(p.subject, 256);

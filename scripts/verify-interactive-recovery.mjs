@@ -40,9 +40,8 @@ const model = createServer(async (req, res) => {
     operation: 'request', key: 'repair-original', id: 'repair-lab', preparationId: 'lab', expectedRevision: repairPreview.expectedRevision,
     scope: repairPreview.scope, previewHash: repairPreview.previewHash, reason: 'Correct the node-wide ceiling without creating another agent.' } :
     mode === 'dispatch' ? { key: 'dispatch-once', payload: { id: 'lab', taskId: 'captured-task', taskRevision: 1, executionId: 'captured-execution', instructions: 'Only the captured fixture task.' } } :
-      { key: mode === 'prepare' ? 'original-prepare' : 'corrected-prepare', payload: { id: mode === 'prepare' ? 'lab' : 'corrected', nodeId,
-        directory: lab, name: mode === 'prepare' ? 'Lab' : 'Scope matching fixture', createDirectory: true,
-        permissionScope: { maxAgents: mode === 'prepare' ? 1 : 13, allowDispatch: true } } };
+      { key: 'original-prepare', payload: { id: 'lab', grantId: 'capped', nodeId,
+        directory: lab, name: 'Lab', createDirectory: true } };
   const calling = step < count && tool;
   const delta = calling ? { role: 'assistant', tool_calls: [{ index: 0, id: `call-${mode}-${step}`, type: 'function',
     function: { name: tool.function.name, arguments: JSON.stringify(args) } }] } : { role: 'assistant', content: 'Fixture complete.' };
@@ -90,9 +89,10 @@ try {
     assert.ok(tools.length && tools.every(tool => tool.state.status === 'completed'), JSON.stringify(tools));
     return tools;
   };
+  await board.createGrant({ key: 'capped-grant', payload: { id: 'capped', requesterAgentId: 'source', nodeId,
+    scope: { mode: 'roots', roots: [root], profiles: ['build'], maxAgents: 1, allowNewEnrolments: true,
+      allowCreateDirectories: true, allowReplacement: false, allowDispatch: true, reviewPolicy: 'human' } } });
   await prompt('Request the one isolated lab agent. Capture only. Do not dispatch any task.');
-  const original = await board.detailGrant({ id: 'request:lab' });
-  await board.decideGrant({ item: original, key: 'allow-original', decision: 'allow_scope' });
   const view = { protocol: 22, workspaces: [], tabs: [], panes: [], agents: [] };
   let workspaceCreates = 0, starts = 0;
   const rpc = async (method, input) => {
@@ -124,10 +124,6 @@ try {
   let waiting = await tick();
   assert.equal(waiting.state, 'waiting_capacity'); assert.equal(waiting.checkpoint.safe, true); assert.equal(existsSync(lab), false);
   assert.equal(workspaceCreates, 0); assert.equal(starts, 0);
-  mode = 'corrected-prepare'; await prompt('Request the independent scope-matching fixture with ceiling 13. Do not approve it or start work.');
-  const corrected = await api('GET', '/v1/grant_requests/corrected');
-  assert.equal(corrected.state, 'awaiting_approval'); assert.equal(corrected.grantSelection.selectedGrantId, null);
-  assert.ok(corrected.grantSelection.considered.some(item => item.reasons.includes('node_ceiling_below_requested')));
   repairPreview = interactiveRepairPreview(backend.store, owner, { id: 'lab' });
   mode = 'repair'; await prompt('Preview a linked repair of the original lab preparation and request approval of that exact correction. Keep the original agent, task and directory.');
   await board.decideGrant({ item: await board.detailGrant({ id: 'request:repair-lab' }), key: 'approve-repair', decision: 'approve_once' });

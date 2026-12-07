@@ -3,6 +3,7 @@ import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 import { previewCron } from './cron-schedule.mjs';
 import { validateHeadlessCapabilities } from './headless-capabilities.mjs';
 import { validateHeadlessPermissions } from './headless-permissions.mjs';
+import { nodeGrantPolicy } from './grants.mjs';
 import { requestContractUpdate, acknowledgeContractUpdate } from './headless-contract.mjs';
 import { runResultNotifications } from './run-result-notifications.mjs';
 
@@ -22,9 +23,13 @@ function grantActor(store, actor, grant, requester) {
   }
   store.ownerOnly(actor);
   if (actor.scope?.kind === 'grant_approval') return;
-  if (actor.scope) requireValue(actor.scope.kind === 'node_operator' && actor.scope.nodeId === grant.nodeId &&
-    (actor.scope.mode === 'localUser' || withinRoots(grant.directory, actor.scope.roots)),
-  'operator_scope_mismatch', 'Grant must stay within this node operator workspace scope', 403);
+  if (actor.scope) {
+    let policy = actor.scope;
+    try { policy = nodeGrantPolicy(store, grant.nodeId); } catch {}
+    requireValue(actor.scope.kind === 'node_operator' &&
+      (policy.mode === 'localUser' || withinRoots(grant.directory, policy.roots)),
+    'operator_scope_mismatch', 'Grant must stay within the destination node trusted roots', 403);
+  }
 }
 export function headlessAuthority(store, actor, id) {
   const setup = store.get('headless_setup', id), grant = store.get('headless_grant', setup.grantId);
@@ -177,7 +182,7 @@ export function applyHeadlessSetup(store, actor, action, p, { created, changed, 
     const existing = store.get('execution', headlessProbeId(setup), false); if (existing) return existing;
     const agent = store.get('agent', setup.agentId);
     requireValue(agent.conversationId === setup.sessionId && agent.availability === 'available', 'headless_not_ready', 'Worker must be loaded and idle before readiness probing');
-    const instructions = `Bounded platform readiness only. Call relay_headless_permissions to verify explicit MCP and shell permissions without executing effects.${grant.capabilities ? ' Then call relay_headless_capabilities for the granted task actions and approved artifact paths using isolated canaries.' : ''} Do not execute MCP tools or shell commands or modify real job data during readiness. Permission inspection is not proof of business-job completeness. Then use relay_work_submit with candidate "headless-readiness" and a short summary without private content. Finish the turn.`;
+    const instructions = `Readiness check: call relay_headless_permissions${grant.capabilities ? ' and relay_headless_capabilities' : ''}, then call relay_work_submit with candidate "headless-readiness" and finish.`;
     const authority = { headlessSetup: setup };
     const task = store.apply(actor, 'task.create', { id: `probe_task_${setup.id}_${setup.attempt ?? 1}`, title: `Readiness: ${setup.name}`, description: instructions }, authority);
     store.event('task.create', task, actor, setup.id);
@@ -209,7 +214,7 @@ export function applyHeadlessSetup(store, actor, action, p, { created, changed, 
         ...(setup.connectionRebind ? { connectionRebind: { ...setup.connectionRebind, state: 'ready', readyAt: new Date().toISOString() } } : {}) });
     }
     const installed = store.apply(actor, 'schedule.install', { id: setup.scheduleId, definition: { nodeId: setup.nodeId, targetAgentId: setup.agentId,
-      instructions: `Perform the authorised job contract at ${grant.directory}/${grant.contract}. Read that exact skill and submit the native Relay result. Inspect relay_headless_permissions.${grant.permissions.mcp ? ' MCP is allowed: use relay_mcp_tools and relay_mcp_call, including write-capable tools. Follow provider idempotency rules and never automatically repeat uncertain effects.' : ' MCP is denied.'}${grant.permissions.shell ? ' Native shell is allowed through relay_shell_call with the native shell input schema. This is full OS-user access, including file writes outside artifact paths. It is not a sandbox. Never inspect/copy credentials or use an owner context as an authentication workaround.' : ' Native shell is denied.'}${grant.capabilities ? ' Use native task/artifact capabilities only in their explicit scopes. Business policy belongs to the job contract.' : ''} Generic execute and native file-write tools remain denied.`,
+      instructions: `Follow the job contract at ${grant.directory}/${grant.contract} and submit the result via relay_work_submit.${grant.permissions.mcp ? ' MCP tools are available via relay_mcp_tools and relay_mcp_call.' : ''}${grant.permissions.shell ? ' Shell is available via relay_shell_call.' : ''}${grant.capabilities ? ' Native task/artifact tools are enabled.' : ''} Do not inspect or expose credentials.`,
       cron: grant.schedule.cron, timezone: grant.schedule.timezone, reviewPolicy: 'none', enabled: true,
       ...(setup.runResultNotifications !== undefined ? { runResultNotifications: setup.runResultNotifications } : {}) } }, { headlessSetup: setup });
     store.event('schedule.install', installed, actor, setup.id);

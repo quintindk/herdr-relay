@@ -6,7 +6,7 @@ export const runResultNotificationsSchema = Object.freeze({ type: 'object', prop
 }, required: ['inbox', 'requester'], additionalProperties: false });
 
 export function runResultNotifications(value) {
-  if (value === undefined) return { inbox: false, requester: false };
+  if (value === undefined) return { inbox: true, requester: true };
   requireValue(value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).every(key => ['inbox', 'requester'].includes(key)) &&
     typeof value.inbox === 'boolean' && typeof value.requester === 'boolean',
@@ -34,13 +34,11 @@ export function runResultReport(occurrence, requesterAgentId) {
       `Result recorded: ${occurrence.updatedAt}\nRun: ${occurrence.id}\n\nAgent's recorded report:\n${summary}` };
 }
 
-export function onlineRequester(store, recipient, clock = Date.now()) {
+export function onlineRequester(store, recipient) {
   const id = recipient?.agentId ?? recipient?.id;
   const agent = typeof id === 'string' ? store.get('agent', id, false) : null;
-  const node = agent && store.get('node', agent.nodeId, false);
-  const fresh = time => Number.isFinite(Date.parse(time)) && clock - Date.parse(time) >= 0 && clock - Date.parse(time) < 15000;
   return agent?.mode === 'interactive' && agent.ownerId === store.owner && agent.standingGrant && agent.bindingId &&
-    agent.conversationId && ['available', 'busy'].includes(agent.availability) && fresh(agent.lastSeenAt) && fresh(node?.lastSeenAt) &&
+    agent.conversationId && !agent.deletedAt && !agent.archivedAt &&
     (!recipient.conversationId || recipient.conversationId === agent.conversationId && recipient.bindingId === agent.bindingId &&
       recipient.bindingRevision === agent.bindingRevision) ? agent : null;
 }
@@ -63,8 +61,11 @@ export function createRunResultDelivery(store, report) {
   const agent = onlineRequester(store, { agentId: report.requesterAgentId });
   return store.save(deliveryKind, { id: report.id, occurrenceId: report.occurrenceId, scheduleId: report.scheduleId,
     resultDigest: report.resultDigest, requesterAgentId: report.requesterAgentId,
+    report: { scheduleId: report.scheduleId, occurrenceId: report.occurrenceId, outcome: report.outcome,
+      intendedAt: report.intendedAt, completedAt: report.completedAt, summary: report.summary,
+      ...(report.failure ? { failure: report.failure } : {}) },
     recipient: agent ? recipientFor(agent) : null, nativeMessageId: `msg_${digest(report.id)}`,
-    state: agent ? 'queued' : 'dropped', reason: agent ? 'awaiting_online_consumer' : 'requester_not_online',
+    state: agent ? 'queued' : 'dropped', reason: agent ? 'awaiting_delivery' : 'requester_unavailable',
     replayAllowed: false, sendIntentRecorded: false, revision: 1, createdAt: now(), updatedAt: now() });
 }
 
@@ -77,10 +78,12 @@ function saveDelivery(store, delivery, patch) {
 }
 
 export function expireRunResultDeliveries(store) {
-  for (const delivery of store.all(deliveryKind)) if (!finalDelivery(delivery.state) && delivery.state !== 'uncertain')
-    saveDelivery(store, delivery, delivery.state === 'queued'
-      ? { state: 'dropped', reason: 'backend_restarted_before_take' }
-      : { state: 'uncertain', reason: 'backend_restarted_after_take' });
+  // Keep queued deliveries durable across restarts; only in-flight sends become uncertain.
+  for (const delivery of store.all(deliveryKind)) if (!finalDelivery(delivery.state) && !['queued', 'uncertain'].includes(delivery.state)) {
+    saveDelivery(store, delivery, delivery.sendIntentRecorded
+      ? { state: 'uncertain', reason: 'backend_restarted_after_send' }
+      : { state: 'queued', reason: 'requeued_after_restart' });
+  }
 }
 
 const deliveryId = entity => `run-result:${entity.kind === 'run_result' ? entity.occurrenceId : entity.id}`;
@@ -114,7 +117,8 @@ export function recordRunResultDelivery(store, actor, p) {
   'invalid_run_result_delivery', 'Exact delivery identity and a bounded observation are required');
   const delivery = store.get(deliveryKind, p.id);
   store.nodeOnly(actor, delivery.recipient?.nodeId);
-  requireValue(delivery.consumerId === p.consumerId && delivery.resultDigest === p.resultDigest && delivery.nativeMessageId === p.nativeMessageId,
+  requireValue(delivery.resultDigest === p.resultDigest && delivery.nativeMessageId === p.nativeMessageId &&
+    (!delivery.sendIntentRecorded || delivery.consumerId === p.consumerId),
     'run_result_delivery_identity_conflict', 'Delivery observation belongs to another original consumer, result or native message', 409);
   if (['delivered', 'failed'].includes(p.state)) requireValue(typeof p.nativeTerminalId === 'string' && p.nativeTerminalId.length > 0 && p.nativeTerminalId.length <= 256 &&
     (p.state === 'delivered' ? p.nativeOutcome === 'succeeded' : ['failed', 'interrupted'].includes(p.nativeOutcome)),
@@ -128,7 +132,7 @@ export function recordRunResultDelivery(store, actor, p) {
     'invalid_run_result_delivery', 'A native observation requires its original admitted send intent');
   if (delivery.sendIntentRecorded && ['waiting', 'sending'].includes(p.state) && delivery.state !== 'sending') return delivery;
   if (deliveryOrder[p.state] !== undefined && deliveryOrder[delivery.state] > deliveryOrder[p.state]) return delivery;
-  return saveDelivery(store, delivery, { state: p.state, reason: p.reason,
+  return saveDelivery(store, delivery, { state: p.state, reason: p.reason, consumerId: p.consumerId,
     sendIntentRecorded: delivery.sendIntentRecorded || p.state === 'sending',
     ...(p.nativeTerminalId ? { nativeTerminalId: p.nativeTerminalId, nativeOutcome: p.nativeOutcome } : {}) });
 }
@@ -140,33 +144,33 @@ export class OnlineRunResultMessages {
   offer(store, report) {
     const delivery = store.get(deliveryKind, report.id);
     if (delivery.state !== 'queued') return;
-    if (!onlineRequester(store, delivery.recipient) || this.pending.size >= this.limit) {
-      saveDelivery(store, delivery, { state: 'dropped', reason: this.pending.size >= this.limit ? 'backend_queue_full' : 'requester_changed_or_offline' }); return;
+    if (this.pending.size >= this.limit) {
+      saveDelivery(store, delivery, { state: 'dropped', reason: 'backend_queue_full' }); return;
     }
     this.pending.set(report.id, { ...report, recipient: delivery.recipient, deliveryId: delivery.id });
   }
   take(store, actor, { consumerId } = {}) {
     store.nodeOnly(actor, actor.id);
-    requireValue(typeof consumerId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(consumerId), 'invalid_request', 'Ephemeral node consumer identity required');
-    if (this.consumers.get(actor.id) !== consumerId) {
-      const replacing = this.consumers.has(actor.id);
-      this.consumers.set(actor.id, consumerId);
-      // Initial registration must not discard newly published online results.
-      // Only a known consumer replacement represents a node restart.
-      for (const [id, report] of this.pending) if (replacing && report.recipient.nodeId === actor.id) {
-        saveDelivery(store, store.get(deliveryKind, id), { state: 'dropped', reason: 'node_consumer_changed' });
-        this.pending.delete(id);
+    requireValue(typeof consumerId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(consumerId), 'invalid_request', 'Node consumer identity required');
+    this.consumers.set(actor.id, consumerId);
+    // Hydrate any durable queued deliveries (e.g. after backend restart).
+    for (const delivery of store.all(deliveryKind)) {
+      if (delivery.state === 'queued' && delivery.recipient?.nodeId === actor.id && !this.pending.has(delivery.id) && this.pending.size < this.limit) {
+        const agent = onlineRequester(store, { agentId: delivery.requesterAgentId });
+        const recipient = agent ? recipientFor(agent) : delivery.recipient;
+        this.pending.set(delivery.id, { id: delivery.id, deliveryId: delivery.id, resultDigest: delivery.resultDigest,
+          ...(delivery.report ?? { scheduleId: delivery.scheduleId, occurrenceId: delivery.occurrenceId }), recipient });
       }
     }
     const items = [];
     for (const [id, report] of this.pending) {
-      if (!onlineRequester(store, report.recipient)) {
-        saveDelivery(store, store.get(deliveryKind, id), { state: 'dropped', reason: 'requester_changed_or_offline' });
-        this.pending.delete(id); continue;
-      }
       if (report.recipient.nodeId === actor.id) {
-        saveDelivery(store, store.get(deliveryKind, id), { state: 'claimed', reason: 'taken_by_online_node', consumerId });
-        this.pending.delete(id); items.push(report);
+        const delivery = store.get(deliveryKind, id);
+        if (delivery.state === 'queued') {
+          saveDelivery(store, delivery, { state: 'claimed', reason: 'taken_by_node', consumerId });
+          items.push(report);
+        }
+        this.pending.delete(id);
       }
     }
     return { items, epoch: this.epoch, observedAt: now() };

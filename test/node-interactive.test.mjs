@@ -182,40 +182,25 @@ test('a prior deleted attachment cannot refuse or block the exact live attachmen
   assert.deepEqual(sent, [deletedKey, liveKey]);
 });
 
-test('human approval resumes the saved operation through Herdr, enrolment, attachment and separate permitted dispatch', async t => {
+test('trusted-root request auto-approves through Herdr, enrolment, attachment and dispatch without Grants UI', async t => {
   const f = fixture(t, { managed: true });
   delete f.config.interactive;
   f.config.herdr = { socketPath: join(f.root, 'herdr.sock') };
-  assert.equal((await f.tick()).state, 'awaiting_approval');
-  assert.equal(existsSync(f.request.directory), false); assert.equal(f.workspaceCreates, 0); assert.equal(f.nativeCreates, 0);
-  f.approve('approve_once');
   const ready = await f.ready();
   assert.equal(ready.state, 'ready'); assert.equal(f.workspaceCreates, 1); assert.equal(f.nativeCreates, 1); assert.equal(f.starts, 1);
   assert.equal(f.store.get('agent', ready.agentId).bindingId, ready.receipt.bindingId);
   assert.deepEqual(ready.receipt.model, { id: 'inherited', providerID: 'fixture' });
-  assert.equal(f.store.all('execution').length, 0);
-  const sourceJournal = new NodeJournal(':memory:', { nodeId: 'source', instanceId: f.store.instance });
-  t.after(() => sourceJournal.close());
-  sourceJournal.reconcileSnapshot(f.store.snapshot());
-  const prompts = [], binding = { id: 'source-binding', conversationId: 'ses_source',
-    native: { snapshot: async () => ({ idle: true, messages: [], inbox: [] }), send: async invocation => prompts.push(invocation.prompt) },
-    observe: () => ({ state: 'finished', outcome: 'succeeded' }) };
-  await tickAgentNotices(sourceJournal, f.apiFor(f.actors.source), async () => binding);
-  assert.equal(prompts.length, 1); assert.match(prompts[0], /not a new human instruction/);
+  assert.equal(f.store.all('grant_request').length, 0);
   const payload = { id: ready.id, requesterAgentId: 'initiator', sourceConversationId: 'ses_source', sourceBindingRevision: 1,
-    taskId: 'bounded', executionId: 'bounded', title: 'Approved handover', instructions: 'Only the original authorised check.' };
+    taskId: 'bounded', executionId: 'bounded', title: 'Trusted-root handover', instructions: 'Run the check.' };
   const execution = f.command(f.actors.source, 'managed-dispatch', 'interactive.dispatch', payload);
-  assert.equal(execution.targetAgentId, ready.agentId); assert.equal(execution.reviewPolicy, 'human');
+  assert.equal(execution.targetAgentId, ready.agentId); assert.equal(execution.reviewPolicy, 'none');
   await f.tick(); assert.deepEqual(f.command(f.actors.source, 'managed-dispatch', 'interactive.dispatch', payload), execution);
   assert.equal(f.store.all('execution').length, 1); assert.equal(f.starts, 1);
-  sourceJournal.reconcileSnapshot(f.store.snapshot());
-  await tickAgentNotices(sourceJournal, f.apiFor(f.actors.source), async () => binding);
-  assert.equal(prompts.length, 1, 'Dispatch and snapshot recovery do not wake the requester twice');
 });
 
 test('managed permission waits without filesystem effects when no driver is known or its observation is offline', async t => {
   const f = fixture(t, { managed: true }); delete f.config.interactive;
-  f.approve('allow_scope');
   assert.equal((await f.tick()).state, 'waiting_driver');
   assert.equal(existsSync(f.request.directory), false); assert.equal(f.starts, 0);
   f.config.herdr = { socketPath: join(f.root, 'herdr.sock') };
@@ -245,7 +230,6 @@ test('verified enrolled TUI driver registration supplies managed provisioning wi
   assert.equal(f.receivers.list('interactive-driver').length, 0);
   session = worker.sessionId;
   assert.equal((await call(connection, 'POST', '/agent/interactive-driver', { herdrSocketPath: socket })).state, 'registered');
-  f.approve('approve_once');
   assert.equal((await f.ready()).state, 'ready');
   assert.equal(f.receivers.get(`interactive-op:${f.request.id}`).driverSocket, socket);
 });
@@ -258,7 +242,6 @@ test('ambiguous discovered drivers wait until explicitly selected, then remain p
     t.after(() => new Promise(resolve => server.close(resolve)));
     f.receivers.put(`interactive-driver:${id}`, { agentId: id, herdrSocketPath: socket });
   }
-  f.approve('allow_scope');
   assert.equal((await f.tick()).state, 'waiting_driver'); assert.equal(existsSync(f.request.directory), false);
   f.config.herdr = { socketPath: join(f.root, 'two.sock') };
   await f.tick();

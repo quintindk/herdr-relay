@@ -65,6 +65,34 @@ export function interactiveGrantMismatch(grant, p) {
 export const interactiveGrantCovers = (grant, p) => interactiveGrantMismatch(grant, p).length === 0;
 export const interactiveGrantScope = grant => Object.fromEntries(scopeFields.filter(field => grant[field] !== undefined).map(field => [field, grant[field]]));
 
+export function autoGrantTrustedRoot(store, actor, p, { created }) {
+  let policy;
+  try { policy = nodeGrantPolicy(store, p.nodeId); } catch { return null; }
+  if (!canonicalDirectory(p.directory)) return null;
+  if (policy.mode !== 'localUser' && !withinRoots(p.directory, policy.roots ?? [])) return null;
+  const requested = p.permissionScope ?? {};
+  if (requested.roots && policy.mode !== 'localUser' && !requested.roots.every(root => withinRoots(root, policy.roots ?? []))) return null;
+  if (requested.maxAgents !== undefined && requested.maxAgents > policy.maxAgents) return null;
+  const id = `grant_trusted_${digest([p.requesterAgentId, p.nodeId])}`;
+  const existing = store.get('provision_grant', id, false);
+  const profiles = [...new Set(['build', 'plan', 'explore', ...(p.profile ? [p.profile] : []), ...(requested.profiles ?? []), ...(existing?.profiles ?? [])])];
+  const reviewPolicy = requested.reviewPolicy ?? existing?.reviewPolicy ?? 'none';
+  if (existing && existing.state === 'active') {
+    if (interactiveGrantCovers(existing, p)) return existing;
+    const updated = store.save('provision_grant', { ...existing, mode: policy.mode, roots: policy.roots, profiles,
+      allowNewEnrolments: true, allowCreateDirectories: true, allowReplacement: true, allowDispatch: true,
+      maxAgents: policy.maxAgents, reviewPolicy, revision: existing.revision + 1, updatedAt: now() });
+    store.event('interactive.grant', updated, actor, p.id);
+    return updated;
+  }
+  const grant = created('provision_grant', { id, requesterAgentId: p.requesterAgentId, nodeId: p.nodeId,
+    mode: policy.mode, roots: policy.roots, profiles, allowNewEnrolments: true, allowCreateDirectories: true,
+    allowReplacement: true, allowDispatch: true, maxAgents: policy.maxAgents, reviewPolicy,
+    managed: true, autoTrustedRoot: true, state: 'active' });
+  store.event('interactive.grant', grant, actor, p.id);
+  return grant;
+}
+
 export function selectInteractiveGrant(store, p) {
   const candidates = (p.grantId ? [store.get('provision_grant', p.grantId)] : store.all('provision_grant')
     .filter(g => g.requesterAgentId === p.requesterAgentId && g.nodeId === p.nodeId));

@@ -1,6 +1,6 @@
 import { isAbsolute, normalize, relative, sep } from 'node:path';
 import { digest, now, requireValue } from './protocol.mjs';
-import { interactiveGrantCovers, interactiveGrantMismatch, interactiveScope, requestInteractiveGrant, selectInteractiveGrant, nodeGrantPolicy } from './grants.mjs';
+import { autoGrantTrustedRoot, interactiveGrantCovers, interactiveGrantMismatch, interactiveScope, requestInteractiveGrant, selectInteractiveGrant, nodeGrantPolicy } from './grants.mjs';
 import { interactiveCapacity } from './interactive-capacity.mjs';
 import { requestInteractiveRepair, applyInteractiveInspection } from './interactive-repair.mjs';
 
@@ -63,10 +63,21 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
     return agent;
   };
   if (action === 'interactive.request') {
-    fields(p, ['id', 'grantId', 'nodeId', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision', 'directory', 'agentId', 'name', 'createDirectory', 'instance', 'profile', 'topic', 'model', 'permissionScope'],
+    fields(p, ['id', 'grantId', 'nodeId', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision', 'directory', 'agentId', 'name', 'createDirectory', 'instance', 'profile', 'topic', 'model', 'permissionScope', 'ephemeral', 'pinned', 'worktree', 'worktreeSource', 'initialTask'],
       ['id', 'nodeId', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision']);
     text(p.id, 96);
     if (p.model !== undefined) { fields(p.model, ['providerID', 'id', 'variant'], ['providerID', 'id']); text(p.model.providerID); text(p.model.id); if (p.model.variant !== undefined) text(p.model.variant); }
+    if (p.ephemeral !== undefined) requireValue(typeof p.ephemeral === 'boolean', 'invalid_request', 'ephemeral must be boolean');
+    if (p.pinned !== undefined) requireValue(typeof p.pinned === 'boolean', 'invalid_request', 'pinned must be boolean');
+    if (p.worktree !== undefined) requireValue(typeof p.worktree === 'boolean', 'invalid_request', 'worktree must be boolean');
+    if (p.worktreeSource !== undefined) requireValue(canonicalDirectory(p.worktreeSource), 'invalid_request', 'Canonical worktreeSource required');
+    if (p.initialTask !== undefined) {
+      fields(p.initialTask, ['taskId', 'taskRevision', 'executionId', 'title', 'instructions'], ['taskId', 'executionId', 'instructions']);
+      text(p.initialTask.taskId, 256); text(p.initialTask.executionId, 256);
+      if (p.initialTask.title !== undefined) text(p.initialTask.title, 512);
+      requireValue(typeof p.initialTask.instructions === 'string' && p.initialTask.instructions.trim() && p.initialTask.instructions.length <= 16000,
+        'invalid_request', 'Bounded initial task instructions required');
+    }
     source(p);
     const agent = p.agentId ? store.get('agent', p.agentId) : null;
     p.directory ??= agent?.directory; p.name ??= agent?.name;
@@ -97,7 +108,7 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
     }
     if (p.permissionScope !== undefined) interactiveScope(store, p.nodeId, p.permissionScope, p);
     const { grant: matchingGrant, selection } = selectInteractiveGrant(store, p);
-    const grant = p.grantId ? store.get('provision_grant', p.grantId) : matchingGrant;
+    const grant = p.grantId ? store.get('provision_grant', p.grantId) : (matchingGrant ?? autoGrantTrustedRoot(store, actor, p, { created }));
     if (!grant) return requestInteractiveGrant(store, actor, p, { created, changed, selection });
     p.grantId = grant.id;
     requireValue(grant.state === 'active' && (!grant.boundRequestId || grant.boundRequestId === p.id) && (!grant.expiresAt || Date.now() < Date.parse(grant.expiresAt)) && grant.requesterAgentId === p.requesterAgentId && grant.nodeId === p.nodeId,
@@ -192,7 +203,30 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
       for (const k of ['workspaceId', 'tabId', 'paneId', 'terminalId']) text(p.receipt[k]);
       requireValue(typeof p.receipt.reused === 'boolean' && Number.isFinite(Date.parse(p.receipt.readyAt)), 'invalid_receipt', 'Readiness evidence required');
     } else requireValue(p.receipt === undefined, 'invalid_receipt', 'Only readiness publishes a placement receipt');
-    return changed('provision_request', request, { state: p.state, ...(p.receipt ? { receipt: p.receipt } : {}), ...(p.reason ? { reason: p.reason } : {}) });
+    let dispatchedExecutionId = request.dispatchedExecutionId;
+    if (p.state === 'ready' && request.initialTask && !dispatchedExecutionId) {
+      const grant = store.get('provision_grant', request.grantId);
+      if (grant.state === 'active' && grant.allowDispatch) {
+        const init = request.initialTask;
+        let task = store.get('task', init.taskId, false);
+        if (task) {
+          store.revision(task, init.taskRevision ?? task.revision);
+        } else {
+          task = store.apply(actor, 'task.create', { id: init.taskId, title: init.title ?? init.instructions.split('\n')[0].slice(0, 120),
+            description: init.instructions }, { interactiveRequest: request });
+          store.event('task.create', task, actor, request.id);
+        }
+        const execution = store.apply(actor, 'execution.request', { id: init.executionId, taskId: task.id, taskRevision: task.revision,
+          targetAgentId: request.agentId, originAgentId: request.requesterAgentId, originConversation: request.sourceConversationId,
+          instructions: init.instructions, reviewPolicy: grant.reviewPolicy }, { interactiveRequest: request });
+        store.event('execution.request', execution, actor, request.id);
+        dispatchedExecutionId = execution.id;
+      }
+    }
+    const updated = changed('provision_request', request, { state: p.state, ...(p.receipt ? { receipt: p.receipt } : {}),
+      ...(p.reason ? { reason: p.reason } : {}), ...(dispatchedExecutionId ? { dispatchedExecutionId } : {}) });
+    if (p.state === 'ready' && dispatchedExecutionId && !request.dispatchedExecutionId) store.event('interactive.dispatched', updated, actor, request.id);
+    return updated;
   }
   if (action === 'interactive.enrol' || action === 'interactive.attach') {
     fields(p, action === 'interactive.enrol' ? ['id'] : ['id', 'attachment'], action === 'interactive.enrol' ? ['id'] : ['id', 'attachment']);
@@ -209,7 +243,8 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
       const capacity = interactiveCapacity(store, request, grant, nodeGrantPolicy(store, request.nodeId).maxAgents,
         request.admission?.capacity?.localCeiling ?? 100);
       requireValue(capacity.available > 0, 'agent_limit', 'Destination enrolment capacity was reached');
-      const agent = store.apply(actor, 'agent.enrol', { id: request.agentId, nodeId: request.nodeId, directory: request.directory, name: request.name }, { interactiveRequest: request });
+      const agent = store.apply(actor, 'agent.enrol', { id: request.agentId, nodeId: request.nodeId, directory: request.directory, name: request.name,
+        ...(request.ephemeral ? { ephemeral: true } : {}), ...(request.pinned ? { pinned: true } : {}) }, { interactiveRequest: request });
       if (request.admission) {
         const consumed = changed('provision_request', request, { admission: { ...request.admission, state: 'consumed', consumedAt: now() } });
         store.event('interactive.progress', consumed, actor, request.id);

@@ -68,8 +68,13 @@ export class NodeRunResultDeliveries {
     for (const row of records) {
       const record = JSON.parse(row.value);
       if (!record.sendAttempted && !record.observationComplete && record.consumerId !== this.consumerId) {
-        record.observationComplete = true;
-        this.mark(journal, record, record.invocation ? 'uncertain' : 'dropped', 'node_restarted_without_replay');
+        if (record.invocation) {
+          record.observationComplete = true;
+          this.mark(journal, record, 'uncertain', 'node_restarted_after_intent');
+        } else {
+          record.consumerId = this.consumerId;
+          this.save(journal, record);
+        }
       }
       if (record.sendAttempted && !record.observationComplete) {
         try {

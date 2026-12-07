@@ -36,7 +36,7 @@ export async function registerOperatorTools(ctx) {
     if (ctx.options.readContextFile) {
       for (const [name, collection] of [['relay_task_list', 'tasks'], ['relay_agents', 'agents'], ['relay_schedules', 'schedules'],
          ['relay_questions', 'questions'], ['relay_reviews', 'executions']].filter(() => !ctx.options.workerDirectory)) editor.add({ name,
-        description: `Read native ${collection}. Results carry pagination/freshness. This never starts agents.`, options: { codemode: false },
+        description: `List native ${collection}.`, options: { codemode: false },
         input: { type: 'object', properties: { cursor: text, limit: { type: 'integer', minimum: 1, maximum: 500 }, status: text, taskId: text }, additionalProperties: false },
         async execute(input) {
           const config = JSON.parse(readFileSync(ctx.options.readContextFile, 'utf8'));
@@ -49,7 +49,7 @@ export async function registerOperatorTools(ctx) {
           return { content: JSON.stringify(await nativeBackendClient(JSON.parse(readFileSync(ctx.options.readContextFile, 'utf8')))
             ('GET', `/v1/tasks/${encodeURIComponent(id)}`)) };
          } });
-      if (!ctx.options.workerDirectory) editor.add({ name: 'relay_task_resolve', description: 'Resolve a native task ID, primary reference or scoped alias. Returns resolved, ambiguous or not_found. Never select an ambiguous task for mutation.', options: { codemode: false },
+      if (!ctx.options.workerDirectory) editor.add({ name: 'relay_task_resolve', description: 'Resolve a task ID, primary reference, or alias.', options: { codemode: false },
         input: { type: 'object', properties: { value: text, reference: text, scope: text }, additionalProperties: false },
         async execute(input) {
           return { content: JSON.stringify(await nativeBackendClient(JSON.parse(readFileSync(ctx.options.readContextFile, 'utf8')))
@@ -57,7 +57,7 @@ export async function registerOperatorTools(ctx) {
         } });
     }
     for (const [name, definition] of Object.entries(proposedActions).filter(([name]) => !ctx.options.workerDirectory || !name.startsWith('relay_schedule_'))) editor.add({ name,
-      description: `Propose ${definition.action} from the current human instruction. Publication requires exact keyboard confirmation through /relay-decisions.`,
+      description: `Propose ${definition.action} for confirmation in /relay-decisions.`,
       options: { codemode: false }, input: { type: 'object', properties: definition.properties, required: definition.required, additionalProperties: false },
       async execute(input, context) {
         if (ctx.options.workerContextFile || ctx.options.workerDirectory) throw new Error('Worker plugin cannot propose owner operations');

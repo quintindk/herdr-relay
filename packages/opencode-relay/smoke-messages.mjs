@@ -34,9 +34,9 @@ const model = createServer(async (req, res) => {
   const sentTools = input.messages.slice(index + 1).filter(m => m.role === 'tool');
   const sending = text.includes('MESSAGE_SMOKE_SEND');
   const ownerSending = text.includes('OWNER_MESSAGE_SMOKE');
-  const replying = text.includes('Relay permits at most ONE');
-  const forbiddenReply = text.includes('Relay does not authorise a reply') && text.includes('Relay peer');
-  const parentId = text.match(/Relay peer \w+ message ([A-Za-z0-9_-]+)\./)?.[1];
+  const replying = text.includes('Reply once if needed with replyToMessageId=');
+  const forbiddenReply = !replying && text.includes('Relay peer ');
+  const parentId = text.match(/Relay peer \w+ ([A-Za-z0-9_-]+)/)?.[1];
   const name = ownerSending ? sentTools.length === 0 ? 'relay_owner_message' : null : sentTools.length === 0 ? (sending || replying || forbiddenReply ? 'relay_message_send' : 'relay_messages') :
     sentTools.length === 1 && (sending || replying || forbiddenReply) ? 'relay_messages' : null;
   const tool = name && input.tools?.find(t => t.function?.name.endsWith(name));
