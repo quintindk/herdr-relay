@@ -19,7 +19,7 @@ import { provisionNodeWorktree, finaliseNodeWorktree, retireNodeWorktree } from 
 import { nodeTasks } from './node-tasks.mjs';
 import { enrolledDirectory, resolveFolderBinding } from './node-folder.mjs';
 import { configureV2WorkerSession, v2WorkerInstructions, usesV2WorkerTools } from './node-worker-instructions.mjs';
-import { NativeReceivers, receiverRefresh, receiverWorkerIndex } from './native-receivers.mjs';
+import { NativeReceivers, receiverHotLoad, receiverRefresh, receiverWorkerIndex } from './native-receivers.mjs';
 import { tickInteractive } from './node-interactive.mjs';
 import { releaseVersion } from './release-info.mjs';
 import { readPrivateConfig, writePrivateJson } from './private-files.mjs';
@@ -209,6 +209,7 @@ try {
       nativeEndpoints.set(nativeIdentity, entry.agentId);
       historicalBindings.set(entry.id, configured);
       if (!entry.receiverGeneration) bindings.set(entry.agentId, configured);
+      return configured;
     };
     // Terminal-unresolved rows must still fence restarts even though tickWork
     // intentionally excludes terminal executions already marked unresolved.
@@ -218,6 +219,7 @@ try {
       nodeId: config.nodeId, bindings, historicalBindings, contextFiles }) : () => {};
     const refreshReceivers = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, loadBinding, publishWorkerIndex,
       reportError: error => reportPhaseError('node.load_binding', error) });
+    const hotLoadBinding = receiverHotLoad({ receivers, loadBinding, publishWorkerIndex });
     for (const entry of config.bindings) await loadBinding(entry);
     for (const op of receivers.list('headless-op')) if (op.binding) {
       try { await loadBinding(op.binding); }
@@ -291,6 +293,8 @@ try {
               executable: owned.entry.executable, workspace: owned.entry.directory, config: owned.entry.config,
               workerContextFile: owned.contextFile, resume: true });
             const next = { ...binding, ...recovered };
+            // Provisioning resumes the same persisted session ID and worker context path.
+            // The runtime generation changes, but its worker-index entry does not.
             bindings.set(agentId, next); owned.failures = 0;
             journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
               .run(`runtime-health:${agentId}`, JSON.stringify({ state: 'ready', generation: recovered.runtime.descriptor.generation, at: new Date().toISOString() }));
@@ -318,7 +322,7 @@ try {
         await phase('node.tick_interactive', {}, () => tickInteractive(journal, api, config, resolveBinding));
         // Requests arrive through the durable journal after capability negotiation.
         // Do not pin this gate to startup features: backend-only upgrades can add it.
-        await phase('node.tick_headless_setups', {}, () => tickHeadlessSetups(journal, api, config, loadBinding, resolveBinding));
+        await phase('node.tick_headless_setups', {}, () => tickHeadlessSetups(journal, api, config, hotLoadBinding, resolveBinding));
         await phase('node.tick_headless_contracts', {}, () => tickHeadlessContractUpdates(journal, api, resolveBinding));
         await phase('node.tick_automation', {}, () => tickAutomation(journal, resolveBinding, Date.now(), api));
         await phase('node.tick_notices', {}, () => tickAgentNotices(journal, api, resolveBinding));

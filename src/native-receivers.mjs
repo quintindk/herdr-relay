@@ -34,6 +34,18 @@ export function receiverWorkerIndex({ path, nodeId, bindings, historicalBindings
   };
 }
 
+export function receiverHotLoad({ receivers, loadBinding, publishWorkerIndex }) {
+  return async entry => {
+    const binding = await loadBinding(entry);
+    if (binding) {
+      // A live load changes the index outside the settings-gated refresh.
+      receivers.journal.bumpSettingsEpoch();
+      publishWorkerIndex(receivers.deletedSet());
+    }
+    return binding;
+  };
+}
+
 export function receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, loadBinding, publishWorkerIndex, reportError, clock }) {
   const prune = ({ deleted, active }) => {
     for (const [agentId, binding] of bindings) {

@@ -11,7 +11,7 @@ import { nativeBackendClient } from '../src/backend-client.mjs';
 import { call } from '../src/client.mjs';
 import { BackendStore } from '../src/backend-store.mjs';
 import { listEnrolments } from '../src/native-enrol.mjs';
-import { NativeReceivers, onReceiverSettingsChange, receiverRefresh, receiverWorkerIndex } from '../src/native-receivers.mjs';
+import { NativeReceivers, onReceiverSettingsChange, receiverHotLoad, receiverRefresh, receiverWorkerIndex } from '../src/native-receivers.mjs';
 import { deferSnapshot, snapshotBackedOff, snapshotBackoffSize } from '../src/native-snapshot-recovery.mjs';
 import { tickAutomation } from '../src/node-automation.mjs';
 import { submitNodeResult, tickNode } from '../src/node-execution.mjs';
@@ -21,6 +21,7 @@ import { tickAgentNotices } from '../src/node-notices.mjs';
 import { installLocalSchedule, tickLocalSchedules } from '../src/node-schedules.mjs';
 import { startNodeService } from '../src/node-service.mjs';
 import { digest, RelayError } from '../src/protocol.mjs';
+import { workerConnection } from '../packages/opencode-relay/worker-context.mjs';
 import { headlessCronFixture } from './fixtures/headless-cron.mjs';
 
 const identity = { nodeId: 'node', instanceId: 'instance' };
@@ -250,6 +251,54 @@ test('receiver refresh retries a failure and does not consume a settings write d
   assert.equal(duringLoad.active.has('late'), true);
   await refresh();
   assert.equal(attempts, 3);
+});
+
+test('headless hot-load publishes its worker context immediately without slowing warm receiver refresh', async t => {
+  const { directory } = configFor(t), index = join(directory, 'worker-index.json');
+  const journal = journalFor(t, join(directory, 'node.sqlite')), receivers = new NativeReceivers(journal);
+  const bindings = new Map(), historicalBindings = new Map(), contextFiles = new Map(), nativeEndpoints = new Map();
+  const binding = { id: 'binding', agentId: 'headless', identity: { sessionId: 'headless-session' }, headlessSetupId: 'setup' };
+  const contextFile = join(directory, 'worker-headless.json');
+  const worker = { agentId: binding.agentId, sessionId: binding.identity.sessionId };
+  const loadBinding = async entry => {
+    writeFileSync(contextFile, JSON.stringify(worker), { mode: 0o600 });
+    contextFiles.set(entry.id, contextFile);
+    historicalBindings.set(entry.id, entry);
+    bindings.set(entry.agentId, entry);
+    return entry;
+  };
+  const publishWorkerIndex = receiverWorkerIndex({ path: index, nodeId: journal.nodeId, bindings, historicalBindings, contextFiles });
+  const refresh = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, loadBinding, publishWorkerIndex,
+    reportError: error => assert.fail(error) });
+  const hotLoad = receiverHotLoad({ receivers, loadBinding, publishWorkerIndex });
+  const readIndex = () => JSON.parse(readFileSync(index, 'utf8'));
+  const readWorker = () => workerConnection({ workerDirectory: directory }, binding.identity.sessionId);
+  await refresh();
+  assert.deepEqual(readIndex().sessions, {});
+  assert.throws(readWorker, { code: 'relay_not_attached' });
+
+  const prepare = journal.db.prepare.bind(journal.db), queries = [];
+  t.mock.method(journal.db, 'prepare', sql => { queries.push(sql); return prepare(sql); });
+  const assertWarm = async () => {
+    queries.length = 0;
+    await refresh();
+    assert.deepEqual(queries, ['PRAGMA data_version']);
+  };
+  receivers.put('headless-op:setup', { binding, phase: 'binding' });
+  await assertWarm();
+
+  const epoch = journal.localSettingsEpoch;
+  await hotLoad(binding);
+  assert.equal(journal.localSettingsEpoch, epoch + 1);
+  // Read before any subsequent refresh, as the native readiness tools do.
+  assert.deepEqual(readIndex(), { nodeId: journal.nodeId, sessions: { 'headless-session': contextFile } });
+  assert.deepEqual(readWorker(), worker);
+
+  receivers.put('headless-op:setup', { binding, phase: 'probe' });
+  await refresh(); // Consume the hot-load invalidation.
+  receivers.put('headless-op:setup', { binding, phase: 'checking' });
+  await assertWarm();
+  await assertWarm();
 });
 
 test('failed replacement is fenced before loading and a separate attachment reaches the worker index', async t => {
