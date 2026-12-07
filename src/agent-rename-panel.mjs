@@ -36,7 +36,7 @@ export function AgentRenamePanel({ modal, setModal, submit, close, width, height
   });
   const text = modal.preview ? `Current name: ${modal.preview.name}\nNode: ${modal.preview.nodeId}\nWorkspace: ${modal.preview.directory || 'Not advertised'}\n\n` +
     `${modal.confirm ? 'New name' : 'Edit name'} (${modal.name.length}/256)\n${modal.name}${!modal.confirm ? '▏' : ''}\n\n` +
-    'Only the Relay name changes. Agent identity, receiving chat, workspace, permissions and schedules stay unchanged. Native chat titles and Herdr workspace labels are not renamed.'
+    'Updates the Relay agent name and syncs the Herdr workspace label when attached. Identity, receiving chat, permissions and schedules stay unchanged.'
     : modal.busy ? 'Loading the current agent name…' : 'Rename preview is unavailable. Close this panel and inspect the reported error.';
   return h(Box, { position: 'absolute', width: w, height: size, left: Math.max(0, Math.floor((width - w) / 2)), top: Math.max(0, Math.floor((height - size) / 2)),
     borderStyle: 'round', borderColor: 'cyan', backgroundColor: 'black', paddingX: 2, flexDirection: 'column', overflow: 'hidden' },

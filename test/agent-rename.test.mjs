@@ -11,6 +11,7 @@ import { nativeBoard } from '../src/native-board.mjs';
 import { NativeDecisionJournal } from '../src/native-decision-journal.mjs';
 import { NodeJournal } from '../src/node-journal.mjs';
 import { NativeReceivers } from '../src/native-receivers.mjs';
+import { syncHerdrWorkspaceRenames } from '../src/node-interactive.mjs';
 
 async function fixture(t) {
   const root = mkdtempSync(join(process.env.RELAY_TEST_SCRATCH ?? '/tmp/opencode', 'agent-rename-'));
@@ -61,16 +62,17 @@ test('name revisions ignore heartbeat churn but fence concurrent renames and an 
   assert.throws(() => f.rename('old-preview', 'Fourth'), { code: 'stale_agent_name' });
 });
 
-test('only the human and the correctly scoped node operator may rename, never node workers or another node operator', async t => {
+test('owner operators may rename across joined nodes within trusted roots, never node workers or outside roots', async t => {
   const f = await fixture(t);
   assert.throws(() => f.rename('worker', 'No', 0, f.nodes.local), { code: 'forbidden' });
-  assert.throws(() => f.rename('remote', 'No', 0, f.operators.remote), { code: 'operator_scope_mismatch' });
   f.command(f.owner, 'outside', 'agent.enrol', { id: 'outside', nodeId: 'local', name: 'Outside', directory: '/outside' });
   assert.throws(() => f.command(f.operators.local, 'outside-rename', 'agent.rename', { id: 'outside', expectedNameRevision: 0, name: 'No' }), { code: 'operator_scope_mismatch' });
   const localBoard = nativeBoard(f.operatorApis.local, { decisionJournal: f.journal });
   const preview = await localBoard.prepareAgentRename({ agentId: 'agent' });
   assert.equal((await localBoard.renameAgent({ ...preview, key: 'local', name: 'Allowed' })).agent.name, 'Allowed');
-  await assert.rejects(nativeBoard(f.operatorApis.remote).prepareAgentRename({ agentId: 'agent' }), { code: 'operator_scope_mismatch' });
+  const remoteBoard = nativeBoard(f.operatorApis.remote, { decisionJournal: f.journal });
+  const remotePreview = await remoteBoard.prepareAgentRename({ agentId: 'agent' });
+  assert.equal((await remoteBoard.renameAgent({ ...remotePreview, key: 'remote', name: 'CrossNode' })).agent.name, 'CrossNode');
 });
 
 test('rename rejects unsafe names, unexpected fields and conflicting names in the same enrolled workspace', async t => {
@@ -168,4 +170,43 @@ test('the public CLI TUI renames an agent through real PTY keyboard input and ba
   assert.equal(JSON.parse(result.stdout).confirmed, true);
   const agent = f.store.get('agent', 'agent'); assert.equal(agent.name, 'PTY Documentation'); assert.equal(agent.nameRevision, 1);
   assert.equal(agent.conversationId, 'ses_keep'); assert.equal(agent.bindingId, 'binding-keep'); assert.equal(agent.bindingRevision, 1);
+});
+
+test('agent.rename syncs the attached Herdr workspace label once per nameRevision and stays non-fatal when Herdr is unavailable', async t => {
+  const f = await fixture(t), journal = new NodeJournal(':memory:', { nodeId: 'local', instanceId: f.store.instance });
+  t.after(() => journal.close());
+  const receivers = new NativeReceivers(journal);
+  receivers.enrol({ id: 'agent', directory: f.directory, name: 'Original', transport: 'tools' });
+  const renamed = f.rename('rename', 'Docs');
+  journal.consume({ items: [{ id: 'ev-1', type: 'agent.rename', entityId: renamed.id, revision: renamed.revision, data: renamed }], cursor: 'c1' });
+  const calls = [];
+  let label = 'Original', failRpc = false;
+  const rpc = async (method, params) => {
+    calls.push({ method, params });
+    if (failRpc) throw Error('Herdr offline');
+    if (method === 'session.snapshot') return { snapshot: {
+      agents: [{ agent: 'opencode', workspace_id: 'ws_1', agent_session: { kind: 'id', value: 'ses_keep' } }],
+      workspaces: [{ workspace_id: 'ws_1', label }],
+    } };
+    if (method === 'workspace.rename') { label = params.label; return { ok: true }; }
+    throw Error(`Unexpected RPC ${method}`);
+  };
+  const first = await syncHerdrWorkspaceRenames(journal, {}, { rpc });
+  assert.equal(first.length, 1);
+  assert.equal(label, 'Docs');
+  assert.deepEqual(calls.at(-1), { method: 'workspace.rename', params: { workspace_id: 'ws_1', label: 'Docs' } });
+  // Already synced at nameRevision 1: second tick issues no RPCs.
+  const callCount = calls.length;
+  assert.deepEqual(await syncHerdrWorkspaceRenames(journal, {}, { rpc }), []);
+  assert.equal(calls.length, callCount);
+  // Subsequent rename fails gracefully when Herdr is offline, then syncs once Herdr returns.
+  const renamed2 = f.rename('rename-2', 'Platform', 1);
+  journal.consume({ items: [{ id: 'ev-2', type: 'agent.rename', entityId: renamed2.id, revision: renamed2.revision, data: renamed2 }], cursor: 'c2' });
+  failRpc = true;
+  assert.deepEqual(await syncHerdrWorkspaceRenames(journal, {}, { rpc }), []);
+  assert.equal(label, 'Docs');
+  failRpc = false;
+  const second = await syncHerdrWorkspaceRenames(journal, {}, { rpc });
+  assert.equal(second.length, 1);
+  assert.equal(label, 'Platform');
 });

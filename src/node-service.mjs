@@ -1,7 +1,9 @@
 import { createServer } from 'node:http';
 import { Transform, finished } from 'node:stream';
 import { chmodSync, existsSync, unlinkSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { basename, isAbsolute, join } from 'node:path';
+import { pickSimpsonsName } from './simpsons-names.mjs';
 import { headlessArtifactOperation, recordHeadlessObservation, probeHeadlessArtifacts } from './headless-artifacts.mjs';
 import { headlessProbeId } from './headless-setup-contract.mjs';
 import { digest, requireValue, RelayError, canonical } from './protocol.mjs';
@@ -178,7 +180,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const scope = [worker.agentId, ...(work ? [work.id, work.execution.runId] : []), input.key];
         const command = { key: `owner-message:${digest(scope)}`, action: 'owner_message.send', payload: {
           id: `owner_message_${digest(scope)}`, senderAgentId: worker.agentId, sourceConversationId: worker.sessionId,
-          ...(work ? { executionId: work.id, runId: work.execution.runId } : { sourceBindingRevision: worker.bindingRevision }),
+          ...(work ? { executionId: work.id, runId: work.execution.runId } : worker.headlessSetupId ? {} : { sourceBindingRevision: worker.bindingRevision }),
           ...(input.subject !== undefined ? { subject: input.subject } : {}), body: input.body } };
         journal.queue(command);
         await journal.flush(async (method, path, body) => {
@@ -424,6 +426,53 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         }
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
+      if (path === '/agent/interactive-spawn') {
+        currentReceiver();
+        requireValue(!worker.headlessSetupId, 'interactive_human_context_required', 'Headless jobs cannot use interactive provisioning', 403);
+        const allowed = ['key', 'id', 'nodeId', 'directory', 'agentId', 'name', 'createDirectory', 'instance', 'profile', 'topic',
+          'ephemeral', 'pinned', 'worktree', 'instructions', 'title', 'taskId', 'taskRevision', 'executionId'];
+        requireValue(api && Object.keys(body).every(k => allowed.includes(k)), 'invalid_request', 'Unsupported spawn fields');
+        const opKey = body.key ?? `spawn-${randomUUID().slice(0, 12)}`;
+        const id = body.id ?? `prep-${randomUUID().slice(0, 12)}`;
+        const nodeId = body.nodeId ?? journal.nodeId;
+        const ephemeral = Boolean(body.ephemeral);
+        const worktree = Boolean(body.worktree);
+        let name = body.name;
+        if (!name && !body.agentId && body.directory) {
+          if (ephemeral) {
+            let activeNames = [];
+            try { activeNames = ((await api('GET', '/v1/agents?limit=500')).items ?? []).map(a => a.name); } catch {}
+            name = pickSimpsonsName(basename(body.directory), activeNames);
+          } else {
+            name = basename(body.directory);
+          }
+        }
+        const directory = worktree && body.directory && name ? join(body.directory, '.worktrees', name) : body.directory;
+        const worktreeSource = worktree && body.directory ? body.directory : undefined;
+        const initialTask = body.instructions ? {
+          taskId: body.taskId ?? `task_${digest([id, opKey]).slice(0, 16)}`,
+          ...(body.taskRevision !== undefined ? { taskRevision: body.taskRevision } : {}),
+          executionId: body.executionId ?? `exec_${digest([id, opKey]).slice(0, 16)}`,
+          title: body.title ?? body.instructions.split('\n')[0].slice(0, 120),
+          instructions: body.instructions,
+        } : undefined;
+        const key = `interactive-source:${worker.agentId}:${opKey}`;
+        const previous = journal.receipt(key);
+        const inheritedModel = previous ? previous.command.payload.model : await preparationModel(worker, getNativeModel);
+        const command = { key, action: 'interactive.request', payload: {
+          id, nodeId, ...(directory ? { directory } : {}), ...(body.agentId ? { agentId: body.agentId } : {}),
+          ...(name ? { name } : {}), createDirectory: body.createDirectory ?? Boolean(worktree || ephemeral),
+          ...(body.instance ? { instance: body.instance } : {}), ...(body.profile ? { profile: body.profile } : {}),
+          ...(body.topic ? { topic: body.topic } : {}), ...(ephemeral ? { ephemeral: true } : {}),
+          ...(body.pinned ? { pinned: true } : {}), ...(worktree ? { worktree: true } : {}),
+          ...(worktreeSource ? { worktreeSource } : {}), ...(initialTask ? { initialTask } : {}),
+          ...(inheritedModel ? { model: inheritedModel } : {}),
+          requesterAgentId: worker.agentId, sourceConversationId: worker.sessionId, sourceBindingRevision: worker.bindingRevision,
+        } };
+        journal.queue(command);
+        await journal.flush(api);
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(key)); return;
+      }
       if (['/agent/interactive-prepare', '/agent/interactive-dispatch', '/agent/interactive-cancel'].includes(path)) {
         currentReceiver();
         requireValue(!worker.headlessSetupId, 'interactive_human_context_required', 'Headless jobs cannot use interactive provisioning', 403);
@@ -471,13 +520,12 @@ export async function startNodeService({ journal, socketPath, workers, api, task
             observation: w.observation ?? null, recovery: w.recovery ?? null })) }); return;
       }
       if (path === '/agent/owner-message') {
-        requireValue(!worker.headlessSetupId, 'headless_execution_inactive', 'Headless messages require their exact accepted run', 403);
-        currentReceiver();
+        if (!worker.headlessSetupId) currentReceiver();
         const result = await ownerMessage(body);
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/message-send') {
-        currentReceiver();
+        if (!worker.headlessSetupId) currentReceiver();
         requireValue(api && Object.keys(body).every(k => ['key', 'recipientAgentId', 'kind', 'subject', 'body', 'replyPolicy', 'replyToMessageId'].includes(k)) &&
           typeof body.key === 'string' && body.key.trim() && body.key.length <= 100 && typeof body.recipientAgentId === 'string' &&
           typeof body.body === 'string', 'invalid_request', 'Immutable key, exact recipient and message body required');
@@ -491,13 +539,13 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const command = { key: `message-send:${worker.agentId}:${key}`, action: 'message.send', payload: {
           ...payload, ...(supportsReplies ? { replyPolicy: replyToMessageId ? 'none' : replyPolicy ?? 'once', ...(replyToMessageId ? { replyToMessageId } : {}) } : {}),
           id: `message_${digest([worker.agentId, key])}`, senderAgentId: worker.agentId,
-          sourceConversationId: worker.sessionId, sourceBindingRevision: worker.bindingRevision,
+          sourceConversationId: worker.sessionId, ...(worker.headlessSetupId ? {} : { sourceBindingRevision: worker.bindingRevision }),
         } };
         journal.queue(command); await journal.flush(api);
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(command.key)); return;
       }
       if (path === '/agent/messages' || path === '/agent/message') {
-        currentReceiver();
+        if (!worker.headlessSetupId) currentReceiver();
         requireValue(api, 'backend_unavailable', 'Message backend unavailable', 503);
         const inspect = path === '/agent/message';
         requireValue(Object.keys(body).every(k => (inspect ? ['id'] : ['direction', 'cursor', 'limit']).includes(k)) &&
@@ -543,7 +591,8 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ items, complete: true }); return;
       }
       if (['/agent/tasks', '/agent/agents'].includes(path)) {
-        requireValue((path.endsWith('tasks') ? tasks : api) && Object.keys(body).every(key => ['cursor', 'limit'].includes(key)), 'invalid_request', 'Only pagination fields are supported');
+        const allowedKeys = path.endsWith('agents') ? ['cursor', 'limit', 'includeArchived'] : ['cursor', 'limit'];
+        requireValue((path.endsWith('tasks') ? tasks : api) && Object.keys(body).every(key => allowedKeys.includes(key)), 'invalid_request', 'Only supported query fields are allowed');
         const query = new URLSearchParams(Object.entries(body).map(([key, value]) => [key, String(value)]));
         let result;
         try { result = path.endsWith('tasks') ? await tasks.listTasks(body) : await api('GET', `/v1/agents?${query}`); }

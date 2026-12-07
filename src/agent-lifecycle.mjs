@@ -1,4 +1,4 @@
-import { requireValue } from './protocol.mjs';
+import { now, requireValue } from './protocol.mjs';
 
 const terminal = new Set(['completed', 'cancelled', 'failed', 'rejected']);
 const references = (value, id) => value && typeof value === 'object' && Object.entries(value).some(([key, item]) =>
@@ -35,4 +35,66 @@ export function requireDeletableAgent(store, agent) {
   const preview = agentDeletionPreview(store, agent);
   requireValue(preview.eligible, 'agent_in_use', `Cannot delete agent: ${preview.blockers.map(item => `${item.kind} (${item.ids.join(', ')})`).join('; ')}`, 409);
   return preview;
+}
+
+const DAY_MS = 86_400_000;
+
+export function applyAgentLifecycle(store, actor, p, { changed }) {
+  store.ownerOnly(actor);
+  requireValue(p && typeof p === 'object' && !Array.isArray(p) &&
+    Object.keys(p).every(k => ['id', 'expectedRevision', 'pinned', 'ephemeral', 'archive', 'reactivate'].includes(k)) &&
+    typeof p.id === 'string' && p.id, 'invalid_request', 'Valid agent lifecycle payload required');
+  const agent = store.get('agent', p.id);
+  if (p.expectedRevision !== undefined) store.revision(agent, p.expectedRevision);
+  requireValue(!(p.archive && p.reactivate), 'invalid_request', 'Cannot archive and reactivate simultaneously');
+  const patch = {};
+  if (p.pinned !== undefined) {
+    requireValue(typeof p.pinned === 'boolean', 'invalid_request', 'pinned must be boolean');
+    patch.pinned = p.pinned;
+    if (p.pinned) patch.ephemeral = false;
+  }
+  if (p.ephemeral !== undefined) {
+    requireValue(typeof p.ephemeral === 'boolean', 'invalid_request', 'ephemeral must be boolean');
+    requireValue(!(p.ephemeral && (patch.pinned ?? agent.pinned)), 'invalid_request', 'Pinned agent cannot be marked ephemeral');
+    patch.ephemeral = p.ephemeral;
+  }
+  if (p.archive === true) {
+    requireValue(!agent.archivedAt, 'already_archived', 'Agent is already archived', 409);
+    patch.archivedAt = now();
+    patch.availability = 'offline';
+  }
+  if (p.reactivate === true) {
+    patch.archivedAt = null;
+    patch.lastActivityAt = now();
+  }
+  requireValue(Object.keys(patch).length > 0, 'invalid_request', 'No lifecycle changes requested');
+  return changed('agent', agent, patch);
+}
+
+export function archiveStaleAgents(store, actor, { ephemeralAgeOutDays = 5, idleAgeOutDays = 14, nowMs = Date.now() } = {}) {
+  requireValue(Number.isFinite(ephemeralAgeOutDays) && ephemeralAgeOutDays > 0 &&
+    Number.isFinite(idleAgeOutDays) && idleAgeOutDays > 0, 'invalid_request', 'Positive age-out days required');
+  return store.transaction(() => {
+    const schedules = store.all('schedule').filter(s => !s.cancelled);
+    const activeExecutions = store.all('execution').filter(e => !terminal.has(e.state));
+    const archived = [];
+    const stamp = new Date(nowMs).toISOString();
+    for (const raw of store.all('agent')) {
+      const agent = store.withPresence('agent', raw);
+      if (agent.deletedAt || agent.archivedAt) continue;
+      if (agent.pinned) continue;
+      if (schedules.some(s => s.definition.targetAgentId === agent.id ||
+        (s.definition.targetFolder && s.definition.nodeId === agent.nodeId && s.definition.targetFolder === agent.directory))) continue;
+      if (activeExecutions.some(e => e.targetAgentId === agent.id || e.originAgentId === agent.id)) continue;
+      const lastActive = Date.parse(agent.lastActivityAt ?? agent.lastSeenAt ?? agent.updatedAt ?? agent.createdAt);
+      if (!Number.isFinite(lastActive)) continue;
+      const threshold = (agent.ephemeral ? ephemeralAgeOutDays : idleAgeOutDays) * DAY_MS;
+      if (nowMs - lastActive < threshold) continue;
+      const updated = store.changed('agent', raw, { archivedAt: stamp, availability: 'offline' });
+      store.pendingAgentPresence?.set(agent.id, null);
+      store.event('agent.archive', updated, actor, `age-out:${agent.id}:${stamp}`);
+      archived.push(updated);
+    }
+    return archived;
+  });
 }

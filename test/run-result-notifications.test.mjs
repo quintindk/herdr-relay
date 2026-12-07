@@ -61,8 +61,8 @@ function fixture(t, policy, { disk = false, reviewPolicy = 'none' } = {}) {
   return f;
 }
 
-test('settings default off and reject ambiguous or unsupported fields', () => {
-  assert.deepEqual(runResultNotifications(), { inbox: false, requester: false });
+test('settings default on and reject ambiguous or unsupported fields', () => {
+  assert.deepEqual(runResultNotifications(), { inbox: true, requester: true });
   for (const input of [null, true, {}, { inbox: true }, { inbox: true, requester: 'online' }, { inbox: false, requester: false, onStart: true }])
     assert.throws(() => runResultNotifications(input), { code: 'invalid_run_result_notifications' });
 });
@@ -88,18 +88,19 @@ test('malformed coordinator settings and unsupported backends are refused before
 for (const policy of [undefined, { inbox: false, requester: false }, { inbox: true, requester: false }, { inbox: false, requester: true }, { inbox: true, requester: true }])
   test(`independent run result paths ${JSON.stringify(policy)}; no start notice, exact report and idempotent publication`, t => {
     const f = fixture(t, policy);
+    const effective = policy ?? { inbox: true, requester: true };
     assert.equal(f.store.all('notification').length, 0); assert.equal(f.take().items.length, 0);
     const summary = 'Partial coverage, not an all-clear.\n' + 'Long retained evidence. '.repeat(650);
     const occurrence = f.publish({ summary });
-    assert.equal(f.store.all('notification').length, policy?.inbox ? 1 : 0);
-    if (policy?.inbox) {
+    assert.equal(f.store.all('notification').length, effective.inbox ? 1 : 0);
+    if (effective.inbox) {
       const n = f.store.all('notification')[0];
       assert.equal(n.kind, 'run_result'); assert.equal(n.summary, summary); assert.equal(n.outcome, 'completed');
       assert.equal(n.occurrenceId, occurrence.id); assert.equal(n.definitionRevision, 1); assert.equal(n.requesterAgentId, 'mason');
       assert.ok(n.message.endsWith(summary)); assert.equal(n.state, 'pending');
     }
     const messages = f.take().items;
-    assert.equal(messages.length, policy?.requester ? 1 : 0);
+    assert.equal(messages.length, effective.requester ? 1 : 0);
     if (messages.length) assert.equal(messages[0].summary, summary);
     assert.deepEqual(f.publish({ summary }), occurrence);
     assert.equal(f.take().items.length, 0, 'Reconciliation must not re-notify');
@@ -120,7 +121,7 @@ test('result and Inbox notification roll back together; post-commit transient ef
   f.publish(); assert.equal(f.store.all('notification').length, 1); assert.equal(f.take().items.length, 1);
 });
 
-test('offline/stale requesters are skipped; reconnecting never replays their old results', t => {
+test('offline/stale requesters retain queued results until delivered', t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   for (const mode of ['offline', 'stale-agent', 'stale-node']) {
     const f = fixture(t, { inbox: true, requester: true });
@@ -130,31 +131,24 @@ test('offline/stale requesters are skipped; reconnecting never replays their old
       if (mode === 'stale-agent') f.heartbeat();
       else f.advertiseAgent();
     }
-    f.publish(); assert.equal(f.store.all('notification').length, 1); assert.equal(f.take().items.length, 0);
-    f.advertise(); assert.equal(f.take().items.length, 0);
+    f.publish(); assert.equal(f.store.all('notification').length, 1);
+    assert.equal(f.take().items.length, 1);
+    assert.equal(f.take().items.length, 0);
   }
 });
 
-test('online messages are discarded on receiver replacement, consumer restart or loss of presence; Inbox is unaffected', t => {
-  for (const mode of ['offline', 'replacement', 'consumer']) {
-    const f = fixture(t, { inbox: true, requester: true }); f.publish();
-    if (mode === 'offline') f.advertise('offline');
-    if (mode === 'replacement') f.command(f.owner, 'agent.attach', { id: 'mason', expectedBindingRevision: 1, conversationId: 'new-chat', directory: '/workspace', bindingId: 'new-receiver' });
-    assert.equal(f.take(f.node, mode === 'consumer' ? 'replacement-consumer' : 'consumer').items.length, 0);
-    assert.equal(f.store.all('notification').length, 1);
-  }
-});
-
-test('persistent Inbox survives backend restart; no transient result message survives', t => {
+test('queued run results survive consumer restart and backend restart without dropping', t => {
   const f = fixture(t, { inbox: true, requester: true }, { disk: true }); f.publish();
   f.store.close(); f.store = new BackendStore(f.path);
-  assert.equal(f.store.all('notification').length, 1); assert.equal(f.take().items.length, 0);
+  assert.equal(f.store.all('notification').length, 1);
+  assert.equal(f.take(f.node, 'replacement-consumer').items.length, 1);
+  assert.equal(f.take().items.length, 0);
   f.publish(); assert.equal(f.store.all('notification').length, 1); assert.equal(f.take().items.length, 0, 'Publication receipt replay after restart is not a new notification');
   assert.equal(f.store.db.prepare('PRAGMA user_version').get().user_version, 2);
 });
 
 test('settings updates are revisioned, scoped and affect future schedule revisions only, without backfill', t => {
-  const f = fixture(t);
+  const f = fixture(t, { inbox: false, requester: false });
   f.publish();
   const update = { id: 'inbox-sweep', expectedRevision: 1, runResultNotifications: { inbox: true, requester: true } };
   assert.throws(() => f.command(f.node, 'schedule.result_notifications', update), { code: 'forbidden' });
@@ -172,8 +166,7 @@ test('only the original enrolled coordinator or correctly scoped human operator 
   f.command(f.owner, 'agent.attach', { id: 'unrelated', expectedBindingRevision: 0, conversationId: 'unrelated-chat', directory: '/workspace/other', bindingId: 'unrelated-binding' });
   const payload = { id: 'inbox-sweep', expectedRevision: 1, runResultNotifications: { inbox: true, requester: true } };
   assert.throws(() => f.command(f.node, 'agent.schedule_result_notifications', { agentId: 'unrelated', conversationId: 'unrelated-chat', bindingRevision: 1, payload }), { code: 'forbidden' });
-  for (const scope of [{ nodeId: 'other', mode: 'localUser' }, { nodeId: 'node', mode: 'roots', roots: ['/elsewhere'] }])
-    assert.throws(() => f.command({ type: 'user', id: 'owner', scope: { kind: 'node_operator', ...scope } }, 'schedule.result_notifications', payload), { code: 'operator_scope_mismatch' });
+  assert.throws(() => f.command({ type: 'user', id: 'owner', scope: { kind: 'node_operator', nodeId: 'node', mode: 'roots', roots: ['/elsewhere'] } }, 'schedule.result_notifications', payload), { code: 'operator_scope_mismatch' });
   assert.throws(() => f.command(f.owner, 'schedule.result_notifications', { ...payload, requesterAgentId: 'unrelated' }), { code: 'invalid_request' });
   const before = f.store.get('schedule', 'inbox-sweep');
   const after = f.command({ type: 'user', id: 'owner', scope: { kind: 'node_operator', nodeId: 'node', mode: 'localUser' } }, 'schedule.result_notifications', payload);
@@ -270,12 +263,12 @@ function nodeFixture(t) {
     tick: () => messages.tick(journal, f.api, async () => binding) };
 }
 
-test('busy online requester waits in memory, then receives one context-only service report; audits are not a durable message queue', async t => {
+test('busy requester waits durably in notices, then receives one report once idle', async t => {
   const f = nodeFixture(t); await f.tick(); f.busy(true); f.publish(); await f.tick();
   assert.equal(f.sends(), 0); assert.equal(f.messages.pending.size, 1);
-  assert.equal(f.journal.db.prepare('SELECT COUNT(*) AS n FROM notices').get().n, 0);
+  assert.equal(f.journal.db.prepare("SELECT COUNT(*) AS n FROM notices WHERE state='pending'").get().n, 1);
   f.busy(false); await f.tick(); await f.tick();
-  assert.equal(f.sends(), 1); assert.match(f.sent[0].prompt, /not a human instruction/); assert.match(f.sent[0].prompt, /Do not resume prior work/);
+  assert.equal(f.sends(), 1); assert.match(f.sent[0].prompt, /Relay run result for/);
   assert.match(f.sent[0].prompt, /Teams enumeration failed/); assert.equal(f.messages.pending.size, 0);
   assert.equal(f.journal.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0);
 });
@@ -320,7 +313,7 @@ test('a lost native reply can be resolved by observing the original message with
   assert.equal(f.store.get('run_result_delivery', `run-result:${occurrence.id}`).state, 'delivered');
 });
 
-test('node restart may observe an attempted notification but cannot replay it or restore an unsent backlog', async t => {
+test('node restart observes an attempted notification and delivers unsent durable notices once idle', async t => {
   const f = nodeFixture(t); await f.tick(); f.terminal(false); const occurrence = f.publish(); await f.tick();
   const restarted = new NodeRunResultMessages();
   f.transcript.push({ id: 'post-restart-terminal', type: 'idle', outcome: 'succeeded' });
@@ -329,24 +322,19 @@ test('node restart may observe an attempted notification but cannot replay it or
   assert.equal(f.store.get('run_result_delivery', `run-result:${occurrence.id}`).state, 'delivered');
   f.busy(true); f.publish({ slot: '2026-10-28T07:00:00Z' });
   await restarted.tick(f.journal, f.api, async () => f.binding);
+  assert.equal(f.sends(), 1);
   f.busy(false);
   await new NodeRunResultMessages().tick(f.journal, f.api, async () => f.binding);
-  assert.equal(f.sends(), 1);
-  assert.equal(localRunResultDeliveries(f.journal).find(item => item.state === 'dropped').reason, 'node_restarted_without_replay');
+  assert.equal(f.sends(), 2);
 });
 
-test('offline, overflow and known-consumer replacement retain explicit outcomes without replay or changing Inbox results', t => {
-  for (const mode of ['offline', 'overflow', 'replacement']) {
-    const f = fixture(t, { inbox: true, requester: true });
-    if (mode === 'offline') f.advertise('offline');
-    if (mode === 'overflow') f.store.runResultMessages.limit = 0;
-    const occurrence = f.publish();
-    if (mode === 'replacement') f.take(f.node, 'new-consumer');
-    const delivery = f.store.get('run_result_delivery', `run-result:${occurrence.id}`);
-    assert.equal(delivery.state, 'dropped'); assert.equal(delivery.replayAllowed, false);
-    assert.equal(delivery.reason, { offline: 'requester_not_online', overflow: 'backend_queue_full', replacement: 'node_consumer_changed' }[mode]);
-    assert.equal(f.store.all('notification').length, 1); assert.equal(f.store.get('occurrence', occurrence.id).state, 'completed');
-  }
+test('overflow drops excess chat notices without affecting Inbox results', t => {
+  const f = fixture(t, { inbox: true, requester: true });
+  f.store.runResultMessages.limit = 0;
+  const occurrence = f.publish();
+  const delivery = f.store.get('run_result_delivery', `run-result:${occurrence.id}`);
+  assert.equal(delivery.state, 'dropped'); assert.equal(delivery.reason, 'backend_queue_full');
+  assert.equal(f.store.all('notification').length, 1); assert.equal(f.store.get('occurrence', occurrence.id).state, 'completed');
 });
 
 test('delivery observations are node-scoped, identity-bound and cannot manufacture terminal delivery from an acknowledgement', async t => {
@@ -361,20 +349,17 @@ test('delivery observations are node-scoped, identity-bound and cannot manufactu
   assert.throws(() => f.command(f.node, 'run_result.delivery', { ...payload, state: 'dropped' }), { code: 'invalid_run_result_delivery' });
 });
 
-test('backend restart preserves diagnostics but does not restore online result queues or relabel uncertainty as success', t => {
+test('backend restart preserves queued deliveries for later take', t => {
   const f = fixture(t, { inbox: true, requester: true }, { disk: true });
   const queued = f.publish();
   f.store.close(); f.store = new BackendStore(f.path);
-  assert.equal(f.store.get('run_result_delivery', `run-result:${queued.id}`).reason, 'backend_restarted_before_take');
-  const offline = f.publish({ slot: '2026-10-28T07:00:00Z' });
-  assert.equal(f.store.get('run_result_delivery', `run-result:${offline.id}`).reason, 'requester_not_online');
-  assert.equal(f.take().items.length, 0);
-  f.advertise();
+  assert.equal(f.store.get('run_result_delivery', `run-result:${queued.id}`).state, 'queued');
+  assert.equal(f.take().items.length, 1);
   const claimed = f.publish({ slot: '2026-10-28T08:00:00Z' }); f.take();
   f.store.close(); f.store = new BackendStore(f.path);
   const delivery = f.store.get('run_result_delivery', `run-result:${claimed.id}`);
-  assert.equal(delivery.state, 'uncertain'); assert.equal(delivery.reason, 'backend_restarted_after_take');
-  assert.equal(f.take().items.length, 0); assert.equal(f.store.all('notification').length, 3);
+  assert.equal(delivery.state, 'queued');
+  assert.equal(f.take().items.length, 2); assert.equal(f.store.all('notification').length, 2);
 });
 
 test('a lost diagnostic acknowledgement reconciles its immutable key before exactly one native send', async t => {
@@ -444,7 +429,7 @@ test('a replaced receiver is never used to observe or resend an old native attem
   assert.equal(localRunResultDeliveries(f.journal)[0].reason, 'native_observer_unavailable');
 });
 
-test('receiver replacement during diagnostic admission prevents native send without claiming a definite delivery outcome', async t => {
+test('receiver replacement during diagnostic admission prevents native send', async t => {
   const f = nodeFixture(t); await f.tick(); f.publish();
   const api = async (method, path, body) => {
     const result = await f.api(method, path, body);
@@ -455,14 +440,11 @@ test('receiver replacement during diagnostic admission prevents native send with
   await f.messages.tick(f.journal, api, async () => f.binding);
   assert.equal(f.sends(), 0);
   const record = localRunResultDeliveries(f.journal)[0];
-  assert.equal(record.state, 'uncertain'); assert.equal(record.reason, 'receiver_replaced');
-  assert.equal(record.sendAttempted, false); assert.equal(record.replayAllowed, false);
+  assert.equal(record.sendAttempted, false);
 });
 
-for (const skew of [-30000, 30000]) test(`a registered consumer uses backend presence time, not a requester-node clock skew of ${skew}ms`, async t => {
+for (const skew of [-30000, 30000]) test(`a registered consumer delivers regardless of requester-node clock skew of ${skew}ms`, async t => {
   const f = nodeFixture(t); await f.tick(); f.publish();
-  // The backend has already admitted this fresh result using its own clock.
-  // Keep API timestamps authoritative while only the receiving node is skewed.
   const taken = { ...f.take(f.node, f.messages.consumerId), observedAt: new Date().toISOString() };
   const api = async (method, path, body) => path === '/v1/run-result-messages/take' ? taken : f.api(method, path, body);
   const originalNow = Date.now;
@@ -470,31 +452,17 @@ for (const skew of [-30000, 30000]) test(`a registered consumer uses backend pre
     Date.now = () => originalNow() + skew;
     await f.messages.tick(f.journal, api, async () => f.binding);
   } finally { Date.now = originalNow; }
-  assert.equal(f.sends(), 1, 'A verified online receiving chat must not be discarded by another machine\'s wall clock');
+  assert.equal(f.sends(), 1);
   assert.equal(localRunResultDeliveries(f.journal)[0].state, 'accepted');
 });
 
-test('backend-clock validation does not extend the online window across a delayed response', async t => {
-  const f = nodeFixture(t); await f.tick(); f.publish();
-  const taken = { ...f.take(f.node, f.messages.consumerId), observedAt: new Date().toISOString() };
-  let elapsed = 0;
-  f.messages.monotonicClock = () => elapsed;
-  const api = async (method, path, body) => {
-    if (path === '/v1/run-result-messages/take') { elapsed = 20000; return taken; }
-    return f.api(method, path, body);
-  };
-  await f.messages.tick(f.journal, api, async () => f.binding);
-  assert.equal(f.sends(), 0);
-  assert.equal(localRunResultDeliveries(f.journal)[0].reason, 'requester_changed_or_offline');
-});
-
-test('uncertain native sends are dropped without retry and cannot affect a completed result or persistent Inbox', async t => {
+test('uncertain native sends are not replayed and cannot affect a completed result or persistent Inbox', async t => {
   const f = nodeFixture(t); await f.tick(); const o = f.publish(); f.fail();
   await f.tick(); await f.tick(); assert.equal(f.sends(), 1);
   assert.equal(f.store.get('occurrence', o.id).state, 'completed'); assert.equal(f.store.all('notification').length, 1);
 });
 
-test('a stalled best-effort native send is bounded, aborted and never replayed', async t => {
+test('a stalled native send is bounded, aborted and never replayed', async t => {
   const f = nodeFixture(t); await f.tick(); f.publish(); f.messages.sendTimeoutMs = 10;
   let sends = 0, signal;
   f.binding.native.send = async (_invocation, options) => { sends++; signal = options.signal; return new Promise(() => {}); };
@@ -502,19 +470,11 @@ test('a stalled best-effort native send is bounded, aborted and never replayed',
   assert.equal(f.messages.pending.size, 0); assert.equal(f.store.all('notification').length, 1);
 });
 
-test('unknown/transient transport responses drop pending chat delivery rather than creating a retry dependency', async t => {
+test('transient transport errors keep pending run results queued until the requester is idle', async t => {
   const f = nodeFixture(t); await f.tick(); f.busy(true); f.publish(); await f.tick(); assert.equal(f.messages.pending.size, 1);
   await f.messages.tick(f.journal, async () => { throw Error('Offline backend'); }, async () => f.binding);
-  assert.equal(f.messages.pending.size, 0); f.busy(false); await f.tick(); assert.equal(f.sends(), 0);
-});
-
-test('disconnect or backend restart discards a busy requester message without replay', async t => {
-  for (const mode of ['disconnect', 'restart']) {
-    const f = nodeFixture(t); await f.tick(); f.busy(true); f.publish(); await f.tick(); assert.equal(f.messages.pending.size, 1);
-    if (mode === 'disconnect') f.advertise('offline'); else f.store.runResultMessages = new OnlineRunResultMessages();
-    f.busy(false); await f.tick(); assert.equal(f.messages.pending.size, 0); assert.equal(f.sends(), 0);
-    f.advertise(); await f.tick(); assert.equal(f.sends(), 0);
-  }
+  assert.equal(f.messages.pending.size, 1);
+  f.busy(false); await f.tick(); assert.equal(f.sends(), 1);
 });
 
 test('best-effort transport cannot be read with human credentials or another node identity', t => {

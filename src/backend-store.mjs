@@ -18,7 +18,7 @@ import { runResultNotifications, runResultReport, scheduleRequester, OnlineRunRe
 import { backendSchema, taskIdentitySchema, assertTaskIdentityIntegrity, claimTaskReference, indexTaskAliases, authoriseTaskReference, namespaceGrantId, referencePrefix } from './task-identity.mjs';
 import { agentName } from './agent-name.mjs';
 import { collaborationRequest, childTerminal } from './collaboration.mjs';
-import { requireDeletableAgent } from './agent-lifecycle.mjs';
+import { applyAgentLifecycle, archiveStaleAgents, requireDeletableAgent } from './agent-lifecycle.mjs';
 import { applyOwnerMessage } from './owner-messages.mjs';
 import { applyTaskAttachment, authoriseBlobUpload, FilesystemBlobStore, MemoryBlobStore } from './task-attachments.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
@@ -464,19 +464,31 @@ export class BackendStore {
     }
     if (action === 'agent.enrol') {
       if (!authority.interactiveRequest) this.ownerOnly(actor);
-      fields(p, ['id', 'nodeId', 'name', 'directory'], ['id', 'nodeId', 'name', 'directory']);
+      fields(p, ['id', 'nodeId', 'name', 'directory', 'ephemeral', 'pinned'], ['id', 'nodeId', 'name', 'directory']);
       this.get('node', p.nodeId);
       string(p.name, 'name', 256);
+      requireValue((p.ephemeral === undefined || typeof p.ephemeral === 'boolean') &&
+        (p.pinned === undefined || typeof p.pinned === 'boolean'), 'invalid_request', 'ephemeral and pinned must be boolean');
       requireValue(typeof p.directory === 'string' && isAbsolute(p.directory) && normalize(p.directory) === p.directory && p.directory.length <= 4096,
         'invalid_directory', 'Canonical absolute enrolled directory required');
-      requireValue(!this.all('agent').some(a => a.nodeId === p.nodeId && a.directory === p.directory && a.name === p.name && a.standingGrant),
+      requireValue(!this.all('agent').some(a => a.nodeId === p.nodeId && a.directory === p.directory && a.name === p.name && a.standingGrant && !a.archivedAt),
         'enrolment_exists', 'This workspace and agent name already have an enrolment', 409);
       const usage = nodeEnrolmentUsage(this, p.nodeId);
       if (!authority.interactiveRequest && usage.reserved) requireValue(usage.used < Math.min(nodeGrantPolicy(this, p.nodeId).maxAgents, usage.reservationCeiling),
         'agent_limit', 'Outstanding preparations have reserved the remaining node enrolment capacity', 409);
+      const pinned = Boolean(p.pinned);
+      const ephemeral = pinned ? false : Boolean(p.ephemeral);
       return created('agent', { ...p, mode: 'interactive', capabilities: [], ownerId: this.owner, bindingRevision: 0,
+        pinned, ephemeral, archivedAt: null, lastActivityAt: now(),
         standingGrant: { autoAttach: true, scheduleManagement: true, userId: this.owner, at: now(),
           ...(authority.interactiveRequest ? { provisioningRequestId: authority.interactiveRequest.id } : {}) } });
+    }
+    if (action === 'agent.lifecycle') return applyAgentLifecycle(this, actor, p, { changed });
+    if (action === 'agent.age_out') {
+      this.ownerOnly(actor);
+      fields(p, ['ephemeralAgeOutDays', 'idleAgeOutDays', 'nowMs'], []);
+      const archived = archiveStaleAgents(this, actor, p);
+      return { id: 'agent_age_out', revision: 1, archivedCount: archived.length, archivedIds: archived.map(a => a.id) };
     }
     if (action === 'agent.rename') {
       this.ownerOnly(actor);
@@ -598,9 +610,12 @@ export class BackendStore {
         typeof folder === 'string' && isAbsolute(folder) && normalize(folder) === folder && folder.length <= 4096,
       'invalid_schedule', 'Folder target requires an explicit absolute directory and no agent/exact target');
       const target = reminder || folder ? null : this.get('agent', p.definition.targetAgentId);
-      const notifications = runResultNotifications(p.definition.runResultNotifications);
+      const hasRequester = Boolean(scheduleRequester(this, { definition: p.definition }));
+      const notifications = p.definition.runResultNotifications === undefined
+        ? (reminder ? { inbox: false, requester: false } : { inbox: true, requester: hasRequester })
+        : runResultNotifications(p.definition.runResultNotifications);
       requireValue(!reminder || !notifications.inbox && !notifications.requester, 'invalid_run_result_notifications', 'Reminder schedules have no run results');
-      requireValue(!notifications.requester || scheduleRequester(this, { definition: p.definition }),
+      requireValue(!notifications.requester || hasRequester,
         'invalid_run_result_notifications', 'Requester notifications require a recorded interactive requester');
       if (p.definition.targetConversationId !== undefined) {
         string(p.definition.targetConversationId, 'targetConversationId', 512);
@@ -1218,7 +1233,8 @@ export class BackendStore {
       requireValue((p.blocking === undefined || typeof p.blocking === 'boolean') &&
         (p.humanRequired === undefined || typeof p.humanRequired === 'boolean'), 'invalid_request', 'Question flags must be boolean');
       const q = created('question', { id: p.id, executionId: e.id, taskId: e.taskId, requestingAgentId: e.targetAgentId,
-        requestingRunId: e.runId, prompt: p.prompt, blocking: p.blocking ?? true, status: 'open',
+        requestingRunId: e.runId, originAgentId: e.originAgentId ?? null, originNodeId: e.originNodeId ?? null,
+        originConversation: e.originConversation ?? null, prompt: p.prompt, blocking: p.blocking ?? true, status: 'open',
         addressedTo: !p.humanRequired && e.originAgentId ? { type: 'agent', id: e.originAgentId } : { type: 'user', id: this.owner },
         allowedResponders: [...(!p.humanRequired && e.originAgentId ? [{ type: 'agent', id: e.originAgentId }] : []), { type: 'user', id: this.owner }], routing: [] });
       if (q.blocking) {
@@ -1452,17 +1468,17 @@ export class BackendStore {
     });
   }
 
-  query(kind, { cursor, limit = 100, taskId, status } = {}) {
-    return withSpanSync('store.query', { attributes: { kind } }, () => this.#query(kind, { cursor, limit, taskId, status }));
+  query(kind, { cursor, limit = 100, taskId, status, includeArchived = false } = {}) {
+    return withSpanSync('store.query', { attributes: { kind } }, () => this.#query(kind, { cursor, limit, taskId, status, includeArchived }));
   }
 
-  #query(kind, { cursor, limit, taskId, status }) {
+  #query(kind, { cursor, limit, taskId, status, includeArchived = false }) {
     requireValue(['task', 'task_attachment', 'comment', 'execution', 'question', 'agent', 'node', 'schedule', 'occurrence', 'notification', 'owner_message', 'monitor_result', 'artifact', 'provision_grant', 'provision_request', 'headless_grant', 'headless_setup', 'task_reference_grant', 'review_grant', 'grant_request', 'grant_decision'].includes(kind), 'invalid_query', 'Unknown collection');
     const filterTask = kind === 'task_attachment' ? taskId !== undefined : Boolean(taskId);
     const filterStatus = kind === 'task_attachment' ? status !== undefined : Boolean(status);
     requireValue(Number.isSafeInteger(limit) && limit > 0 && limit <= 500 &&
       (!filterTask || validId(taskId)) && (!filterStatus || typeof status === 'string' && status.length <= 100), 'invalid_query', 'Invalid collection scope');
-    const scope = digest({ kind, limit, taskId: taskId ?? null, status: status ?? null });
+    const scope = digest({ kind, limit, taskId: taskId ?? null, status: status ?? null, ...(kind === 'agent' && includeArchived ? { includeArchived: true } : {}) });
     let after = '';
     if (cursor) {
       let value;
@@ -1472,7 +1488,7 @@ export class BackendStore {
       after = value.after;
     }
     const items = this.db.prepare(`SELECT data FROM entities WHERE kind=? AND id>?
-      ${kind === 'agent' ? "AND json_extract(data,'$.deletedAt') IS NULL" : ''}
+      ${kind === 'agent' ? `AND json_extract(data,'$.deletedAt') IS NULL${includeArchived ? '' : " AND json_extract(data,'$.archivedAt') IS NULL"}` : ''}
       ${filterTask ? "AND json_extract(data,'$.taskId')=?" : ''}
       ${filterStatus ? "AND COALESCE(json_extract(data,'$.status'),json_extract(data,'$.state'))=?" : ''}
       ${kind === 'task_attachment' && !filterStatus ? "AND json_extract(data,'$.state')='active'" : ''} ORDER BY id LIMIT ?`)

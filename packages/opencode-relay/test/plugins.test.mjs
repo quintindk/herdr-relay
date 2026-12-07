@@ -91,7 +91,6 @@ test('runtime status does not mislabel the entire interactive chat as read-only'
   try {
     const value = JSON.parse((await tools.find(tool => tool.name === 'relay_status').execute({}, { sessionID: 'session' })).content);
     assert.equal(value.statusOnly, true); assert.equal(Object.hasOwn(value, 'mode'), false);
-    assert.match(value.permissions, /does not determine the chat capabilities/);
   } finally { await close(); }
 });
 
@@ -109,6 +108,6 @@ test('interactive scope and repair tools describe the node ceiling and enforce s
     assert.equal(repair.options.codemode, false); assert.equal(repair.input.additionalProperties, false);
     assert.equal(repair.input.properties.payload, undefined, 'The unified repair tool uses operation plus exact preview fields');
     assert.deepEqual(repair.input.oneOf[1].required, ['key', 'preparationId', 'expectedRevision', 'previewHash', 'scope']);
-    assert.match(repair.description, /Never approves its own request or replays uncertain effects/);
+    assert.match(repair.description, /permission repair/i);
   } finally { await close(); }
 });

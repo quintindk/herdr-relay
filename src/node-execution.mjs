@@ -214,10 +214,10 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
           ...(snapshot.model ? { initialModel: snapshot.model } : {}) } : {}),
         prompt: `Relay execution ${execution.id}, run ${execution.runId}.\n${execution.instructions}\n` +
           (work.answer ? `Clarification answer: ${work.answer.body}\n` : '') +
-          (work.children?.length ? `Peer outcomes for this job: ${JSON.stringify(work.children.map(child => ({ id: child.id, revision: child.revision,
+          (work.children?.length ? `Peer outcomes: ${JSON.stringify(work.children.map(child => ({ id: child.id, revision: child.revision,
             reviewPolicy: child.reviewPolicy, reviewGrantId: child.reviewGrantId, state: child.state, result: child.result,
-            settlement: child.settlement, cancellationReason: child.cancellationReason })))}\nUse returned results in the existing goal. A failed peer is an outcome to handle, not permission to claim success or replay an uncertain effect.\n` : '') +
-          (execution.monitor ? `This is a bounded standing monitor through ${execution.monitor.endsAt}. Submit one check result; Relay retains this task and schedules the next interval. Do not run a continuous polling model turn.\n` : '') +
+            settlement: child.settlement, cancellationReason: child.cancellationReason })))}\n` : '') +
+          (execution.monitor ? `Standing monitor through ${execution.monitor.endsAt}. Submit one check result; Relay schedules the next interval.\n` : '') +
           (binding.workerInstructions?.(execution) ?? ''), createdAt: now() };
       work = journal.save({ ...work, state: 'intent', invocation });
       if (abandonedWork(journal.work(work.id))) return;

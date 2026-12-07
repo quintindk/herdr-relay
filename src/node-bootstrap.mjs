@@ -1,13 +1,21 @@
 import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 import { digest, requireValue } from './protocol.mjs';
 import { nodeEnrolmentUsage } from './interactive-capacity.mjs';
+import { nodeGrantPolicy } from './grants.mjs';
 
 // A human credential is separate from both the backend-root credential and the
-// node daemon credential. It may manage this node's enrolments and the same
-// human's task/inbox decisions and local headless grants, but cannot bootstrap nodes.
-export const nodeOperatorActions = Object.freeze(['agent.enrol', 'agent.attach', 'agent.relocate', 'agent.rename', 'agent.delete', 'task.create', 'task.update', 'task.attach', 'task.detach', 'comment.create', 'reference.attach',
+// node daemon credential. Under the single-owner fleet model, any joined node's
+// owner operator may administer agents, schedules, tasks and grants across all
+// joined nodes of that owner, while still respecting each target node's trusted
+// roots and maxAgents ceiling.
+export const nodeOperatorActions = Object.freeze(['agent.enrol', 'agent.attach', 'agent.relocate', 'agent.rename', 'agent.delete', 'agent.lifecycle', 'agent.age_out', 'task.create', 'task.update', 'task.attach', 'task.detach', 'comment.create', 'reference.attach',
   'execution.request', 'execution.cancel', 'execution.handback', 'execution.review', 'execution.monitor_review', 'question.answer', 'question.forward', 'question.close',
   'occurrence.review', 'notification.acknowledge', 'owner_message.read', 'schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications', 'review.grant', 'review.revoke', 'headless.grant', 'headless.revoke']);
+
+function targetPolicy(store, nodeId, fallback) {
+  try { return nodeGrantPolicy(store, nodeId); }
+  catch { return fallback; }
+}
 
 export function authoriseOperator(store, actor, action, payload) {
   if (!actor.scope) return;
@@ -21,33 +29,35 @@ export function authoriseOperator(store, actor, action, payload) {
     'forbidden', 'This node operator credential cannot perform backend administration', 403);
   if (action === 'headless.grant' || action === 'headless.revoke') {
     const grant = action === 'headless.grant' ? payload : store.get('headless_grant', payload.id);
-    requireValue(grant.nodeId === scope.nodeId && canonicalDirectory(grant.directory) &&
-      (scope.mode === 'localUser' || withinRoots(grant.directory, scope.roots)),
-    'operator_scope_mismatch', 'Grant must stay within this node operator workspace scope', 403);
+    const policy = targetPolicy(store, grant.nodeId, scope);
+    requireValue(canonicalDirectory(grant.directory) &&
+      (policy.mode === 'localUser' || withinRoots(grant.directory, policy.roots)),
+    'operator_scope_mismatch', 'Grant must stay within the destination node trusted roots', 403);
   }
   if (['schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications'].includes(action)) {
     const schedule = action === 'schedule.install' ? { definition: payload.definition } : store.get('schedule', payload.id);
     requireValue(schedule.definition && typeof schedule.definition === 'object', 'invalid_schedule', 'Schedule definition required');
-    // Historical receipts must remain reconcilable after the target is deleted.
-    // Fresh install/rename commands still reject deleted agents in apply().
+    const policy = targetPolicy(store, schedule.definition.nodeId, scope);
     const directory = schedule.definition.targetFolder ?? (schedule.definition.targetAgentId ? store.get('agent', schedule.definition.targetAgentId, true, true).directory : null);
-    requireValue(schedule.definition.nodeId === scope.nodeId && (schedule.definition.intent === 'reminder' || scope.mode === 'localUser' || canonicalDirectory(directory) && withinRoots(directory, scope.roots)),
-      'operator_scope_mismatch', 'Schedule is outside this node operator workspace scope', 403);
+    requireValue(schedule.definition.intent === 'reminder' || policy.mode === 'localUser' || canonicalDirectory(directory) && withinRoots(directory, policy.roots),
+      'operator_scope_mismatch', 'Schedule is outside the destination node trusted roots', 403);
   }
-  if (['agent.rename', 'agent.delete'].includes(action)) {
+  if (['agent.rename', 'agent.delete', 'agent.lifecycle'].includes(action)) {
     const agent = store.get('agent', payload.id, true, true);
-    requireValue(agent.nodeId === scope.nodeId && (scope.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, scope.roots)),
-      'operator_scope_mismatch', 'Use the operator for this agent\'s owning node and workspace', 403);
+    const policy = targetPolicy(store, agent.nodeId, scope);
+    requireValue(policy.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, policy.roots),
+      'operator_scope_mismatch', 'Agent is outside the destination node trusted roots', 403);
   }
   if (['agent.enrol', 'agent.attach', 'agent.relocate'].includes(action)) {
     const nodeId = action === 'agent.enrol' ? payload.nodeId : store.get('agent', payload.id, true, true).nodeId;
-    requireValue(nodeId === scope.nodeId && canonicalDirectory(payload.directory) &&
-      (scope.mode === 'localUser' || withinRoots(payload.directory, scope.roots)), 'operator_scope_mismatch', 'Enrolment is outside this operator\'s node/workspace scope', 403);
-    if (action === 'agent.relocate') requireValue(scope.mode === 'localUser' || withinRoots(store.get('agent', payload.id, true, true).directory, scope.roots),
+    const policy = targetPolicy(store, nodeId, scope);
+    requireValue(canonicalDirectory(payload.directory) &&
+      (policy.mode === 'localUser' || withinRoots(payload.directory, policy.roots)), 'operator_scope_mismatch', 'Enrolment is outside the destination node trusted roots', 403);
+    if (action === 'agent.relocate') requireValue(policy.mode === 'localUser' || withinRoots(store.get('agent', payload.id, true, true).directory, policy.roots),
       'operator_scope_mismatch', 'Relocation requires authority over both the original and destination workspaces', 403);
     if (action === 'agent.enrol' && !store.get('agent', payload.id, false, true)) {
       const usage = nodeEnrolmentUsage(store, nodeId);
-      requireValue(usage.used < Math.min(scope.maxAgents, usage.reservationCeiling),
+      requireValue(usage.used < Math.min(policy.maxAgents ?? scope.maxAgents, usage.reservationCeiling),
         'agent_limit', 'Node enrolment ceiling reached, including reserved preparations');
     }
   }

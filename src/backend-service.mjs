@@ -158,11 +158,12 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
           else requireValue([...url.searchParams.keys()].every(key => url.searchParams.getAll(key).length === 1),
             'invalid_query', 'Attachment collection filters cannot be repeated');
         }
-        requireValue([...url.searchParams.keys()].every(key => ['cursor', 'taskId', 'status', 'limit'].includes(key)),
+        requireValue([...url.searchParams.keys()].every(key => ['cursor', 'taskId', 'status', 'limit', ...(kind === 'agent' ? ['includeArchived'] : [])].includes(key)),
           'invalid_query', 'Unsupported collection filters');
         result = id ? store.get(kind, decodeURIComponent(id), true, true) : store.query(kind, {
           cursor: url.searchParams.get('cursor') ?? undefined, taskId: url.searchParams.get('taskId') ?? undefined,
           status: url.searchParams.get('status') ?? undefined, limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
+          ...(kind === 'agent' && url.searchParams.has('includeArchived') ? { includeArchived: ['true', '1'].includes(url.searchParams.get('includeArchived')) } : {}),
         });
         if (['occurrence', 'notification'].includes(kind)) result = id ? runResultDeliveryView(store, result)
           : { ...result, items: runResultDeliveryViews(store, result.items) };

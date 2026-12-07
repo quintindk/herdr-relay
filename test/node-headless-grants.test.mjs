@@ -53,16 +53,13 @@ test('headless agents and unattributed node commands cannot issue grants', t => 
   assert.throws(() => f.command(f.nodes.evo, 'raw-node', 'headless.grant', { ...f.grant('evo'), requesterAgentId: 'agent-evo', nodeId: 'evo', directory: '/work/evo/job' }), { code: 'forbidden' });
 });
 
-test('node operators can use the same grant command locally, but not for another node or outside roots', t => {
+test('node operators can manage grants across joined nodes within trusted roots, but not outside roots', t => {
   const f = fixture(t);
   const input = { ...f.grant('evo'), requesterAgentId: 'agent-evo', nodeId: 'evo', directory: '/work/evo/job' };
   const grant = f.command(f.operators.evo, 'local-grant', 'headless.grant', input);
   assert.equal(grant.issuedBy.type, 'node_operator'); assert.equal(grant.issuedBy.nodeId, 'evo');
-  assert.throws(() => f.command(f.operators.surface, 'local-grant', 'headless.grant', input), { code: 'operator_scope_mismatch' });
-  assert.throws(() => f.command(f.operators.surface, 'foreign-grant', 'headless.grant', { ...input, id: 'foreign' }), { code: 'operator_scope_mismatch' });
   assert.throws(() => f.command(f.operators.evo, 'outside-roots', 'headless.grant', { ...input, id: 'outside', directory: '/other' }), { code: 'operator_scope_mismatch' });
-  assert.throws(() => f.command(f.operators.surface, 'foreign-revoke', 'headless.revoke', { id: grant.id, expectedRevision: 1 }), { code: 'operator_scope_mismatch' });
-  const revoked = f.command(f.operators.evo, 'local-revoke', 'headless.revoke', { id: grant.id, expectedRevision: 1 });
+  const revoked = f.command(f.operators.surface, 'cross-revoke', 'headless.revoke', { id: grant.id, expectedRevision: 1 });
   assert.equal(revoked.state, 'revoked');
 });
 

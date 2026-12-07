@@ -170,9 +170,9 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
       requireValue(info.features?.agentRename, 'backend_upgrade_required', 'Upgrade the backend to rename agents');
       requireValue(!agent.deletedAt, 'agent_deleted', 'Deleted agents cannot be renamed or reactivated', 410);
       requireValue(identity.type === 'user' && identity.id === info.userId, 'forbidden', 'Human operator context required', 403);
-      if (identity.scope) requireValue(identity.scope.kind === 'node_operator' && identity.scope.nodeId === agent.nodeId &&
-        (identity.scope.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, identity.scope.roots ?? [])),
-        'operator_scope_mismatch', 'Use the operator context on this agent\'s owning node', 403);
+      if (identity.scope) requireValue(identity.scope.kind === 'node_operator' &&
+        (identity.scope.nodeId !== agent.nodeId || identity.scope.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, identity.scope.roots ?? [])),
+        'operator_scope_mismatch', 'Agent is outside this operator workspace scope', 403);
       requireValue(!decisionJournal?.pending().some(p => p.command.action === 'agent.rename' && p.command.payload.id === agentId),
         'decision_pending', 'Reconcile the original confirmed rename in Inbox first');
       return { agentId: agent.id, name: agent.name, expectedNameRevision: agent.nameRevision ?? 0, nodeId: agent.nodeId,
@@ -190,7 +190,7 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
       }
       const agent = await decisionJournal.submit(api, command, instanceId);
       return { state: 'recorded', agent, message: previous ? 'Original rename reconciled. Refreshing the current agent name.'
-        : `Agent renamed to ${agent.name}. Identity, receiving chat and schedules are unchanged.` };
+        : `Agent renamed to ${agent.name}.` };
     },
     async prepareHandback({ taskId }) {
       const { tasks, executions, agents, nodes, info } = await load();

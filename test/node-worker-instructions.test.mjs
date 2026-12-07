@@ -19,10 +19,8 @@ test('v2 worker instructions use actual scoped tools without shell transport', (
   assert.match(instructions, /relay_work_read/);
   assert.match(instructions, /relay_work_submit/);
   assert.match(instructions, /relay_work_ask/);
+  assert.match(instructions, /Do not read or expose credential files/);
   assert.doesNotMatch(instructions, /node-worker-cli|--context|--file|relay_delegate|relay_review_child/);
-  assert.match(instructions, /Report actual results/);
-  assert.match(instructions, /stop effects for this execution/);
-  assert.match(instructions, /shell\/MCP\/file work follows its own granted permissions/);
   assert.doesNotMatch(instructions, /not shell commands|Final root review remains human/);
 });
 
@@ -49,7 +47,6 @@ test('v2 delegation instructions remain conditional on execution grants', () => 
 
 test('collaboration instructions make waiting automatic and scope approval to genuine human decisions', () => {
   const instructions = v2WorkerInstructions({ allowDelegation: true, collaboration: { peerAgentIds: ['peer'], maxRounds: 2, deadline: '2026-11-09T12:00:00Z' } });
-  assert.match(instructions, /at most 2 peer executions/); assert.match(instructions, /separate wait call is unnecessary/);
-  assert.match(instructions, /without seeking repeated approval/);
+  assert.match(instructions, /max 2 rounds/); assert.match(instructions, /Relay resumes you with peer results/);
   assert.doesNotMatch(instructions, /Final root review remains human|relay_delegate and relay_wait_children/);
 });
