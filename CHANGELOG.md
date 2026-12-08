@@ -5,6 +5,9 @@
 - Sync `SIMPSONS_POOL` with the pinned fleet roster. Remove `lenny`, `barney`
   and `otto` (pinned per-machine scratch agents) and `hibbert` (pinned for
   Scriptorium). Restore `frink`, bringing the pool to 38 characters.
+- Fix notice head-of-line blocking. Unconfirmed notices expire after 60 seconds
+  once the receiving chat is idle and its inbox is empty, without resending.
+  Expired and conflicted notices no longer block later deliveries or work.
 - Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
   unchanged.
 
