@@ -151,7 +151,7 @@ const plugin = {
           async execute({ operation, ...input }, context) {
             const source = await interactiveCliSource(ctx, context, undefined, undefined, { readOnly: operation === 'preview' });
             if (operation === 'apply') {
-              if (source.authority) throw new Error('human_source_required: Recovery application needs a current human request, not an assigned or peer turn');
+              if (source.authority || source.runResultNotice) throw new Error('human_source_required: Recovery application needs a current human request, not a Relay turn');
               await ctx.permission.assert({ sessionID: context.sessionID, agent: context.agent, action: 'relay_interactive_reconcile', resources: [input.executionId], source: { type: 'tool', messageID: context.messageID, id: context.id } });
               const current = await interactiveCliSource(ctx, context);
               if (JSON.stringify(current) !== JSON.stringify(source)) throw new Error('human_source_changed');

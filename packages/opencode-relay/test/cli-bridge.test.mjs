@@ -236,6 +236,29 @@ test('approval notices can reconcile execution/preparation reads without a human
   await assert.rejects(headless.invoke({ args: ['native', 'task', 'list'] }), { code: 'interactive_cli_required' });
 });
 
+test('run result wakeups use task mutation operator authority, unlike permission, question and message notices', async () => {
+  const f = fixture();
+  f.messages[0] = { id: 'report', type: 'user', text: 'Scheduled report', time: { created: 1 },
+    metadata: { herdrRelayInvocation: 'report', herdrRelayRunResult: 'occurrence' } };
+  const commands = ['create', 'edit', 'comment'].map(verb => ['native', 'task', verb]);
+  for (const args of commands) {
+    const result = JSON.parse((await f.invoke({ args })).content);
+    assert.equal(result.authority, 'human_operator');
+    assert.equal(result.sourceMessageId, 'report');
+    assert.equal(f.calls.at(-1).operatorContextFile, '/node/operator.json');
+    assert.equal(f.calls.at(-1).executionSource, undefined);
+  }
+  for (const herdrRelayNotice of ['permission', 'question', 'message']) {
+    // The notice type takes precedence even if other metadata is present.
+    f.messages[0].metadata.herdrRelayNotice = herdrRelayNotice;
+    for (const args of commands) await assert.rejects(f.invoke({ args }), { code: 'execution_source_required', status: 403 });
+    assert.equal(JSON.parse((await f.invoke({ args: ['native', 'task', 'list'] })).content).authority, 'enrolled_read_only');
+    assert.equal(f.calls.at(-1).operatorContextFile, undefined);
+  }
+  assert.equal(f.lookups.length, 0);
+  assert.equal(f.calls.length, 6);
+});
+
 test('attachment reads never fall back to enrolled read-only scope on an untagged Relay invocation', async () => {
   const accepted = { execution: { id: 'execution', runId: 'run', state: 'accepted', cancellationRequested: false }, sourceMessageId: 'assigned' };
   for (const code of ['lookup_failed', 'reconciliation_failed', 'work_ambiguous']) {
@@ -300,7 +323,7 @@ test('payload/context substitutions stay internal and uncertain effects are neve
   assert.doesNotMatch(cliBridgeOutput('{"password":"secret","nested":{"clientSecret":"secret"}}'), /secret/);
 });
 
-test('bridge runs actual CLI task creation and peer execution request with the existing scoped operator', async t => {
+test('woken coordinator runs actual CLI task mutations with the scoped operator, which can also request peer execution', async t => {
   const root = mkdtempSync('/tmp/opencode/cli-bridge-live-'), backend = await startBackend({ database: join(root, 'backend.sqlite') });
   t.after(async () => { await backend.close(); rmSync(root, { recursive: true, force: true }); });
   const owner = nativeBackendClient({ url: backend.origin, token: backend.store.bootstrap().token });
@@ -311,12 +334,29 @@ test('bridge runs actual CLI task creation and peer execution request with the e
   for (const id of ['source', 'target']) await owner('POST', '/v1/commands', { key: id, action: 'agent.enrol',
     payload: { id, nodeId: id === 'source' ? joined.nodeId : 'peer-node', name: id, directory: root } });
   const run = input => runRelayCli({ ...input, directory: root, sessionId: 'ses_source', operatorContextFile: join(root, 'operator.json'), nodeConfigFile: configFile });
-  const args = ['native', 'task', 'create', '--key', 'human-task', '--file', '{payload}'];
-  const first = await run({ args, payload: { id: 'task', title: 'Human requested hand-off' } });
-  assert.equal(first.exitCode, 0, first.stderr); assert.equal(JSON.parse(first.stdout).reference, 'REL-1');
-  assert.equal((await run({ args, payload: { id: 'task', title: 'Human requested hand-off' } })).exitCode, 0);
+  const f = fixture(), tools = new Map();
+  f.ctx.location.directory = f.session.location.directory = root;
+  f.ctx.options.workerDirectory = root;
+  f.messages[0] = { id: 'report', type: 'user', text: 'Scheduled report', metadata: { herdrRelayInvocation: 'report', herdrRelayRunResult: 'occurrence' } };
+  registerCliBridge({ add: tool => tools.set(tool.name, tool) }, f.ctx, { connection: () => f.worker,
+    workerContextPath: () => join(root, 'worker.json'), request: () => assert.fail('Run results do not need an active execution') });
+  const mutate = async (verb, key, payload) => {
+    const result = JSON.parse((await tools.get('relay_cli').execute({ args: ['native', 'task', verb, '--key', key, '--file', '{payload}'], payload },
+      { sessionID: 'ses_source', messageID: 'assistant', agent: 'build', id: 'tool' })).content);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.authority, 'human_operator');
+    return JSON.parse(result.stdout);
+  };
+  const initial = { id: 'task', title: 'Review scheduled work' };
+  const first = await mutate('create', 'report-task', initial);
+  assert.equal(first.reference, 'REL-1');
+  assert.equal((await mutate('create', 'report-task', initial)).id, first.id);
+  const edited = await mutate('edit', 'report-edit', { id: 'task', expectedRevision: first.revision, changes: { title: 'Reviewed scheduled work' } });
+  assert.equal(edited.title, 'Reviewed scheduled work');
+  const note = await mutate('comment', 'report-comment', { id: 'note', taskId: 'task', body: 'Result reviewed' });
+  assert.equal(note.body, 'Result reviewed');
   const request = await run({ args: ['native', 'execution', 'request', '--key', 'send-to-peer', '--file', '{payload}'],
-    payload: { id: 'execution', taskId: 'task', taskRevision: 1, targetAgentId: 'target', originAgentId: 'source', originConversation: 'ses_source', instructions: 'Perform the requested task.', reviewPolicy: 'human' } });
+    payload: { id: 'execution', taskId: 'task', taskRevision: edited.revision, targetAgentId: 'target', originAgentId: 'source', originConversation: 'ses_source', instructions: 'Perform the requested task.', reviewPolicy: 'human' } });
   assert.equal(request.exitCode, 0, request.stderr);
   const execution = JSON.parse(request.stdout);
   assert.equal(execution.targetAgentId, 'target'); assert.equal(execution.originConversation, 'ses_source'); assert.equal(execution.parentExecutionId, undefined);

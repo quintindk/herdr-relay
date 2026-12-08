@@ -286,6 +286,7 @@ test('headless hot-load publishes its worker context immediately without slowing
     assert.deepEqual(queries, ['PRAGMA data_version']);
   };
   receivers.put('headless-op:setup', { binding, phase: 'binding' });
+  await refresh(); // Consume the durable headless binding write.
   await assertWarm();
 
   const epoch = journal.localSettingsEpoch;
@@ -298,8 +299,144 @@ test('headless hot-load publishes its worker context immediately without slowing
   receivers.put('headless-op:setup', { binding, phase: 'probe' });
   await refresh(); // Consume the hot-load invalidation.
   receivers.put('headless-op:setup', { binding, phase: 'checking' });
+  await refresh();
   await assertWarm();
-  await assertWarm();
+});
+
+test('receiver refresh retries interactive, headless and skipped configured bindings after five seconds', async t => {
+  const { directory } = configFor(t), index = join(directory, 'worker-index.json');
+  const journal = journalFor(t, join(directory, 'node.sqlite')), receivers = new NativeReceivers(journal);
+  const bindings = new Map(), historicalBindings = new Map(), contextFiles = new Map(), nativeEndpoints = new Map();
+  const definition = agentId => ({ id: `binding-${agentId}`, agentId, identity: { sessionId: `session-${agentId}` } });
+  const interactive = { ...definition('interactive'), receiverGeneration: 1 };
+  const headless = { ...definition('headless'), headlessSetupId: 'setup' };
+  const configured = definition('configured');
+  receivers.enrol({ directory, id: interactive.agentId, name: 'Interactive', transport: 'socket' });
+  receivers.put(`native-binding:${interactive.id}`, interactive);
+  receivers.put(`receiver:${interactive.agentId}`, { bindingId: interactive.id, state: 'active', generation: 1 });
+  const epoch = journal.localSettingsEpoch;
+  receivers.put('headless-op:setup', { binding: headless });
+  assert.equal(journal.localSettingsEpoch, epoch + 1);
+  const publishWorkerIndex = receiverWorkerIndex({ path: index, nodeId: journal.nodeId, bindings, historicalBindings, contextFiles });
+  const attempts = [], diagnostics = [];
+  let clock = 0, reachable = false, configuredReady = false;
+  const refresh = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, publishWorkerIndex, clock: () => clock,
+    extraBindings: () => [...receivers.list('headless-op').map(op => op.binding), configured],
+    reportError: error => diagnostics.push(error.code),
+    onExtraBindingError: (_error, entry) => diagnostics.push(['headless_binding_blocked', entry.agentId]),
+    loadBinding: async entry => {
+      attempts.push(entry.agentId);
+      if (entry.agentId === 'configured' && !configuredReady) return; // An owned launch may be uncertain without throwing.
+      if (!reachable) throw new RelayError('native_unavailable', 'Fixture endpoint unavailable', 503);
+      historicalBindings.set(entry.id, entry);
+      contextFiles.set(entry.id, join(directory, `${entry.id}.json`));
+      if (!entry.receiverGeneration) bindings.set(entry.agentId, entry);
+      return entry;
+    } });
+  const sessions = () => Object.keys(JSON.parse(readFileSync(index, 'utf8')).sessions).sort();
+  await refresh();
+  assert.equal(bindings.size, 0); assert.deepEqual(sessions(), []);
+  assert.deepEqual(diagnostics, ['native_unavailable', ['headless_binding_blocked', 'headless']]);
+  reachable = true; clock = 4_999;
+  await refresh();
+  assert.deepEqual(attempts, ['interactive', 'headless', 'configured']);
+  clock = 5_000;
+  await refresh();
+  assert.equal(bindings.size, 2); assert.deepEqual(sessions(), ['session-headless', 'session-interactive']);
+  clock = 10_000; configuredReady = true;
+  await refresh();
+  assert.equal(bindings.size, 3); assert.deepEqual(sessions(), ['session-configured', 'session-headless', 'session-interactive']);
+  assert.deepEqual(attempts, ['interactive', 'headless', 'configured', 'interactive', 'headless', 'configured', 'configured']);
+  const prepare = journal.db.prepare.bind(journal.db), queries = [];
+  t.mock.method(journal.db, 'prepare', sql => { queries.push(sql); return prepare(sql); });
+  clock = 15_000;
+  await refresh();
+  assert.deepEqual(queries, ['PRAGMA data_version']);
+});
+
+test('retiring a loaded receiver removes its active binding, endpoint and worker index entry', async t => {
+  const { directory } = configFor(t), index = join(directory, 'worker-index.json');
+  const journal = journalFor(t, join(directory, 'node.sqlite')), receivers = new NativeReceivers(journal);
+  const bindings = new Map(), historicalBindings = new Map(), contextFiles = new Map(), nativeEndpoints = new Map();
+  const entries = ['retiring', 'healthy'].map(agentId => ({ id: `binding-${agentId}`, agentId, receiverGeneration: 1,
+    identity: { sessionId: `ses_${agentId}` } }));
+  for (const entry of entries) {
+    receivers.enrol({ directory, id: entry.agentId, name: entry.agentId, transport: 'socket' });
+    receivers.put(`native-binding:${entry.id}`, entry);
+    receivers.put(`receiver:${entry.agentId}`, { bindingId: entry.id, state: 'active', generation: 1 });
+  }
+  const publishWorkerIndex = receiverWorkerIndex({ path: index, nodeId: journal.nodeId, bindings, historicalBindings, contextFiles });
+  const loadBinding = async entry => {
+    historicalBindings.set(entry.id, entry);
+    contextFiles.set(entry.id, join(directory, `${entry.id}.json`));
+    nativeEndpoints.set(entry.identity.sessionId, entry.agentId);
+    return entry;
+  };
+  const refresh = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, loadBinding, publishWorkerIndex,
+    reportError: error => assert.fail(error) });
+  const sessions = () => Object.keys(JSON.parse(readFileSync(index, 'utf8')).sessions).sort();
+  await refresh();
+  assert.equal(bindings.size, 2);
+  assert.deepEqual(sessions(), ['ses_healthy', 'ses_retiring']);
+
+  receivers.put('retired-binding:binding-retiring', { state: 'retired' });
+  await receiverHotLoad({ receivers, loadBinding, publishWorkerIndex })(entries[1]);
+  assert.deepEqual(sessions(), ['ses_healthy'], 'Hot-load index publication must not leak a retired session before refresh');
+  await refresh();
+  assert.deepEqual([...bindings.keys()], ['healthy']);
+  assert.deepEqual([...nativeEndpoints], [['ses_healthy', 'healthy']]);
+  assert.deepEqual(sessions(), ['ses_healthy']);
+  assert.equal(historicalBindings.has('binding-retiring'), true, 'Retirement does not erase historical binding evidence');
+  await refresh();
+  assert.equal(bindings.has('retiring'), false, 'An unchanged retired designation cannot restore a binding');
+});
+
+test('retiring an old endpoint frees it while the same agent keeps its replacement endpoint', async t => {
+  const { directory } = configFor(t), index = join(directory, 'worker-index.json');
+  const journal = journalFor(t, join(directory, 'node.sqlite')), receivers = new NativeReceivers(journal);
+  const bindings = new Map(), historicalBindings = new Map(), contextFiles = new Map(), nativeEndpoints = new Map();
+  const original = { id: 'binding-a1', agentId: 'agent-a', receiverGeneration: 1, nativeEndpoint: 'ep-old', identity: { sessionId: 'ses_old' } };
+  const replacement = { id: 'binding-a2', agentId: 'agent-a', receiverGeneration: 2, nativeEndpoint: 'ep-new', identity: { sessionId: 'ses_new' } };
+  receivers.enrol({ directory, id: 'agent-a', name: 'Agent A', transport: 'socket' });
+  receivers.put(`native-binding:${original.id}`, original);
+  const designate = entry => {
+    receivers.put(`native-binding:${entry.id}`, entry);
+    receivers.put(`receiver:${entry.agentId}`, { bindingId: entry.id, state: 'active', generation: entry.receiverGeneration });
+  };
+  designate(replacement);
+  const publishWorkerIndex = receiverWorkerIndex({ path: index, nodeId: journal.nodeId, bindings, historicalBindings, contextFiles });
+  const loadBinding = async entry => {
+    const existingAgent = nativeEndpoints.get(entry.nativeEndpoint);
+    assert.ok(!existingAgent || existingAgent === entry.agentId, 'conversation_alias');
+    nativeEndpoints.set(entry.nativeEndpoint, entry.agentId);
+    historicalBindings.set(entry.id, entry);
+    contextFiles.set(entry.id, join(directory, `${entry.id}.json`));
+    return entry;
+  };
+  const refresh = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, loadBinding, publishWorkerIndex,
+    reportError: error => assert.fail(error) });
+  const sessions = () => JSON.parse(readFileSync(index, 'utf8')).sessions;
+  await refresh();
+  assert.equal(historicalBindings.size, 2);
+  assert.equal(bindings.get('agent-a')?.id, replacement.id);
+  assert.deepEqual([...nativeEndpoints], [['ep-old', 'agent-a'], ['ep-new', 'agent-a']]);
+
+  receivers.put(`retired-binding:${original.id}`, { state: 'retired' });
+  await refresh();
+  assert.equal(nativeEndpoints.has('ep-old'), false);
+  assert.equal(nativeEndpoints.get('ep-new'), 'agent-a');
+  assert.deepEqual(sessions(), { ses_new: contextFiles.get(replacement.id) });
+
+  receivers.enrol({ directory, id: 'agent-b', name: 'Agent B', transport: 'socket' });
+  const reusable = { ...original, id: 'binding-b1', agentId: 'agent-b' };
+  designate(reusable);
+  await refresh();
+  assert.equal(bindings.get('agent-b')?.id, reusable.id);
+  receivers.put('retired-binding:unrelated', { state: 'retired' });
+  await refresh();
+  assert.equal(nativeEndpoints.get('ep-old'), 'agent-b', 'A retained replacement protects the reused endpoint from later prunes');
+  assert.equal(nativeEndpoints.get('ep-new'), 'agent-a');
+  assert.deepEqual(sessions(), { ses_new: contextFiles.get(replacement.id), ses_old: contextFiles.get(reusable.id) });
 });
 
 test('failed replacement is fenced before loading and a separate attachment reaches the worker index', async t => {
@@ -328,6 +465,7 @@ test('failed replacement is fenced before loading and a separate attachment reac
       }
       historicalBindings.set(entry.id, entry);
       contextFiles.set(entry.id, join(directory, `context-${sessionId}.json`));
+      return entry;
     } });
   await refresh();
   assert.equal(bindings.get('agent')?.id, original.id);

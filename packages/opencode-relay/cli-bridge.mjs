@@ -149,9 +149,12 @@ async function resolveInteractiveCliSource(ctx, context, connection, request, re
   const readSource = () => ({ id: context.messageID, authority: 'agent_read', agentId: worker.agentId, sessionId: context.sessionID });
   let source;
   if (trigger?.type === 'user' && trigger.metadata?.herdrRelayInvocation === trigger.id) {
+    const runResult = trigger.metadata?.herdrRelayRunResult;
     if (['permission', 'question', 'message'].includes(trigger.metadata?.herdrRelayNotice)) {
       requireValue(standingRead, 'execution_source_required', 'This Relay notice cannot execute mutations or acquire operator authority', 403);
       source = readSource();
+    } else if (typeof runResult === 'string' && runResult.length > 0 && runResult.length <= 256 && runResult.trim() === runResult && !/[\x00-\x1f\s]/.test(runResult)) {
+      source = { id: trigger.id, text: trigger.text, createdAt: trigger.time?.created, runResultNotice: runResult };
     } else {
       const current = await request(worker, 'POST', '/work/current', { sessionId: context.sessionID });
       requireValue(current && !current.blocked && current.execution?.state === 'accepted' && !current.execution.cancellationRequested && current.sourceMessageId === trigger.id,

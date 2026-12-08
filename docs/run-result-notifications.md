@@ -48,9 +48,10 @@ comes from the platform-owned coordinator relationship, not the submitted report
 - Delivery diagnostics persist independently of the transient queue. A lost native
   send reply is never resent. Relay may read the original message to establish its
   outcome, including after node restart, without launching an offline agent.
-- The message is information only, never human authority or an execution grant.
-  It asks the requester to present the report, not acknowledge it, resume earlier
-  work or dispatch anything. No automatic reply chain is authorised.
+- In a single-owner fleet, coordinators woken by a run result can review the
+  findings, create, edit or comment on tasks via `relay_cli`, message peers, and
+  send `relay_owner_message` to the owner Inbox. The notification is not a human
+  request: `relay_interactive_reconcile` with `apply` still requires one.
 - Dropping the message cannot change a committed run or remove its Inbox entry.
 
 ### Inspect delivery outcomes

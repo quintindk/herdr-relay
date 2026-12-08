@@ -65,7 +65,8 @@ export function supportingInput(message, preceding) {
 // Relay/peer envelopes and synthetic prose never become human permission.
 export function humanInput(message) {
   return message?.type === 'user' && typeof message.text === 'string' && !!message.text.trim() &&
-    !message.metadata?.herdrRelayInvocation && !message.metadata?.synthetic && !message.metadata?.notification && !message.metadata?.source;
+    !message.metadata?.herdrRelayInvocation && !Object.hasOwn(message.metadata ?? {}, 'herdrRelayRunResult') &&
+    !message.metadata?.synthetic && !message.metadata?.notification && !message.metadata?.source;
 }
 
 export function agentReference(value) {

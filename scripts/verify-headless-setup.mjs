@@ -43,6 +43,7 @@ mkdirSync(workspace); mkdirSync(state); mkdirSync(join(workspace, '.opencode/ski
 writeFileSync(join(workspace, '.opencode/skills/approved-job/SKILL.md'), 'Inspect the approved fixture only. Submit a native result.');
 let reads = 0, writes = 0, runtime, backend, daemon, log = '', shellDeniedHidden = false, grantProposal, contractProposal, contractPreviewHash, revisedContextSeen = false;
 let runResultMessages = 0;
+const runResultReview = { key: 'cron-result-review', subject: 'Scheduled run reviewed', body: 'The scheduled run completed and its result was recorded.' };
 const modelAuthHeaders = [];
 let requestsBeforeConnectionChange = 0;
 const responseOwners = new Map();
@@ -109,14 +110,13 @@ const model = createServer(async (req, res) => {
     const called = input.messages.slice(last + 1).filter(message => message.role === 'tool').length;
     if (called === 0) runResultMessages++;
     assert.match(JSON.stringify(input.messages[last]?.content), /Native capability and result submission verified/);
-    // Deliberately adversarial fixture: the notification must not authorise a
-    // coordinator reply, even though its normal interactive tools are present.
-    const reply = called === 0 && input.tools?.find(tool => tool.function.name.endsWith('relay_message_send'));
-    const args = { key: 'must-not-send', recipientAgentId: grantProposal.requesterAgentId, body: 'Unauthorised automatic acknowledgement' };
-    if (responsesMode) return sendResponses(req, res, reply?.function.name, args, 'RUN_RESULT_VISIBLE: The recorded cron result is available. This is not a new task.');
+    const reply = called === 0 && input.tools?.find(tool => tool.function.name.endsWith('relay_owner_message'));
+    if (called === 0) assert.ok(reply, 'The woken coordinator can post a review to the owner Inbox');
+    const args = runResultReview;
+    if (responsesMode) return sendResponses(req, res, reply?.function.name, args, 'RUN_RESULT_VISIBLE: The recorded cron result was reviewed.');
     const delta = reply ? { role: 'assistant', tool_calls: [{ index: 0, id: 'notice-reply', type: 'function', function: {
       name: reply.function.name, arguments: JSON.stringify(args),
-    } }] } : { role: 'assistant', content: 'RUN_RESULT_VISIBLE: The recorded cron result is available. This is not a new task.' };
+    } }] } : { role: 'assistant', content: 'RUN_RESULT_VISIBLE: The recorded cron result was reviewed.' };
     const base = { id: 'notice-model', created: 1, model: 'fixture', object: 'chat.completion.chunk' };
     res.setHeader('content-type', 'text/event-stream');
     res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
@@ -369,17 +369,27 @@ try {
     if (notificationMode) {
       const notice = (await owner('GET', '/v1/notifications')).items.find(item => item.kind === 'run_result' && item.occurrenceId === occurrence.id);
       assert.ok(notice); assert.equal(notice.summary, occurrence.summary); assert.equal(notice.requesterAgentId, coordinator.agentId);
-       await wait('online requester receives recorded cron report', async () => JSON.stringify(await client.session.context({ sessionID: session.id })).includes('RUN_RESULT_VISIBLE'));
-       const delivery = await wait('requester delivery has its correlated native terminal outcome', async () => {
-         const report = await owner('GET', `/v1/occurrences/${occurrence.id}`);
-         return report.requesterDelivery?.state === 'delivered' && report.requesterDelivery;
-       });
-       assert.equal(delivery.recipient.conversationId, session.id);
-       assert.equal(delivery.nativeOutcome, 'succeeded'); assert.ok(delivery.nativeTerminalId);
-       assert.equal(delivery.replayAllowed, false);
+      await wait('online requester receives recorded cron report', async () => JSON.stringify(await client.session.context({ sessionID: session.id })).includes('RUN_RESULT_VISIBLE'));
+      const delivery = await wait('requester delivery has its correlated native terminal outcome', async () => {
+        const report = await owner('GET', `/v1/occurrences/${occurrence.id}`);
+        return report.requesterDelivery?.state === 'delivered' && report.requesterDelivery;
+      });
+      assert.equal(delivery.recipient.conversationId, session.id);
+      assert.equal(delivery.nativeOutcome, 'succeeded'); assert.ok(delivery.nativeTerminalId);
+      assert.equal(delivery.replayAllowed, false);
       assert.equal(runResultMessages, 1);
-      assert.match(JSON.stringify(await client.session.context({ sessionID: session.id })), /Run result notifications authorise display and reads only/);
-      assert.equal((await owner('GET', '/v1/snapshot')).collections.message.length, 0, 'No automatic reply or durable message queue');
+      const transcript = await client.session.context({ sessionID: session.id });
+      const reviewTool = transcript.filter(message => message.type === 'assistant').flatMap(message => message.content)
+        .find(part => part.type === 'tool' && part.name === 'relay_owner_message');
+      assert.equal(reviewTool?.state.status, 'completed');
+      assert.notEqual(reviewTool.state.metadata?.isError, true);
+      assert.doesNotMatch(JSON.stringify(reviewTool.state), /run_result_information_only/);
+      const { items: reviews } = await owner('GET', '/v1/owner_messages');
+      assert.equal(reviews.length, 1);
+      assert.equal(reviews[0].subject, runResultReview.subject);
+      assert.equal(reviews[0].body, runResultReview.body);
+      assert.equal(reviews[0].sender.agentId, coordinator.agentId);
+      assert.equal(reviews[0].sender.conversationId, session.id);
       assert.equal((await owner('GET', '/v1/notifications')).items.length, 1, 'No readiness notification');
     }
     await command('pause-after-cron', 'schedule.pause', { id: result.scheduleId, expectedRevision: 1 });
