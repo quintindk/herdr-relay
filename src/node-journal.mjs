@@ -22,6 +22,18 @@ export const reservesBinding = work => {
     !['completed', 'cancelled', 'rejected', 'failed', 'in_review'].includes(execution.state) &&
     (execution.state === 'accepted' || ['intent', 'observing', 'uncertain', 'conflict', 'admitted', 'native_finished'].includes(state));
 };
+export const DEFAULT_NOTICE_OBSERVATION_TIMEOUT_MS = 60_000;
+export function noticeObservationTimedOut(notice, snapshot, observation, { nowMs = Date.now(), observationTimeoutMs = DEFAULT_NOTICE_OBSERVATION_TIMEOUT_MS } = {}) {
+  const startedAt = Date.parse(notice?.invocation?.createdAt ?? '');
+  return observation?.state === 'uncertain' && snapshot?.idle === true && !snapshot.inbox?.length &&
+    Number.isFinite(startedAt) && nowMs - startedAt >= observationTimeoutMs;
+}
+export function hasActiveNoticeForBinding(journal, bindingId, excludeId = null) {
+  const rows = excludeId === null
+    ? journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain')").all()
+    : journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain') AND id<>?").all(excludeId);
+  return rows.some(row => JSON.parse(row.data).bindingId === bindingId);
+}
 export const commandWorkId = command => command.payload?.executionId ?? command.payload?.parentExecutionId ??
   (command.action === 'schedule.ask' ? command.payload?.occurrenceId :
     command.action.startsWith('execution.') || ['schedule.publish', 'schedule.fail'].includes(command.action) ? command.payload?.id : undefined);

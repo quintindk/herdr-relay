@@ -1,16 +1,22 @@
-import { digest, now } from './protocol.mjs';
+import { digest } from './protocol.mjs';
 import { deliverAgentMessage } from './node-messages.mjs';
-import { reservesBinding } from './node-journal.mjs';
+import { DEFAULT_NOTICE_OBSERVATION_TIMEOUT_MS, hasActiveNoticeForBinding, noticeObservationTimedOut, reservesBinding } from './node-journal.mjs';
 import { deferSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
 
 // Addressed questions are normal bounded agent turns, never human authority.
-// Notifications release only on correlated native completion. No resend on loss.
-export async function tickAgentNotices(journal, api, resolveBinding) {
+// Keep observing the original native intent until completion, conflict or expiry. Never resend.
+export async function tickAgentNotices(journal, api, resolveBinding, { observationTimeoutMs = DEFAULT_NOTICE_OBSERVATION_TIMEOUT_MS, clock = Date.now } = {}) {
+  const active = [], pending = [];
   for (const row of journal.db.prepare("SELECT data FROM notices WHERE state IN ('pending','observing','uncertain') ORDER BY rowid").all()) {
+    const notice = JSON.parse(row.data);
+    (notice.state === 'pending' ? pending : active).push(notice);
+  }
+  // Release existing reservations before admitting queued notices, regardless of insertion order.
+  for (const initial of [...active, ...pending]) {
     try {
-    let notice = JSON.parse(row.data);
+    let notice = initial;
     if (snapshotBackedOff(journal, `notice:${notice.id}`, Date.now())) continue;
-    if (notice.kind === 'message') { await deliverAgentMessage(journal, api, resolveBinding, notice); continue; }
+    if (notice.kind === 'message') { await deliverAgentMessage(journal, api, resolveBinding, notice, { observationTimeoutMs, clock }); continue; }
     if (notice.kind === 'run_result') continue;
     const binding = await resolveBinding(notice.agentId, notice.bindingId ? notice : undefined);
     if (!binding) continue;
@@ -36,9 +42,7 @@ export async function tickAgentNotices(journal, api, resolveBinding) {
         }
       }
       if (journal.openWorkForBinding(binding.id).some(reservesBinding)) continue;
-      const another = journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict') AND id<>?").all(notice.id)
-        .some(item => JSON.parse(item.data).bindingId === binding.id);
-      if (another) continue;
+      if (hasActiveNoticeForBinding(journal, binding.id, notice.id)) continue;
       const snapshot = await binding.native.snapshot();
       if (!snapshot.idle || snapshot.inbox?.length) continue;
       const body = notice.kind === 'execution_outcome'
@@ -52,7 +56,7 @@ export async function tickAgentNotices(journal, api, resolveBinding) {
               : `Relay question ${question.id} (rev ${question.revision}, task ${question.taskId}):\n${question.prompt}\nUse relay_questions, relay_agent_answer, or relay_agent_forward.\n`;
       const invocation = { messageId: `msg_${digest(['notice', notice.id])}`, priorMessageIds: snapshot.messages.map(message => message.id),
         ...(notice.kind === 'run_result' ? { runResultNotice: notice.occurrenceId } : {}),
-        ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: now(), noticeKind: notice.kind ?? 'question',
+        ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: new Date(clock()).toISOString(), noticeKind: notice.kind ?? 'question',
         prompt: body + (binding.agentInstructions?.() ?? '') };
       journal.transaction(() => {
         journal.assertReceiver(binding);
@@ -62,11 +66,18 @@ export async function tickAgentNotices(journal, api, resolveBinding) {
       catch (error) { save({ state: 'uncertain', error: error.code ?? 'native_delivery_uncertain' }); continue; }
     }
     if (notice.bindingId !== binding.id) continue;
-    const observation = binding.observe(await binding.native.snapshot(), notice.invocation);
-    save({ observation, state: observation.state === 'finished' ? 'settled' : observation.state === 'conflict' ? 'conflict' : notice.state });
+    const snapshot = await binding.native.snapshot();
+    const observation = binding.observe(snapshot, notice.invocation);
+    if (noticeObservationTimedOut(notice, snapshot, observation, { nowMs: clock(), observationTimeoutMs })) {
+      save({ observation, state: 'expired', error: 'native_observation_timeout' }); continue;
+    }
+    if (observation.state === 'finished') save({ observation, state: 'settled', error: null });
+    else if (observation.state === 'conflict') save({ observation, state: 'conflict' });
+    else if (observation.state === 'observed') save({ observation, state: 'observing', error: null });
+    else save({ observation });
     } catch (error) {
       if (!['native_identity_mismatch', 'receiver_replaced', snapshotIncomplete].includes(error.code)) throw error;
-      const id = JSON.parse(row.data).id;
+      const { id } = initial;
       const notice = JSON.parse(journal.db.prepare('SELECT data FROM notices WHERE id=?').get(id).data);
       const state = error.code === snapshotIncomplete && notice.invocation ? 'conflict' : notice.state;
       if (error.code === snapshotIncomplete && !notice.invocation) deferSnapshot(journal, `notice:${id}`, Date.now());

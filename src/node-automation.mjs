@@ -1,8 +1,12 @@
 import { digest, now } from './protocol.mjs';
 import { installLocalSchedule, tickLocalSchedules } from './node-schedules.mjs';
 import { reconcileObservationConflict } from './native-observation-recovery.mjs';
-import { abandonedWork, hasBackendExecution, reservesBinding } from './node-journal.mjs';
+import { abandonedWork, hasActiveNoticeForBinding, hasBackendExecution, reservesBinding } from './node-journal.mjs';
 import { deferSnapshot, saveIncompleteSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
+
+export const DEFAULT_OCCURRENCE_CONFLICT_TIMEOUT_MS = 10 * 60 * 1000;
+export const DEFAULT_OCCURRENCE_OBSERVATION_TIMEOUT_MS = 60_000;
+const terminalExecutions = new Set(['completed', 'cancelled', 'failed', 'rejected']);
 
 export function reconcileScheduleDefinitions(journal, clock = Date.now()) {
   for (const row of journal.db.prepare("SELECT key,value FROM settings WHERE key LIKE 'schedule-pending:%'").all()) {
@@ -43,11 +47,54 @@ export function reconcileScheduleDefinitions(journal, clock = Date.now()) {
   }
 }
 
-// Installed automation executes without backend access. The optional client is
-// used only for answered asynchronous clarification continuation.
-export async function tickAutomation(journal, resolveBinding, clock = Date.now(), api) {
+async function reconcileRefusedFailures(journal, api) {
+  for (const row of journal.db.prepare("SELECT data FROM outbox WHERE state='conflict'").all()) {
+    const item = JSON.parse(row.data);
+    if (item.error !== 'occurrence_ineligible' || item.command?.action !== 'schedule.fail') continue;
+    const id = item.command.payload?.id;
+    const work = id ? journal.work(id) : null;
+    if (!work || abandonedWork(work) || !hasBackendExecution(work.execution)) continue;
+    let execution = work.execution;
+    if (api) {
+      try { execution = await api('GET', `/v1/executions/${encodeURIComponent(id)}`); }
+      catch { continue; }
+    }
+    if (execution?.id !== id || execution.runId !== work.execution.runId) continue;
+    const cancel = execution.state === 'accepted' && execution.cancellationRequested;
+    if (!cancel && !terminalExecutions.has(execution.state)) continue;
+    journal.transaction(() => {
+      const current = journal.receipt(item.command.key);
+      const currentWork = journal.work(id);
+      if (current?.state !== 'conflict' || current.error !== 'occurrence_ineligible' || !currentWork || abandonedWork(currentWork) ||
+        currentWork.execution.runId !== execution.runId || currentWork.execution.revision > execution.revision) return;
+      journal.db.prepare('UPDATE outbox SET state=?,data=? WHERE key=?').run('superseded', JSON.stringify({ ...current,
+        state: 'superseded', outcome: 'refused', applied: false, effectsUncertain: false,
+        reconciliation: cancel ? 'cancelled_before_failure_publication' : 'already_terminal_before_failure_publication',
+      }), item.command.key);
+      const occRow = journal.db.prepare('SELECT data FROM occurrences WHERE id=?').get(id);
+      if (occRow) {
+        const occ = JSON.parse(occRow.data);
+        const state = cancel || execution.state === 'cancelled' ? 'cancelled' : execution.state === 'completed' ? 'completed' : 'failed';
+        journal.db.prepare('UPDATE occurrences SET state=?,data=? WHERE id=?').run(state, JSON.stringify({ ...occ, state }), id);
+      }
+      journal.save({ ...currentWork, execution, state: 'settled', ...(cancel ? { error: 'cancelled' } : {}) });
+      if (cancel) journal.queue({ key: `settle:${digest([execution.id, execution.runId])}`, action: 'execution.settle', payload: {
+        id: execution.id, expectedRevision: execution.revision, outcome: 'cancelled',
+        evidence: `Scheduled occurrence cancelled before failure publication, run ${execution.runId}`,
+      } });
+    });
+  }
+}
+
+// Local schedules can run offline. Materialised executions use the optional
+// backend client to admit, continue and reconcile their work.
+export async function tickAutomation(journal, resolveBinding, clock = Date.now(), api, {
+  conflictTimeoutMs = DEFAULT_OCCURRENCE_CONFLICT_TIMEOUT_MS,
+  observationTimeoutMs = DEFAULT_OCCURRENCE_OBSERVATION_TIMEOUT_MS,
+} = {}) {
   reconcileScheduleDefinitions(journal, clock);
   tickLocalSchedules(journal, clock);
+  await reconcileRefusedFailures(journal, api);
   for (const row of journal.db.prepare("SELECT data FROM occurrences WHERE state IN ('pending','admitted','uncertain','waiting_question') ORDER BY id").all()) {
     let snapshotScope;
     try {
@@ -99,33 +146,123 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       journal.save({ ...work, observation, state: 'settled' });
       saveOccurrence('cancelled', { observation, cancellationPublicationPending: work.execution.state !== 'cancelled' });
     });
+    const settleFailedOccurrence = (reason, { observation, failure, evidence }) => journal.transaction(() => {
+      journal.queue({ key: `occurrence-failed:${occurrence.id}:${work.execution.runId}`, action: 'schedule.fail', payload: {
+        id: occurrence.id, scheduleId: occurrence.scheduleId, definitionRevision: occurrence.definition.revision,
+        intendedAt: occurrence.intendedAt, reason, ...(failure ? { failure } : {}), evidence,
+      } });
+      saveOccurrence('failed', { observation, reason });
+      journal.archive({ ...work, observation });
+      journal.save({ ...work, observation, state: 'settled', error: reason,
+        ...(!hasBackendExecution(work.execution) && { execution: { ...work.execution, state: 'failed' } }) });
+    });
+    const settleTimedOutOccurrence = async (kind, code, observation, message) => {
+      const { id, runId } = work.execution;
+      let fresh;
+      if (api && hasBackendExecution(work.execution)) {
+        try { fresh = await api('GET', `/v1/executions/${encodeURIComponent(id)}`); }
+        catch { /* Use the last projected execution if the backend is unavailable. */ }
+      }
+      journal.transaction(() => {
+        work = journal.work(work.id);
+        if (!work || abandonedWork(work) || work.execution.runId !== runId) return;
+        if (fresh?.id === id && fresh.runId === runId && fresh.revision >= (work.execution.revision ?? 0)) {
+          work = { ...work, execution: fresh };
+        }
+        const { execution } = work;
+        const terminal = terminalExecutions.has(execution.state);
+        const cancel = !terminal && execution.cancellationRequested && hasBackendExecution(execution);
+        if (terminal || cancel) {
+          if (cancel) journal.queue({ key: `settle:${digest([execution.id, execution.runId])}`, action: 'execution.settle', payload: {
+            id: execution.id, expectedRevision: execution.revision, outcome: 'cancelled',
+            evidence: `Scheduled occurrence ${kind} (${code}) timed out after cancellation request, run ${execution.runId}`,
+          } });
+          const state = cancel || execution.state === 'cancelled' ? 'cancelled' : execution.state === 'completed' ? 'completed' : 'failed';
+          saveOccurrence(state, { observation, ...(cancel ? { cancellationPublicationPending: true } : {}) });
+          journal.archive({ ...work, observation });
+          journal.save({ ...work, observation, state: 'settled' });
+          return;
+        }
+        settleFailedOccurrence(code, { observation, failure: { stage: 'native', code, message },
+          evidence: `Scheduled occurrence ${kind} (${code}) timed out, run ${execution.runId}` });
+      });
+    };
+    const observationTimedOut = (snapshot, observation) => {
+      const startedAt = Date.parse(work.invocation?.createdAt ?? '');
+      return observation.state === 'uncertain' && snapshot?.idle && !snapshot.inbox?.length &&
+        Number.isFinite(startedAt) && clock - startedAt >= observationTimeoutMs;
+    };
+    const settleObservationTimeout = observation => settleTimedOutOccurrence('observation', 'native_observation_timeout', observation,
+      'Scheduled occurrence was not observed before timeout while idle.');
+    const saveConflict = extra => journal.save({ ...work, ...extra, state: 'conflict',
+      conflictAt: work.conflictAt ?? new Date(clock).toISOString() });
+    if (work?.state === 'conflict') {
+      const anchorMs = Date.parse(work.conflictAt ?? work.invocation?.createdAt ?? occurrence.intendedAt ?? '');
+      if (Number.isFinite(anchorMs) && clock - anchorMs >= conflictTimeoutMs) {
+        const rawCode = work.observation?.reason ?? work.error ?? 'occurrence_conflict_timeout';
+        const code = /^[a-z][a-z0-9_]{0,95}$/.test(rawCode) ? rawCode : 'occurrence_conflict_timeout';
+        await settleTimedOutOccurrence('conflict', code, work.observation, 'Scheduled occurrence conflicted and timed out without settling.');
+        continue;
+      }
+    }
+    // An owner can withdraw a scheduled execution without claiming its native
+    // turn ended. Keep the last observation and do not publish a second outcome.
+    if (work?.execution.state === 'cancelled') {
+      settleCancellation(work.observation ?? null); continue;
+    }
     if (work?.execution.cancellationRequested && !work.invocation) {
       settleCancellation(work.observation?.state === 'finished' ? work.observation : null); continue;
     }
-    if (work?.state === 'conflict' && work.error === snapshotIncomplete) continue;
-    if (!work?.execution.cancellationRequested && snapshotBackedOff(journal, `occurrence:${occurrence.id}`, clock, snapshotScope)) continue;
-    const binding = work ? await resolveBinding(work.execution.targetAgentId, work) : occurrence.definition.targetFolder ?
-      await resolveBinding.folder?.(occurrence.definition.targetFolder) : await resolveBinding(occurrence.definition.targetAgentId);
+    const snapshotKey = `occurrence:${occurrence.id}`;
+    const backedOff = () => snapshotBackedOff(journal, snapshotKey, clock, snapshotScope);
+    // Snapshot backoff suppresses native reads, never the conflict deadline.
+    const skipBinding = (work?.state === 'conflict' || !work?.execution.cancellationRequested) && backedOff();
+    const binding = skipBinding ? null : work ? await resolveBinding(work.execution.targetAgentId, work) :
+      occurrence.definition.targetFolder ? await resolveBinding.folder?.(occurrence.definition.targetFolder) :
+        await resolveBinding(occurrence.definition.targetAgentId);
+    if (binding) snapshotScope = binding.id;
+    const exactConversation = binding?.identity?.sessionId ?? binding?.conversationId ?? null;
+    let recoveredObservation;
+    if (work?.state === 'conflict') {
+      if (binding && !backedOff()) {
+        try {
+          if (work.error === snapshotIncomplete && work.invocation && work.bindingId === binding.id &&
+            work.nativeConversationId === exactConversation) {
+            const snapshot = await binding.native.snapshot({ sinceMessageId: work.invocation.messageId,
+              priorMessageIds: work.invocation.priorMessageIds });
+            const observation = binding.observe(snapshot, work.invocation);
+            work = journal.work(work.id);
+            if (abandonedWork(work)) continue;
+            if (['observed', 'finished'].includes(observation.state)) {
+              recoveredObservation = observation;
+              work = journal.save({ ...work, state: 'observing', observation, error: null });
+            }
+          } else {
+            work = await reconcileObservationConflict(journal, binding, work);
+          }
+        } catch (error) {
+          if (error.code !== snapshotIncomplete) throw error;
+          deferSnapshot(journal, snapshotKey, clock, snapshotScope);
+        }
+      }
+      if (abandonedWork(work) || work.state === 'conflict') continue;
+    }
+    if (skipBinding) continue;
     if (!binding) {
       if (!work) saveOccurrence('pending', { admission: { state: 'deferred', reason: 'target_unavailable_or_ambiguous' } });
       continue;
     }
-    snapshotScope = binding.id;
-    if (!work?.execution.cancellationRequested && snapshotBackedOff(journal, `occurrence:${occurrence.id}`, clock, snapshotScope)) continue;
-    const exactConversation = binding.identity?.sessionId ?? binding.conversationId ?? null;
+    if (!work?.execution.cancellationRequested && backedOff()) continue;
     if (!work && occurrence.definition.targetConversationId && occurrence.definition.targetConversationId !== exactConversation) {
       saveOccurrence('pending', { admission: { state: 'blocked', reason: 'target_conversation_replaced' } }); continue;
     }
-    if (work) work = await reconcileObservationConflict(journal, binding, work);
-    if (work?.state === 'conflict') continue;
     if (work?.bindingId && work.bindingId !== binding.id) {
-      journal.save({ ...work, state: 'conflict', error: 'binding_replaced' }); continue;
+      saveConflict({ error: 'binding_replaced' }); continue;
     }
     if (work?.nativeConversationId && work.nativeConversationId !== exactConversation) {
-      journal.save({ ...work, state: 'conflict', error: 'native_conversation_replaced' }); continue;
+      saveConflict({ error: 'native_conversation_replaced' }); continue;
     }
-    const capacityAvailable = () => !journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-      .some(item => JSON.parse(item.data).bindingId === binding.id) &&
+    const capacityAvailable = () => !hasActiveNoticeForBinding(journal, binding.id) &&
       !journal.openWorkForBinding(binding.id).some(other => other.id !== work?.id && reservesBinding(other));
     if (work?.execution.cancellationRequested) {
       // A backend cancellation request is not native settlement. Reuse durable
@@ -137,9 +274,13 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
           try { await binding.interrupt(); }
           catch (error) { work = journal.save({ ...work, interruption: { ...work.interruption, error: error.code ?? 'interrupt_uncertain' } }); }
         }
-        observation = binding.observe(await binding.native.snapshot(), work.invocation);
-        work = journal.save({ ...work, observation,
-          state: observation.state === 'conflict' ? 'conflict' : work.state });
+        const snapshot = await binding.native.snapshot({ sinceMessageId: work.invocation.messageId,
+          priorMessageIds: work.invocation.priorMessageIds });
+        observation = binding.observe(snapshot, work.invocation);
+        work = journal.work(work.id);
+        if (abandonedWork(work)) continue;
+        if (observationTimedOut(snapshot, observation)) { await settleObservationTimeout(observation); continue; }
+        work = observation.state === 'conflict' ? saveConflict({ observation }) : journal.save({ ...work, observation });
         if (observation.state !== 'finished') continue;
       }
       settleCancellation(observation);
@@ -167,7 +308,8 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       const question = await api('GET', `/v1/questions/${encodeURIComponent(execution.answerQuestionId)}`);
       journal.archive(work);
       work = journal.save({ ...work, execution, answer: question.answer, invocation: null, observation: null, interruption: null,
-        staged: null, state: 'pending', continuationCommandKey: null });
+        staged: null, state: 'pending', continuationCommandKey: null, conflictAt: null });
+      recoveredObservation = undefined;
       saveOccurrence('pending');
     }
     if (binding.headlessSetupId && (!work || work.admissionCommandKey && !work.invocation)) {
@@ -238,7 +380,7 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       const fresh = await api('GET', `/v1/executions/${encodeURIComponent(work.id)}`);
       if (fresh.runId !== work.execution.runId || fresh.bindingId !== binding.id || fresh.targetNodeId !== journal.nodeId ||
         fresh.targetAgentId !== work.execution.targetAgentId) {
-        journal.save({ ...work, state: 'conflict', error: 'execution_identity_changed' }); continue;
+        saveConflict({ error: 'execution_identity_changed' }); continue;
       }
       work = journal.save({ ...work, execution: fresh });
       if (fresh.state !== 'accepted' || fresh.cancellationRequested) continue;
@@ -294,27 +436,20 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       }
       work = journal.save({ ...journal.work(work.id), state: 'observing' });
     }
-    if (work.state === 'conflict') continue;
-    const observation = binding.observe(await binding.native.snapshot(), work.invocation);
+    const snapshot = recoveredObservation ? null : await binding.native.snapshot({ sinceMessageId: work.invocation.messageId,
+      priorMessageIds: work.invocation.priorMessageIds });
+    const observation = recoveredObservation ?? binding.observe(snapshot, work.invocation);
     work = journal.work(work.id);
     if (abandonedWork(work)) continue;
-    if (observation.state === 'conflict') { journal.save({ ...work, observation, state: 'conflict' }); continue; }
+    if (observation.state === 'conflict') { saveConflict({ observation }); continue; }
+    if (observationTimedOut(snapshot, observation)) { await settleObservationTimeout(observation); continue; }
     if (observation.state !== 'finished') continue;
     journal.save({ ...work, observation, state: 'native_finished' });
     // Only synthetic executions can change state before a backend event is
     // consumed. A queued result or failure does not release an accepted run.
     const backendExecution = hasBackendExecution(work.execution);
-    const fail = reason => journal.transaction(() => {
-      journal.queue({ key: `occurrence-failed:${occurrence.id}:${work.execution.runId}`, action: 'schedule.fail', payload: {
-        id: occurrence.id, scheduleId: occurrence.scheduleId, definitionRevision: occurrence.definition.revision,
-        intendedAt: occurrence.intendedAt, reason, ...(observation.failure ? { failure: observation.failure } : {}),
-        evidence: `Native terminal ${observation.messageId}, run ${work.execution.runId}, outcome ${observation.outcome}`,
-      } });
-      saveOccurrence('failed', { observation, reason });
-      journal.archive({ ...work, observation });
-      journal.save({ ...work, observation, state: 'settled', error: reason,
-        ...(!backendExecution && { execution: { ...work.execution, state: 'failed' } }) });
-    });
+    const fail = reason => settleFailedOccurrence(reason, { observation, failure: observation.failure,
+      evidence: `Native terminal ${observation.messageId}, run ${work.execution.runId}, outcome ${observation.outcome}` });
     if (observation.outcome !== 'succeeded') { fail(`native_${observation.outcome}`); continue; }
     if (work.staged?.kind === 'question') {
       journal.transaction(() => {
@@ -352,9 +487,9 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
           const occurrence = JSON.parse(journal.db.prepare('SELECT data FROM occurrences WHERE id=?').get(id).data);
           const work = journal.work(id);
           if (occurrence.state === 'administratively_abandoned' || abandonedWork(work)) return;
-          if (work?.invocation) saveIncompleteSnapshot(journal, work);
+          deferSnapshot(journal, `occurrence:${id}`, clock, snapshotScope);
+          if (work?.invocation) saveIncompleteSnapshot(journal, work, clock);
           else {
-            deferSnapshot(journal, `occurrence:${id}`, clock, snapshotScope);
             journal.db.prepare('UPDATE occurrences SET data=? WHERE id=?').run(JSON.stringify({ ...occurrence,
               admission: { ...occurrence.admission, state: 'blocked', reason: snapshotIncomplete } }), id);
           }

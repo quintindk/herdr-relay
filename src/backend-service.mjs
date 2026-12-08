@@ -12,7 +12,7 @@ import { releaseVersion, compatibility } from './release-info.mjs';
 import { resolveTaskIdentity } from './task-identity.mjs';
 import { issueGrantApprovalSession, nodeGrantPolicy } from './grants.mjs';
 import { interactiveRepairPreview } from './interactive-repair.mjs';
-import { agentDeletionPreview } from './agent-lifecycle.mjs';
+import { agentDeletionPreview, deleteStaleAgents } from './agent-lifecycle.mjs';
 import { runResultDeliveryView, runResultDeliveryViews } from './run-result-notifications.mjs';
 import { authoriseAttachmentRead, authoriseBlobUpload, validateAttachmentSize } from './task-attachments.mjs';
 import { decodeAttachmentReceiptKey, pipeAttachmentDownload } from './attachment-transport.mjs';
@@ -24,7 +24,8 @@ const equal = (a, b) => {
   return x.length > 0 && x.length === y.length && timingSafeEqual(x, y);
 };
 
-export async function startBackend({ database, userId = 'owner', port = 0, ingressKeys = [], maintenanceFile, blobDirectory }) {
+export async function startBackend({ database, userId = 'owner', port = 0, ingressKeys = [], maintenanceFile, blobDirectory,
+  ageOutIntervalMs = 5 * 60 * 1000 }) {
   const collect = telemetryEnabled();
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   const store = new BackendStore(database, { userId, blobDirectory });
@@ -56,7 +57,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
       let result;
       if (req.method === 'GET' && url.pathname === '/v1/info') result = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner,
         version: releaseVersion, compatibility, maintenance,
-        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true } };
+        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true } };
       else if (req.method === 'GET' && url.pathname === '/v1/identity') result = { type: actor.type, id: actor.id,
         credentialId: actor.credentialId, scope: actor.scope ?? null, instanceId: store.instance };
       else if (req.method === 'GET' && /^\/v1\/agents\/[^/]+\/delete-preview$/.test(url.pathname)) {
@@ -251,8 +252,17 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
   } catch (error) { store.close(); throw error; }
+  const ageOutTimer = ageOutIntervalMs > 0 ? setInterval(() => {
+    try {
+      if (!maintenanceFile || !existsSync(maintenanceFile)) deleteStaleAgents(store, { type: 'user', id: store.owner });
+    } catch (error) {
+      logTelemetry('error', 'backend.age_out_failed', { error });
+      console.error(JSON.stringify({ code: 'agent_age_out_failed' }));
+    }
+  }, ageOutIntervalMs).unref() : null;
   let closing;
   return { store, origin: `http://127.0.0.1:${server.address().port}`, close: () => closing ??= new Promise(resolve => {
+    clearInterval(ageOutTimer);
     // Maintenance has already fenced new writes. A partial request or stalled
     // client must not keep shutdown open until systemd kills the backend.
     const deadline = setTimeout(() => server.closeAllConnections(), 1000); deadline.unref();

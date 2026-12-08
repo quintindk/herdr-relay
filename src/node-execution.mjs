@@ -1,7 +1,7 @@
 import { digest, now, requireValue } from './protocol.mjs';
 import { reconcileObservationConflict } from './native-observation-recovery.mjs';
 import { reconcileInteractiveWork, installInteractionPublicationGuard } from './native-interaction.mjs';
-import { abandonedWork, reservesBinding } from './node-journal.mjs';
+import { abandonedWork, hasActiveNoticeForBinding, reservesBinding } from './node-journal.mjs';
 import { childTerminal, peerExecutions } from './collaboration.mjs';
 import { withSpan } from './telemetry.mjs';
 import { deferSnapshot, saveIncompleteSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
@@ -156,7 +156,8 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
       if (journal.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state IN ('pending','conflict')").get().n >= journal.maxPending) return;
       if (work.invocation && work.attempt !== attempt && work.state !== 'settled_waiting') {
         if (work.state === 'conflict') return;
-        const observation = binding.observe(await binding.native.snapshot(), work.invocation);
+        const observation = binding.observe(await binding.native.snapshot({ sinceMessageId: work.invocation.messageId,
+          priorMessageIds: work.invocation.priorMessageIds }), work.invocation);
         journal.save({ ...work, observation, state: observation.state === 'finished' && observation.outcome === 'succeeded' ? 'settled_waiting' :
           observation.state === 'conflict' || observation.state === 'finished' ? 'conflict' : work.state });
         return;
@@ -167,8 +168,7 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
         return;
       }
       const snapshot = await binding.native.snapshot();
-      if (journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-        .some(row => JSON.parse(row.data).bindingId === binding.id)) return;
+      if (hasActiveNoticeForBinding(journal, binding.id)) return;
       // A backend-accepted run holds the exclusive reservation even
       // without a prompt. /work/current and reconcileInteractiveWork require
       // one owner. Keep siblings gated until that run settles or is cancelled.
@@ -234,7 +234,8 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
     }
     work = await reconcileInteractiveWork(journal, binding, work);
     const observation = work.interaction ? work.observation : ['native_finished', 'settled_waiting'].includes(work.state) && work.observation?.state === 'finished' ?
-      work.observation : binding.observe(await binding.native.snapshot(), work.invocation);
+      work.observation : binding.observe(await binding.native.snapshot({ sinceMessageId: work.invocation.messageId,
+        priorMessageIds: work.invocation.priorMessageIds }), work.invocation);
     if (observation.state !== 'finished') {
       journal.save({ ...journal.work(work.id), observation, state: observation.state === 'conflict' ? 'conflict' : work.state });
       return;

@@ -47,9 +47,9 @@ removing anything or resuming service after an interrupted cutover.
 
 ## Changed OpenCode project identity
 
-`native_project_identity_changed` means the same OpenCode conversation, directory
-and creation time now report a different project ID from Relay's pinned binding.
-Interactive preparation stops before enqueue and returns explicit recovery steps:
+Current nodes accept `projectID` changes when the OpenCode session ID, directory
+and creation time still match. Older nodes can return
+`native_project_identity_changed` and stop interactive preparation before enqueue:
 
 1. Ask the human to run `/relay-attach` in the **existing initiating chat** and
    confirm the **same Relay enrolment**. Do not enrol a duplicate agent.

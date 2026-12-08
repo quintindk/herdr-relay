@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { supportingInput, humanInput, agentReference, agentSelectionInput, modelReference, modelSelectionInput } from './native-input.mjs';
-import { digest, requireValue } from '../../src/protocol.mjs';
+import { digest, normaliseIsoTimestamp, requireValue } from '../../src/protocol.mjs';
 import { SPAN_KIND, withSpan } from '../../src/telemetry.mjs';
 
 function check(condition, code) {
@@ -33,8 +33,6 @@ export class NativeOpenCodeV2 {
         session.location?.directory === this.identity.directory && session.time?.created === this.identity.createdAt &&
         !session.time.archived && !session.revert, 'native_identity_mismatch',
         '[native_identity_mismatch] The saved OpenCode conversation identity no longer matches. Stop and ask the human or coordinator to inspect the exact chat, workspace and pinned binding. Do not automatically reattach, replace the agent or replay work.', 409);
-      requireValue(session.projectID === this.identity.projectId, 'native_project_identity_changed',
-        '[native_project_identity_changed] OpenCode reports a different project ID for the same conversation, workspace and creation time. The saved binding is no longer verified. Ask the human or coordinator to inspect and refresh that binding explicitly. Do not adopt the new project ID or replay work automatically.', 409);
       if (span.isRecording()) span.setAttribute('session.id', session.id);
       return session;
     });
@@ -51,34 +49,81 @@ export class NativeOpenCodeV2 {
     });
   }
 
-  snapshot() {
+  presence() {
+    return withSpan('opencode.session_availability', { kind: SPAN_KIND.CLIENT }, async () => {
+      const session = await this.verify();
+      const active = await this.client.session.active();
+      check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
+      return { availability: Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available',
+        updatedAt: normaliseIsoTimestamp(session?.time?.updated), idleAt: normaliseIsoTimestamp(session?.time?.idle) };
+    });
+  }
+
+  snapshot({ sinceMessageId, priorMessageIds, tailLimit = 200 } = {}) {
     return withSpan('opencode.session_snapshot', { kind: SPAN_KIND.CLIENT }, async span => {
       await this.verify();
-      const messages = [];
-      const cursors = new Set();
-      const ids = new Set();
-      let cursor;
-      do {
+      let pageCount = 0;
+      const listPage = async (order, cursor, cursors) => {
         const page = await this.client.message.list({ sessionID: this.identity.sessionId,
-          ...(cursor ? { cursor } : { order: 'asc', limit: 100 }) });
+          ...(cursor ? { cursor } : { order, limit: 100 }) });
         check(page && Array.isArray(page.data) && page.cursor, 'invalid_native_response');
-        for (const message of page.data) {
-          check(message && typeof message.id === 'string' && !ids.has(message.id), 'invalid_native_response');
-          ids.add(message.id);
-        }
-        messages.push(...page.data);
-        cursor = page.cursor.next;
-        check(!cursor || typeof cursor === 'string' && !cursors.has(cursor), 'invalid_native_cursor');
-        if (cursor) cursors.add(cursor);
-        check(messages.length <= 10000, 'native_snapshot_incomplete');
-      } while (cursor);
-      if (span.isRecording()) span.setAttributes({ page_count: cursors.size + 1, item_count: messages.length });
+        const next = page.cursor.next;
+        check(!next || typeof next === 'string' && !cursors.has(next), 'invalid_native_cursor');
+        if (next) cursors.add(next);
+        pageCount++;
+        return { data: page.data, next };
+      };
+      const listTail = async (targetId, priorIds, maxMessages) => {
+        const collected = [], ids = new Set(), cursors = new Set();
+        const priorSet = Array.isArray(priorIds) ? new Set(priorIds) : null;
+        let cursor, anchorIndex = -1, overlapsPrior = false;
+        do {
+          const page = await listPage('desc', cursor, cursors);
+          for (const message of page.data) {
+            check(message && typeof message.id === 'string' && !ids.has(message.id), 'invalid_native_response');
+            ids.add(message.id);
+            if (targetId && message.id === targetId) anchorIndex = collected.length;
+            else if (anchorIndex >= 0 && priorSet?.has(message.id)) overlapsPrior = true;
+            collected.push(message);
+          }
+          cursor = page.next;
+          check(collected.length <= 10000, 'native_snapshot_incomplete');
+          // Descending pages must overlap the pre-send snapshot on the older
+          // side of the prompt, or a foreign input could hide across the cursor.
+          if (targetId && anchorIndex >= 0 && (priorSet === null || overlapsPrior)) break;
+          if (!targetId && collected.length >= maxMessages) break;
+        } while (cursor);
+        if (!targetId) collected.splice(maxMessages);
+        return { messages: collected.reverse(), truncated: Boolean(cursor) };
+      };
+      let messages = [], truncated = false;
+      if (sinceMessageId) {
+        ({ messages, truncated } = await listTail(sinceMessageId, priorMessageIds, 10000));
+      } else {
+        const cursors = new Set(), ids = new Set();
+        let cursor;
+        do {
+          const page = await listPage('asc', cursor, cursors);
+          for (const message of page.data) {
+            check(message && typeof message.id === 'string' && !ids.has(message.id), 'invalid_native_response');
+            ids.add(message.id);
+          }
+          messages.push(...page.data);
+          cursor = page.next;
+          if (messages.length > 10000) {
+            ({ messages } = await listTail(null, null, tailLimit));
+            truncated = true;
+            break;
+          }
+        } while (cursor);
+      }
+      if (span.isRecording()) span.setAttributes({ page_count: pageCount, item_count: messages.length });
       const [active, inbox] = await Promise.all([
         this.client.session.active(), this.client.session.inbox.list({ sessionID: this.identity.sessionId }),
       ]);
       check(active && typeof active === 'object' && !Array.isArray(active) && Array.isArray(inbox), 'invalid_native_response');
       const session = await this.verify();
-      return { messages, idle: !active[this.identity.sessionId], inbox,
+      return { messages, truncated: Boolean(truncated), idle: !active[this.identity.sessionId], inbox,
         ...(agentReference(session.agent) ? { agent: session.agent } : {}),
         ...(session.model ? { model: structuredClone(session.model) } : {}) };
     });

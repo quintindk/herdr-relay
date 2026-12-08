@@ -14,7 +14,8 @@ export async function reconcileInteractiveWork(journal, binding, work) {
   if (work.state === 'conflict' && (work.error === snapshotIncomplete || !work.invocation.interactive && !work.interactiveOwnership)) return work;
   if (journal.openWorkForBinding(work.bindingId).some(other => other.id !== work.id && other.execution.state === 'accepted'))
     return journal.save({ ...work, state: 'conflict', observation: { state: 'conflict', reason: 'ambiguous_execution_ownership' } });
-  const observation = observeV2(await binding.native.snapshot(), { ...work.invocation, interactive: true,
+  const observation = observeV2(await binding.native.snapshot({ sinceMessageId: work.invocation.messageId,
+    priorMessageIds: work.invocation.priorMessageIds }), { ...work.invocation, interactive: true,
     interactiveModelSelection: work.invocation.interactiveModelSelection === true || work.interactiveModelSelection === true,
     interactiveAgentSelection: work.invocation.interactiveAgentSelection !== false || work.interactiveAgentSelection === true });
   if (!observation.interaction) return journal.save({ ...journal.work(work.id), observation,
@@ -49,7 +50,8 @@ export async function previewInteractiveRecovery(journal, binding, work) {
     !work.execution.cancellationRequested, 'recovery_ineligible', 'Exact conflicted, uncancelled interactive assignment required');
   requireValue(!journal.openWorkForBinding(work.bindingId).some(other => other.id !== work.id && other.execution.state === 'accepted'),
     'recovery_ineligible', 'Multiple accepted assignments on this binding require separate disposition');
-  const observation = observeV2(await binding.native.snapshot(), { ...work.invocation, interactive: true,
+  const observation = observeV2(await binding.native.snapshot({ sinceMessageId: work.invocation.messageId,
+    priorMessageIds: work.invocation.priorMessageIds }), { ...work.invocation, interactive: true,
     interactiveModelSelection: true, interactiveAgentSelection: true });
   requireValue(observation.interaction && ['observed', 'finished'].includes(observation.state), 'recovery_ineligible', observation.modelChange
     ? 'Native model selection must be valid, match the current session and have a subsequent human acknowledgement. Inspect the exact model/input history before recovery.'
@@ -92,7 +94,8 @@ export function installInteractionPublicationGuard(journal, resolveBinding, api)
       if (work.invocation) saveIncompleteSnapshot(journal, work);
       return false;
     }
-    if (current.interaction?.revision === item.inputRevision && current.state !== 'conflict') return true;
+    if (current.interaction?.revision === item.inputRevision && current.state !== 'conflict' && ['observed', 'finished'].includes(current.observation?.state)) return true;
+    if (current.observation?.state === 'uncertain' && !item.attemptedAt) return false;
     if (item.attemptedAt) {
       if (api) {
         let proof;

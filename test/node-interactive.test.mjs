@@ -217,7 +217,7 @@ test('verified enrolled TUI driver registration supplies managed provisioning wi
   const server = createServer(connection => connection.on('data', data => {
     const request = JSON.parse(String(data));
     connection.end(`${JSON.stringify({ id: request.id, result: { snapshot: { protocol: 22,
-      agents: [{ agent: 'opencode', agent_session: { kind: 'id', value: session } }] } } })}\n`);
+      agents: [{ agent: 'opencode', agent_session: { kind: 'id', value: session } }], panes: [], tabs: [], workspaces: [] } } })}\n`);
   }));
   await new Promise(resolve => server.listen(socket, resolve));
   const worker = { agentId: 'local-driver', sessionId: 'ses_driver', bindingId: 'driver-binding', bindingRevision: 1, token: 'driver-token' };
@@ -230,6 +230,10 @@ test('verified enrolled TUI driver registration supplies managed provisioning wi
   assert.equal(f.receivers.list('interactive-driver').length, 0);
   session = worker.sessionId;
   assert.equal((await call(connection, 'POST', '/agent/interactive-driver', { herdrSocketPath: socket })).state, 'registered');
+  const { verifiedAt, ...driver } = f.receivers.get(`interactive-driver:${worker.agentId}`);
+  assert.ok(Number.isFinite(Date.parse(verifiedAt)));
+  assert.deepEqual(driver, { agentId: worker.agentId, bindingId: worker.bindingId, bindingRevision: worker.bindingRevision,
+    conversationId: worker.sessionId, herdrSocketPath: socket });
   assert.equal((await f.ready()).state, 'ready');
   assert.equal(f.receivers.get(`interactive-op:${f.request.id}`).driverSocket, socket);
 });
@@ -249,6 +253,41 @@ test('ambiguous discovered drivers wait until explicitly selected, then remain p
   f.config.herdr.socketPath = join(f.root, 'one.sock');
   assert.equal((await f.ready()).state, 'ready');
   assert.equal(f.receivers.get(`interactive-op:${f.request.id}`).driverSocket, join(f.root, 'two.sock'));
+});
+
+test('blocked managed preparation inspects its pinned driver without static configuration', async t => {
+  const f = fixture(t, { managed: true }); delete f.config.interactive;
+  const socket = join(f.root, 'pinned.sock');
+  const calls = [];
+  const server = createServer(connection => connection.on('data', data => {
+    const { id, method } = JSON.parse(String(data));
+    calls.push(method);
+    connection.end(`${JSON.stringify({ id, result: { snapshot: f.view } })}\n`);
+  }));
+  await new Promise(resolve => server.listen(socket, resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  f.config.herdr = { socketPath: socket };
+  for (let i = 0; i < 12 && !f.starts; i++) await f.tick();
+  assert.equal(f.starts, 1);
+  const key = `interactive-op:${f.request.id}`, op = f.receivers.get(key);
+  assert.equal(op.driverSocket, socket);
+  assert.equal(op.phase, 'opening');
+  delete f.config.herdr;
+  delete f.view.agents[0].interactive_ready;
+  f.view.agents[0].agent_status = 'idle';
+  const current = f.store.get('provision_request', f.request.id);
+  f.command(f.actors.destination, 'block-opening', 'interactive.progress', { id: current.id, expectedRevision: current.revision,
+    state: 'blocked', reason: 'Fixture interrupted launch observation' });
+  const blocked = f.store.get('provision_request', f.request.id);
+  f.receivers.put(`interactive-request:${blocked.id}`, blocked);
+  // Do not inject RPC: only the saved operation points to the actual socket.
+  await tickInteractive(f.journal, f.api, f.config, f.resolve, { native: f.native });
+  assert.deepEqual(calls, ['session.snapshot']);
+  const { checkpoint } = f.store.get('provision_request', blocked.id);
+  assert.equal(checkpoint.safe, true);
+  assert.deepEqual(checkpoint.unresolved, []);
+  assert.deepEqual(checkpoint.placement, op.placement);
+  assert.equal(checkpoint.phase, 'opening');
 });
 
 test('provisioned workspace naming failure does not undo or duplicate the active attachment', async t => {
@@ -413,6 +452,284 @@ test('ensure reuses an existing interactive receiver, while explicit replacement
   assert.equal(f.view.agents.length, 2); assert.equal(f.store.all('agent').filter(a => a.nodeId === 'destination').length, 1);
   assert.equal(f.receivers.resolve(original.agentId, { bindingId: original.receipt.bindingId }).identity.sessionId, original.receipt.conversationId);
 });
+
+for (const sameSession of [true, false]) test(`ensure with initial work ${sameSession ? 'reuses a refreshed binding to the same session' : 'blocks after attachment to a different session'}`, async t => {
+  const f = fixture(t), original = await f.ready();
+  const initialTask = { taskId: 'ensured-task', executionId: 'ensured-execution', instructions: 'Run the check.' };
+  const ensure = f.command(f.actors.source, 'ensure-task', 'interactive.request', { id: 'ensure-task', grantId: 'grant', nodeId: 'destination',
+    requesterAgentId: 'initiator', sourceConversationId: 'ses_source', sourceBindingRevision: 1, agentId: original.agentId, initialTask });
+  assert.equal(ensure.expectedBindingRevision, 1);
+  assert.equal(ensure.previousConversationId, original.receipt.conversationId);
+  const opKey = `interactive-op:${ensure.id}`;
+  for (let i = 0; i < 10 && f.receivers.get(opKey)?.phase !== 'attaching'; i++) await f.tick();
+  assert.equal(f.receivers.get(opKey).phase, 'attaching');
+
+  const prior = f.receivers.resolve(original.agentId);
+  const refresh = f.receivers.prepare({ agentId: original.agentId, identity: { ...prior.identity,
+    sessionId: sameSession ? prior.identity.sessionId : 'ses_other', projectId: 'refreshed-project' }, url: prior.url, authFile: prior.authFile,
+    expectedGeneration: ensure.expectedBindingRevision, key: 'confirmed-reattachment' });
+  const refreshed = f.command(f.owner, 'confirm-reattachment', 'agent.attach', refresh.command.payload);
+  f.receivers.confirm(refresh, refreshed);
+  assert.equal(refreshed.bindingRevision, 2);
+  assert.notEqual(refreshed.bindingId, original.receipt.bindingId);
+
+  for (let i = 0; i < 10 && !['ready', 'blocked'].includes(f.store.get('provision_request', ensure.id).state); i++) await f.tick();
+  const result = f.store.get('provision_request', ensure.id);
+  assert.equal(f.journal.receipt(`interactive:${ensure.id}:attach`), null);
+  assert.equal(f.receivers.get(`attachment:interactive-${digest(ensure.id)}`), null);
+  assert.deepEqual([f.workspaceCreates, f.starts, f.nativeCreates], [1, 1, 1]);
+  assert.equal(f.receivers.receiver(original.agentId).bindingId, refreshed.bindingId);
+  if (!sameSession) {
+    assert.equal(result.state, 'blocked');
+    assert.equal(result.reason, 'stale_binding');
+    assert.equal(result.dispatchedExecutionId, undefined);
+    assert.equal(f.store.all('task').length, 0);
+    assert.equal(f.store.all('execution').length, 0);
+    return;
+  }
+  assert.equal(result.state, 'ready');
+  assert.equal(result.receipt.conversationId, original.receipt.conversationId);
+  assert.equal(result.receipt.bindingId, refreshed.bindingId);
+  assert.equal(result.receipt.generation, 2);
+  assert.equal(result.receipt.reused, true);
+  assert.equal(f.receivers.get(`interactive-context:${refreshed.bindingId}`).requestId, ensure.id);
+  assert.equal(result.dispatchedExecutionId, initialTask.executionId);
+  assert.equal(f.store.get('execution', initialTask.executionId).targetAgentId, original.agentId);
+  await f.tick();
+  assert.equal(f.store.all('execution').length, 1);
+});
+
+for (const sameSession of [false, true]) test(`ensure with a stale local receiver ${sameSession ? 'waits for the newer same-session binding' : 'blocks a backend-only replacement without touching the old context'}`, async t => {
+  const f = fixture(t), original = await f.ready();
+  const contextKey = `interactive-context:${original.receipt.bindingId}`, context = { topic: 'Original topic' };
+  f.receivers.put(contextKey, context);
+  const priorReceiver = f.receivers.receiver(original.agentId);
+  assert.equal(priorReceiver.generation, 1);
+  const initialTask = { taskId: 'ensured-task', executionId: 'ensured-execution', instructions: 'Run the check.' };
+  const ensure = f.command(f.actors.source, 'ensure-task', 'interactive.request', { id: 'ensure-task', grantId: 'grant', nodeId: 'destination',
+    requesterAgentId: 'initiator', sourceConversationId: 'ses_source', sourceBindingRevision: 1, agentId: original.agentId,
+    topic: 'New topic', initialTask });
+  const opKey = `interactive-op:${ensure.id}`;
+  for (let i = 0; i < 10 && f.receivers.get(opKey)?.phase !== 'attaching'; i++) await f.tick();
+  assert.equal(f.receivers.get(opKey).phase, 'attaching');
+
+  const backend = f.command(f.owner, 'attach-backend-only', 'agent.attach', { id: original.agentId, expectedBindingRevision: 1,
+    bindingId: 'backend-binding', conversationId: sameSession ? original.receipt.conversationId : 'ses_other', directory: original.receipt.directory });
+  assert.equal(backend.bindingRevision, 2);
+  await f.tick();
+  const result = f.store.get('provision_request', ensure.id);
+  assert.equal(result.state, sameSession ? 'attaching' : 'blocked');
+  assert.equal(result.reason, sameSession ? undefined : 'stale_binding');
+  assert.equal(f.receivers.get(opKey).phase, result.state);
+  assert.deepEqual(f.receivers.get(contextKey), context);
+  assert.deepEqual(f.receivers.receiver(original.agentId), priorReceiver);
+  assert.equal(f.journal.receipt(`interactive:${ensure.id}:attach`), null);
+  assert.equal(f.receivers.get(`attachment:interactive-${digest(ensure.id)}`), null);
+  assert.equal(result.dispatchedExecutionId, undefined);
+  assert.equal(f.store.all('task').length, 0);
+  assert.equal(f.store.all('execution').length, 0);
+  if (!sameSession) return;
+
+  // The local attachment record catches up to the already-confirmed backend binding.
+  const priorBinding = f.receivers.resolve(original.agentId);
+  f.receivers.put(`native-binding:${backend.bindingId}`, { ...priorBinding, id: backend.bindingId, receiverGeneration: backend.bindingRevision });
+  f.receivers.put(`receiver:${original.agentId}`, { state: 'active', bindingId: backend.bindingId, generation: backend.bindingRevision });
+  await f.tick();
+  assert.equal(f.receivers.get(opKey).phase, 'verifying');
+  await f.tick();
+  const ready = f.store.get('provision_request', ensure.id);
+  assert.equal(ready.state, 'ready');
+  assert.equal(ready.receipt.bindingId, backend.bindingId);
+  assert.equal(ready.receipt.generation, 2);
+  assert.equal(ready.dispatchedExecutionId, initialTask.executionId);
+  assert.deepEqual(f.receivers.get(contextKey), context);
+  assert.equal(f.journal.receipt(`interactive:${ensure.id}:attach`), null);
+  assert.equal(f.store.all('execution').length, 1);
+});
+
+for (const timing of ['pending during opening', 'different session pending during opening', 'confirmed before verifying', 'confirmed during verification snapshot']) {
+  test(`ensure with initial work handles a refresh ${timing}`, async t => {
+    const f = fixture(t), original = await f.ready();
+    const sameSession = !timing.startsWith('different session'), duringOpening = timing.endsWith('opening');
+    const initialTask = { taskId: 'ensured-task', executionId: 'ensured-execution', instructions: 'Run the check.' };
+    const ensure = f.command(f.actors.source, 'ensure-task', 'interactive.request', { id: 'ensure-task', grantId: 'grant', nodeId: 'destination',
+      requesterAgentId: 'initiator', sourceConversationId: 'ses_source', sourceBindingRevision: 1, agentId: original.agentId,
+      topic: 'Follow-up topic', initialTask });
+    const op = () => f.receivers.get(`interactive-op:${ensure.id}`);
+    const request = () => f.store.get('provision_request', ensure.id);
+    const phase = duringOpening ? 'opening' : 'verifying';
+    for (let i = 0; i < 10 && op()?.phase !== phase; i++) await f.tick();
+    assert.equal(op().phase, phase);
+    const prior = f.receivers.resolve(original.agentId);
+    if (!duringOpening) {
+      assert.equal(op().bindingId, prior.id);
+      assert.equal(op().generation, 1);
+    }
+    const oldContext = f.receivers.get(`interactive-context:${prior.id}`);
+    const prepareRefresh = () => {
+      const refresh = f.receivers.prepare({ agentId: original.agentId, identity: { ...prior.identity,
+        sessionId: sameSession ? prior.identity.sessionId : 'ses_other', projectId: 'refreshed-project' }, url: prior.url, authFile: prior.authFile,
+        expectedGeneration: ensure.expectedBindingRevision, key: 'confirmed-reattachment' });
+      assert.equal(refresh.state, 'pending');
+      assert.equal(f.receivers.receiver(original.agentId).generation, 2);
+      return refresh;
+    };
+    const confirmRefresh = refresh => {
+      const confirmed = f.command(f.owner, 'confirm-reattachment', 'agent.attach', refresh.command.payload);
+      f.receivers.confirm(refresh, confirmed);
+      f.sessions.get(prior.identity.sessionId).projectID = refresh.binding.identity.projectId;
+      assert.equal(confirmed.bindingRevision, 2);
+      return confirmed;
+    };
+    let refreshed;
+    if (duringOpening) {
+      const pending = prepareRefresh();
+      const before = request();
+      await f.tick();
+      assert.deepEqual(f.receivers.get(`interactive-context:${prior.id}`), oldContext);
+      assert.equal(f.receivers.get(`interactive-context:${pending.binding.id}`), null);
+      assert.equal(f.store.all('task').length, 0);
+      assert.equal(f.store.all('execution').length, 0);
+      assert.equal(f.journal.receipt(`interactive:${ensure.id}:attach`), null);
+      if (!sameSession) {
+        assert.equal(request().state, 'blocked');
+        assert.equal(request().reason, 'stale_binding');
+        return;
+      }
+      assert.deepEqual(request(), before);
+      assert.equal(op().phase, 'opening');
+      refreshed = confirmRefresh(pending);
+    } else if (timing === 'confirmed before verifying') {
+      refreshed = confirmRefresh(prepareRefresh());
+    } else {
+      const resolve = f.resolve;
+      f.resolve = async agentId => {
+        const binding = await resolve(agentId), snapshot = binding.native.snapshot;
+        binding.native.snapshot = async () => {
+          assert.equal(binding.id, prior.id);
+          refreshed = confirmRefresh(prepareRefresh());
+          f.resolve = resolve;
+          return snapshot();
+        };
+        return binding;
+      };
+      await f.tick();
+      assert.ok(refreshed);
+      assert.equal(op().phase, 'verifying');
+      assert.equal(op().bindingId, prior.id);
+      assert.equal(request().dispatchedExecutionId, undefined);
+      assert.equal(f.store.all('execution').length, 0);
+    }
+
+    for (let i = 0; i < 10 && !['ready', 'blocked'].includes(request().state); i++) await f.tick();
+    const result = request();
+    assert.equal(result.state, 'ready');
+    assert.equal(result.receipt.conversationId, original.receipt.conversationId);
+    assert.equal(result.receipt.bindingId, refreshed.bindingId);
+    assert.equal(result.receipt.generation, 2);
+    assert.equal(f.receivers.get(`interactive-context:${refreshed.bindingId}`).topic, ensure.topic);
+    assert.deepEqual(f.receivers.get(`interactive-context:${prior.id}`), oldContext);
+    assert.equal(f.journal.receipt(`interactive:${ensure.id}:attach`), null);
+    assert.equal(result.dispatchedExecutionId, initialTask.executionId);
+    assert.equal(f.store.get('execution', initialTask.executionId).targetAgentId, original.agentId);
+    await f.tick();
+    assert.equal(f.store.all('execution').length, 1);
+  });
+}
+
+for (const timing of ['pending at ready GET', 'confirmed at ready GET', 'different session at ready GET', 'confirmed during ready POST', 'backend-only during ready POST']) {
+  test(`ready publication handles binding refresh ${timing}`, async t => {
+    const f = fixture(t), original = await f.ready();
+    const initialTask = { taskId: 'ensured-task', executionId: 'ensured-execution', instructions: 'Run the check.' };
+    const ensure = f.command(f.actors.source, 'ensure-task', 'interactive.request', { id: 'ensure-task', grantId: 'grant', nodeId: 'destination',
+      requesterAgentId: 'initiator', sourceConversationId: 'ses_source', sourceBindingRevision: 1, agentId: original.agentId, initialTask });
+    const op = () => f.receivers.get(`interactive-op:${ensure.id}`), request = () => f.store.get('provision_request', ensure.id);
+    for (let i = 0; i < 10 && op()?.phase !== 'verifying'; i++) await f.tick();
+    assert.equal(op().phase, 'verifying');
+    assert.equal(op().generation, 1);
+    const oldBinding = f.receivers.resolve(original.agentId), oldKey = `interactive:${ensure.id}:progress-ready-${request().revision}`;
+    const differentSession = timing.startsWith('different session'), backendOnly = timing.startsWith('backend-only');
+    const duringGet = timing.endsWith('GET'), pendingOnly = timing.startsWith('pending');
+    let refresh, refreshed, renamed = false, injected = false;
+    const prepareRefresh = () => f.receivers.prepare({ agentId: original.agentId, identity: { ...oldBinding.identity,
+      sessionId: differentSession ? 'ses_other' : oldBinding.identity.sessionId, projectId: 'refreshed-project' }, url: oldBinding.url,
+      authFile: oldBinding.authFile, expectedGeneration: 1, key: 'confirmed-reattachment' });
+    const confirmRefresh = () => {
+      const payload = backendOnly ? { id: original.agentId, expectedBindingRevision: 1, bindingId: 'backend-binding',
+        conversationId: original.receipt.conversationId, directory: original.receipt.directory } : refresh.command.payload;
+      refreshed = f.command(f.owner, 'confirm-reattachment', 'agent.attach', payload);
+      if (!backendOnly) f.receivers.confirm(refresh, refreshed);
+      assert.equal(refreshed.bindingRevision, 2);
+    };
+    const api = f.api, rpc = f.rpc, readyPosts = [];
+    f.rpc = async (method, input) => {
+      const result = await rpc(method, input);
+      if (method === 'workspace.rename') renamed = true;
+      return result;
+    };
+    f.api = async (method, path, body) => {
+      const readyGet = method === 'GET' && path === `/v1/provision_requests/${ensure.id}` && renamed;
+      const readyPost = body?.action === 'interactive.progress' && body.payload.state === 'ready' && body.payload.id === ensure.id;
+      if (readyPost) readyPosts.push(body);
+      if (!injected && (duringGet ? readyGet : readyPost)) {
+        injected = true;
+        if (!backendOnly) refresh = prepareRefresh();
+        if (!pendingOnly) confirmRefresh();
+      }
+      return api(method, path, body);
+    };
+    await f.tick();
+    assert.ok(injected);
+    assert.equal(request().state, 'attaching');
+    assert.equal(op().phase, 'verifying');
+    assert.equal(request().dispatchedExecutionId, undefined);
+    assert.equal(f.store.all('task').length, 0);
+    assert.equal(f.store.all('execution').length, 0);
+    if (duringGet) {
+      assert.deepEqual(readyPosts, []);
+      assert.equal(f.journal.receipt(oldKey), null, 'No obsolete ready command was queued');
+    } else {
+      assert.deepEqual(readyPosts.map(post => post.key), [oldKey]);
+      const item = f.journal.receipt(oldKey);
+      assert.equal(item.state, 'superseded');
+      assert.equal(item.error, 'stale_binding');
+      assert.equal(item.applied, false);
+      assert.equal(item.effectsUncertain, false);
+    }
+    if (differentSession) {
+      await f.tick();
+      assert.equal(request().state, 'blocked');
+      assert.equal(request().reason, 'stale_binding');
+      assert.equal(f.store.all('execution').length, 0);
+      assert.deepEqual(readyPosts, []);
+      return;
+    }
+    if (pendingOnly || backendOnly) {
+      await f.tick();
+      assert.equal(op().phase, 'verifying');
+      assert.equal(op().blocker, undefined);
+      assert.equal(readyPosts.length, pendingOnly ? 0 : 1);
+      assert.equal(f.store.all('execution').length, 0);
+      if (pendingOnly) confirmRefresh();
+      else {
+        f.receivers.put(`native-binding:${refreshed.bindingId}`, { ...oldBinding, id: refreshed.bindingId,
+          receiverGeneration: refreshed.bindingRevision, identity: { ...oldBinding.identity, projectId: 'refreshed-project' } });
+        f.receivers.put(`receiver:${original.agentId}`, { state: 'active', bindingId: refreshed.bindingId, generation: refreshed.bindingRevision });
+      }
+    }
+    for (let i = 0; i < 10 && !['ready', 'blocked'].includes(request().state); i++) await f.tick();
+    const result = request();
+    assert.equal(result.state, 'ready');
+    assert.equal(result.receipt.bindingId, refreshed.bindingId);
+    assert.equal(result.receipt.generation, 2);
+    assert.equal(result.dispatchedExecutionId, initialTask.executionId);
+    assert.equal(f.store.get('execution', initialTask.executionId).targetAgentId, original.agentId);
+    assert.deepEqual(readyPosts.map(post => post.key), duringGet ? [`${oldKey}-g2`] : [oldKey, `${oldKey}-g2`]);
+    assert.equal(f.journal.receipt(`${oldKey}-g2`).state, 'recorded');
+    await f.tick();
+    assert.equal(f.store.all('execution').length, 1);
+  });
+}
 
 test('a changed receiver after readiness refuses dispatch without creating a task', async t => {
   const f = fixture(t), ready = await f.ready();

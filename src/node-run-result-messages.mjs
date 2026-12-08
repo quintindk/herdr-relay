@@ -2,7 +2,7 @@ import { onlineRequester } from './run-result-notifications.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest } from './protocol.mjs';
 import { NodeRunResultDeliveries } from './node-run-result-deliveries.mjs';
-import { reservesBinding } from './node-journal.mjs';
+import { hasActiveNoticeForBinding, reservesBinding } from './node-journal.mjs';
 
 // Persist taken run results durably in notices so offline, busy, or restarting
 // requesters receive them once idle instead of silently dropping them.
@@ -53,8 +53,7 @@ export class NodeRunResultMessages {
         const binding = await resolveBinding(recipient.agentId);
         if (!binding) { await waiting('receiver_unavailable'); continue; }
         if (journal.openWorkForBinding(binding.id).some(reservesBinding)) { await waiting('active_execution'); continue; }
-        if (journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-          .some(row => JSON.parse(row.data).bindingId === binding.id)) { await waiting('active_notice'); continue; }
+        if (hasActiveNoticeForBinding(journal, binding.id)) { await waiting('active_notice'); continue; }
         const snapshot = await binding.native.snapshot();
         if (!snapshot.idle || snapshot.inbox?.length) { await waiting('native_busy'); continue; }
         journal.assertReceiver(binding);

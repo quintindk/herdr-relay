@@ -65,7 +65,7 @@ export async function inspectInteractiveCheckpoint(journal, records, api, reques
         if (panes.length !== 1 || panes[0].pane_id !== p.paneId || panes[0].terminal_id !== p.terminalId || panes[0].cwd !== request.directory ||
           panes[0].workspace_id !== p.workspaceId || panes[0].tab_id !== p.tabId) unresolved.push('placement_changed');
         const nativeAgents = view.agents.filter(a => a.pane_id === p.paneId);
-        if (op.startIntent && (nativeAgents.length !== 1 || nativeAgents[0].agent !== 'opencode' || !nativeAgents[0].interactive_ready ||
+        if (op.startIntent && (nativeAgents.length !== 1 || nativeAgents[0].agent !== 'opencode' || nativeAgents[0].interactive_ready === false ||
           nativeAgents[0].launch_pending || nativeAgents[0].agent_session?.kind !== 'id' || nativeAgents[0].agent_session.value !== op.sessionId)) unresolved.push('native_start_uncertain');
         else if (op.startIntent && phase === 'workspace') phase = 'opening';
       }

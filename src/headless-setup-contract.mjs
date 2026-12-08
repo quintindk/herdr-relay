@@ -14,11 +14,19 @@ export const headlessAccessBlockers = ['model_connection_changed', 'model_integr
   'integration_inspection_unavailable', 'model_unavailable'];
 export const headlessProbeId = setup => `probe_${setup.id}_${setup.attempt ?? 1}`;
 
-function grantActor(store, actor, grant, requester) {
+export function headlessRequester(store, setup, grant, schedule = store.get('schedule', setup.scheduleId, false)) {
+  const scopedSchedule = schedule && schedule.definition?.nodeId === setup.nodeId && schedule.definition?.targetAgentId === setup.agentId ? schedule : null;
+  const originAgentId = scopedSchedule?.requesterAgentId ?? setup.requesterAgentId ?? grant.requesterAgentId;
+  const originAgent = originAgentId ? store.get('agent', originAgentId, false) : null;
+  return { originAgentId, originNodeId: originAgent?.nodeId ?? setup.nodeId };
+}
+
+function grantActor(store, actor, grant, requester, action) {
   if (requester) {
     store.nodeOnly(actor, requester.nodeId);
-    requireValue(grant.nodeId === requester.nodeId && grant.requesterAgentId === requester.id,
-      'headless_requester_scope', 'Agents manage only their own grants on their own node', 403);
+    requireValue(requester.ownerId === store.owner && (!grant.userId || grant.userId === store.owner) &&
+      (action !== 'headless.grant' || grant.nodeId === requester.nodeId && grant.requesterAgentId === requester.id),
+    'headless_requester_scope', 'Owner coordinator required. New grants must stay with their requester and node', 403);
     return;
   }
   store.ownerOnly(actor);
@@ -33,7 +41,8 @@ function grantActor(store, actor, grant, requester) {
 }
 export function headlessAuthority(store, actor, id) {
   const setup = store.get('headless_setup', id), grant = store.get('headless_grant', setup.grantId);
-  if (actor.type === 'user') store.ownerOnly(actor); else store.nodeOnly(actor, setup.nodeId);
+  if (actor.type === 'node') store.get('node', actor.id);
+  else store.ownerOnly(actor);
   requireValue(grant.state === 'active' && grant.revision === setup.grantRevision && (!grant.expiresAt || Date.now() < Date.parse(grant.expiresAt)),
     'headless_grant_inactive', 'Headless authorisation expired, changed or was revoked', 403);
   validateHeadlessPermissions(grant.permissions);
@@ -82,7 +91,7 @@ export function applyHeadlessSetup(store, actor, action, p, { created, changed, 
   if (action === 'headless.grant') {
     fields(p, ['id', 'requesterAgentId', 'nodeId', 'name', 'directory', 'model', 'permissions', 'contract', 'schedule', 'expiresAt', 'capabilities'], ['id', 'requesterAgentId', 'nodeId', 'name', 'directory', 'model', 'permissions', 'contract', 'schedule']);
     requireValue(canonicalDirectory(p.directory), 'invalid_headless_setup', 'Canonical workspace required');
-    grantActor(store, actor, p, source);
+    grantActor(store, actor, p, source, action);
     p.permissions = validateHeadlessPermissions(p.permissions);
     if (p.capabilities !== undefined) validateHeadlessCapabilities(p.capabilities);
     for (const key of ['id', 'name', 'requesterAgentId', 'nodeId']) text(p[key]);
@@ -103,7 +112,7 @@ export function applyHeadlessSetup(store, actor, action, p, { created, changed, 
   }
   if (action === 'headless.revoke') {
     fields(p, ['id', 'expectedRevision']);
-    const grant = store.get('headless_grant', p.id); grantActor(store, actor, grant, source); store.revision(grant, p.expectedRevision);
+    const grant = store.get('headless_grant', p.id); grantActor(store, actor, grant, source, action); store.revision(grant, p.expectedRevision);
     for (const setup of store.all('headless_setup').filter(s => s.grantId === grant.id)) {
       const schedule = store.get('schedule', setup.scheduleId, false);
       if (schedule?.definition.enabled && !schedule.cancelled) {
@@ -117,13 +126,19 @@ export function applyHeadlessSetup(store, actor, action, p, { created, changed, 
     return changed('headless_grant', grant, { state: 'revoked' });
   }
   if (action === 'headless.request') {
-    fields(p, ['grantId', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision', 'retry', 'runResultNotifications'], ['grantId', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision']);
+    const human = actor.type === 'user';
+    if (human) store.ownerOnly(actor);
+    fields(p, ['grantId', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision', 'retry', 'runResultNotifications'],
+      human ? ['grantId'] : ['grantId', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision']);
     if (p.runResultNotifications !== undefined) runResultNotifications(p.runResultNotifications);
     requireValue(p.retry === undefined || typeof p.retry === 'boolean', 'invalid_headless_setup', 'Retry must be explicit boolean');
-    const requester = store.agent(actor, p.requesterAgentId), grant = store.get('headless_grant', p.grantId);
-    requireValue(requester.standingGrant && requester.mode === 'interactive' && requester.nodeId === grant.nodeId && requester.id === grant.requesterAgentId &&
-      requester.conversationId === p.sourceConversationId && requester.bindingRevision === p.sourceBindingRevision,
-    'headless_requester_scope', 'Exact current coordinator receiver required', 403);
+    const grant = store.get('headless_grant', p.grantId);
+    const requester = store.agent(actor, human && !Object.hasOwn(p, 'requesterAgentId') ? grant.requesterAgentId : p.requesterAgentId);
+    requireValue(requester.standingGrant && requester.mode === 'interactive' && !requester.headlessSetupId && requester.ownerId === store.owner &&
+      (!grant.userId || grant.userId === store.owner) &&
+      (human || typeof p.sourceConversationId === 'string' && Number.isSafeInteger(p.sourceBindingRevision) &&
+        requester.conversationId === p.sourceConversationId && requester.bindingRevision === p.sourceBindingRevision),
+    'headless_requester_scope', 'Enrolled owner coordinator with the current receiver for node requests required', 403);
     requireValue(grant.state === 'active' && (!grant.expiresAt || Date.now() < Date.parse(grant.expiresAt)), 'headless_grant_inactive', 'Active headless grant required', 403);
     validateHeadlessPermissions(grant.permissions);
     const id = `setup_${digest([grant.nodeId, grant.name, grant.directory])}`, existing = store.get('headless_setup', id, false);
@@ -186,8 +201,9 @@ export function applyHeadlessSetup(store, actor, action, p, { created, changed, 
     const authority = { headlessSetup: setup };
     const task = store.apply(actor, 'task.create', { id: `probe_task_${setup.id}_${setup.attempt ?? 1}`, title: `Readiness: ${setup.name}`, description: instructions }, authority);
     store.event('task.create', task, actor, setup.id);
+    const { originAgentId } = headlessRequester(store, setup, grant);
     const execution = store.apply(actor, 'execution.request', { id: headlessProbeId(setup), taskId: task.id, taskRevision: task.revision,
-      targetAgentId: agent.id, originAgentId: setup.requesterAgentId, instructions, reviewPolicy: 'none' }, authority);
+      targetAgentId: agent.id, originAgentId, instructions, reviewPolicy: 'none' }, authority);
     store.event('execution.request', execution, actor, setup.id); return execution;
   }
   if (action === 'headless.activate') {

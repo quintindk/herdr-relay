@@ -18,11 +18,15 @@ export function validateContractFiles(files, contract) {
 export function requestContractUpdate(store, actor, p, { created }) {
   requireValue(p && Object.keys(p).every(k => ['id', 'setupId', 'expectedRevision', 'grantRevision', 'fromDigest', 'files', 'previewHash', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision'].includes(k)), 'invalid_contract_update', 'No scope changes are accepted through instruction updates');
   const { setup, grant } = headlessAuthority(store, actor, p.setupId);
+  const human = actor.type === 'user'; // headlessAuthority verifies owner identity for users.
+  if (human && actor.scope) requireValue(actor.scope.kind === 'node_operator' && actor.scope.nodeId === setup.nodeId,
+    'headless_requester_scope', 'Instruction updates require the setup node operator', 403);
   store.revision(setup, p.expectedRevision); store.revision(grant, p.grantRevision);
-  const requester = store.agent(actor, p.requesterAgentId);
-  requireValue(requester.id === setup.requesterAgentId && requester.mode === 'interactive' && requester.standingGrant &&
-    requester.conversationId === p.sourceConversationId && requester.bindingRevision === p.sourceBindingRevision && requester.nodeId === setup.nodeId,
-  'headless_requester_scope', 'Exact current original coordinator required', 403);
+  const requester = store.agent(actor, human && !Object.hasOwn(p, 'requesterAgentId') ? setup.requesterAgentId : p.requesterAgentId);
+  requireValue(requester.mode === 'interactive' && requester.standingGrant && !requester.headlessSetupId && requester.ownerId === store.owner &&
+    (human || typeof p.sourceConversationId === 'string' && Number.isSafeInteger(p.sourceBindingRevision) &&
+      requester.conversationId === p.sourceConversationId && requester.bindingRevision === p.sourceBindingRevision && requester.nodeId === setup.nodeId),
+  'headless_requester_scope', 'Enrolled owner coordinator with the current receiver on the setup node for node requests required', 403);
   requireValue(setup.state === 'ready' && (!setup.contract || setup.appliedContractRevision === setup.contract.revision), 'contract_activation_pending', 'Finish the previous instruction activation first');
   validateContractFiles(p.files, grant.contract);
   const root = p.files.find(f => f.path === grant.contract);
@@ -33,7 +37,7 @@ export function requestContractUpdate(store, actor, p, { created }) {
     fromDigest: p.fromDigest, files: p.files, scopeDigest: digest(grant) };
   requireValue(p.previewHash === digest(operation), 'stale_contract_preview', 'Exact preview digest required');
   return created('grant_request', { id: p.id, permissionRequest: true, kind: 'headless_contract', requesterAgentId: requester.id,
-    nodeId: setup.nodeId, requesterNodeId: setup.nodeId, directory: setup.directory, name: setup.name, operation,
+    nodeId: setup.nodeId, requesterNodeId: requester.nodeId, directory: setup.directory, name: setup.name, operation,
     requestHash: p.previewHash, state: 'awaiting_approval', responsibleUserId: store.owner });
 }
 

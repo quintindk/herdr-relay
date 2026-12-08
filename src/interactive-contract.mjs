@@ -99,7 +99,8 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
     }
     if (!agent) {
       const prior = store.all('provision_request').find(r => r.id !== p.id && r.requesterAgentId === p.requesterAgentId && r.nodeId === p.nodeId &&
-        r.directory === p.directory && r.name === p.name && (r.state !== 'cancelled' || !r.checkpoint?.safe));
+      r.directory === p.directory && r.name === p.name && (r.state !== 'cancelled' || !r.checkpoint?.safe) &&
+      !(r.state === 'ready' && r.agentId && store.get('agent', r.agentId, false, true)?.deletedAt));
       requireValue(!prior, 'preparation_repair_required',
         `Preparation ${prior?.id} already owns this agent/workspace intent. Inspect its status and use a linked Repair request instead of creating another preparation.`, 409);
       const pending = store.all('grant_request').find(r => r.id !== p.id && r.kind === 'interactive' && r.state === 'awaiting_approval' &&

@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.5.1 — 8 December 2026
+
+- Sync `SIMPSONS_POOL` with the pinned fleet roster. Remove pinned `lenny`,
+  `barney`, `otto` and `skinner`, and restore `frink` and `hibbert`. The pool
+  contains 38 unique characters.
+- Fix notice head-of-line blocking (REL-456). An unconfirmed notice moves to
+  `expired` after 60 seconds if the receiving chat is idle and its inbox is
+  empty, without resending. Expired and conflicted notices no longer block work.
+- Allow single-owner headless management from coordinators and operators across
+  joined nodes, including the standalone operator CLI without
+  `OPENCODE_SESSION_ID`. Route results consistently to cross-node requesters and
+  tear down headless workers with one `agent.delete` command (REL-457).
+- Recover stuck scheduled headless occurrences with anchored reverse tail
+  snapshots for OpenCode sessions over 10,000 messages, bounded conflict and
+  observation timeouts, and cancellation-race reconciliation. Deleting a
+  headless worker cancels outstanding scheduled executions and their
+  materialised tasks (REL-461).
+- Tolerate OpenCode `projectID` drift when `(sessionId, directory, createdAt)` is
+  unchanged, preventing false `unknown` availability. Accept omitted
+  `interactive_ready` on live Herdr panes, resolve checkpoint `driverSocket` on
+  managed nodes and reuse live same-session receivers on `instance: "ensure"`
+  refresh (REL-463).
+- Each joined node checks its own live Herdr sockets and uses OpenCode
+  `time.updated` to mark an interactive agent confirmed outside the reporting
+  node's live Herdr sockets `Offline` after more than one inactive day. After
+  seven days, Relay automatically deletes eligible non-pinned agents, freeing
+  names and `maxAgents` slots and allowing reuse despite historical `ready`
+  preparations.
+- Remove the `run_result_information_only` lock from `Relay run result` wakeups.
+  When a scheduled worker finishes, single-owner coordinators can create, edit
+  and comment on tasks via `relay_cli`, message peers and post to the owner Inbox
+  via `relay_owner_message`. Malformed run-result metadata cannot pass as human
+  input. Permission, question and message notices remain read-only in the CLI
+  bridge, and interactive reconciliation `apply` remains human-only.
+- Retry transiently blocked interactive, headless (`headless-op`) and static
+  `config.bindings` loads and deferred backend registrations every 5 seconds on
+  healthy ticks, including HTTP `408`/`429` and transient network or server
+  failures. Nodes no longer stay at `bindings: 0` after a boot-order race.
+  Permanent configuration mismatches record terminal `runtime-health` and stop
+  retrying. Retirement removes the active binding and its `worker-index.json`
+  entry and frees only its `nativeEndpoint`.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged.
+
 ## 0.5.0 — 7 December 2026
 
 - Realign `herdr-relay` around the single-owner personal agent fleet threat model

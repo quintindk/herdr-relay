@@ -49,7 +49,7 @@ const exactPlacement = (snapshot, op, ready = false) => {
   const agents = snapshot.agents.filter(item => item.pane_id === p.paneId);
   if (!ready) return { pane: panes[0], agent: agents[0] };
   const agent = agents[0];
-  if (!agent?.agent_session || agent.launch_pending || !agent.interactive_ready) return null;
+  if (!agent?.agent_session || agent.launch_pending || agent.interactive_ready === false) return null;
   requireValue(agents.length === 1 && agent.agent === 'opencode' && agent.agent_session.kind === 'id' &&
     agent.agent_session.value === op.sessionId && agent.cwd === op.directory && agent.terminal_id === p.terminalId &&
     agent.workspace_id === p.workspaceId && agent.tab_id === p.tabId,
@@ -125,15 +125,7 @@ export async function tickInteractive(journal, api, config, resolveBinding, depe
 
 async function runInteractiveTick(journal, api, config, resolveBinding, dependencies) {
   const records = new NativeReceivers(journal);
-  let driverSocket = config.interactive?.herdrSocketPath;
-  const rpc = dependencies.rpc ?? ((method, params) => herdrRpc(driverSocket, method, params));
   const native = dependencies.native ?? (() => nativeConnection({ serviceRegistration: config.interactive?.serviceRegistration }));
-  const snapshot = async () => {
-    const value = (await rpc('session.snapshot', {})).snapshot;
-    requireValue(value?.protocol === 22 && ['agents', 'panes', 'tabs', 'workspaces'].every(k => Array.isArray(value[k])),
-      'invalid_herdr_snapshot', 'A complete supported Herdr snapshot is required');
-    return value;
-  };
   const rejectAttachment = async (operation, error) => {
     const agent = await api('GET', `/v1/agents/${encodeURIComponent(operation.binding.agentId)}`);
     journal.transaction(() => {
@@ -142,6 +134,14 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
     });
   };
   for (const request of records.list('interactive-request')) {
+    let driverSocket;
+    const rpc = dependencies.rpc ?? ((method, params) => herdrRpc(driverSocket, method, params));
+    const snapshot = async () => {
+      const value = (await rpc('session.snapshot', {})).snapshot;
+      requireValue(value?.protocol === 22 && ['agents', 'panes', 'tabs', 'workspaces'].every(k => Array.isArray(value[k])),
+        'invalid_herdr_snapshot', 'A complete supported Herdr snapshot is required');
+      return value;
+    };
     // Receipt reconciliation is not a fresh permission to mutate. Finish a
     // proved local attachment (or restore after a definitive refusal) even if
     // cancellation/revocation arrived while its reply was lost.
@@ -157,6 +157,38 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
       }
     }
     let op = records.get(`interactive-op:${request.id}`) ?? { id: request.id, directory: request.directory, phase: 'initial' };
+    const resolveCheckpointDriverSocket = () => {
+      const reported = records.list('interactive-driver').filter(driver => existsSync(driver.herdrSocketPath));
+      const sockets = [...new Set(reported.map(driver => driver.herdrSocketPath))];
+      return op.driverSocket ?? config.interactive?.herdrSocketPath ?? config.herdr?.socketPath ??
+        reported.find(driver => driver.agentId === request.agentId)?.herdrSocketPath ??
+        reported.find(driver => driver.agentId === request.requesterAgentId)?.herdrSocketPath ??
+        (sockets.length === 1 ? sockets[0] : undefined);
+    };
+    const matchesPreviousReceiver = (receiver, state) => {
+      if (request.instance !== 'ensure' || request.newEnrolment || !request.previousConversationId) return false;
+      if (receiver?.state !== state || !receiver.bindingId || receiver.generation < request.expectedBindingRevision) return false;
+      const existingBinding = records.get(`native-binding:${receiver.bindingId}`);
+      return existingBinding?.identity?.sessionId === request.previousConversationId &&
+        existingBinding.identity.directory === op.directory;
+    };
+    const sameSessionReceiver = receiver => matchesPreviousReceiver(receiver, 'active');
+    const pendingSameSessionReceiver = receiver => matchesPreviousReceiver(receiver, 'pending');
+    const awaitingReceiverRefresh = receiver => receiver?.key !== attachmentKey && pendingSameSessionReceiver(receiver);
+    const writeReceiverContext = receiver => records.put(`interactive-context:${receiver.bindingId}`, {
+      requestId: request.id, requesterAgentId: request.requesterAgentId, topic: request.topic ?? '', authority: 'discussion_context_only', at: now(),
+    });
+    const confirmSameSessionReceiver = async (receiver, staleMessage) => {
+      const agent = await api('GET', `/v1/agents/${encodeURIComponent(request.agentId)}`);
+      const sameScope = agent.conversationId === op.sessionId && agent.directory === op.directory;
+      if (sameScope && agent.bindingId === receiver.bindingId && agent.bindingRevision === receiver.generation) {
+        const latest = records.receiver(request.agentId);
+        return latest?.state === 'active' && latest.bindingId === receiver.bindingId && latest.generation === receiver.generation;
+      }
+      // The backend confirmed the same chat; wait for the local receiver to catch up.
+      if (sameScope && agent.bindingRevision > receiver.generation) return false;
+      throw new RelayError('stale_binding', staleMessage, 409);
+    };
     const save = patch => { op = records.put(`interactive-op:${request.id}`, { ...op, ...patch }); return op; };
     const authority = () => api('GET', `/v1/provision_requests/${encodeURIComponent(request.id)}/authority?driverProtocol=1`);
     const command = async (key, action, payload) => {
@@ -166,12 +198,14 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
       requireValue(receipt?.state === 'recorded', 'publication_pending', 'Provisioning mutation awaits a receipt');
       return receipt.receipt;
     };
-    const progress = async (state, extra = {}) => {
+    const progress = async (state, extra = {}, { beforeQueue, keySuffix = '' } = {}) => {
       const current = await api('GET', `/v1/provision_requests/${encodeURIComponent(request.id)}`);
       if (current.state === state) return current;
-      return command(`progress-${state}-${current.revision}`, 'interactive.progress', { id: request.id, expectedRevision: current.revision, state, ...extra });
+      if (beforeQueue && !beforeQueue(current)) return null;
+      return command(`progress-${state}-${current.revision}${keySuffix}`, 'interactive.progress', { id: request.id, expectedRevision: current.revision, state, ...extra });
     };
     try {
+      driverSocket = resolveCheckpointDriverSocket();
       if (interactiveTerminal.includes(request.state)) {
         if (['blocked', 'cancelled'].includes(request.state)) {
           const features = (await api('GET', '/v1/info')).features;
@@ -227,10 +261,15 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         await authority();
         if (op.directoryIdentity) requireValue(digest(directoryIdentity(op.directory)) === digest(op.directoryIdentity), 'directory_identity_changed', 'Workspace directory was replaced');
         const receiver = records.receiver(request.agentId);
-        if (op.bindingId) requireValue(receiver?.state === 'active' && receiver.bindingId === op.bindingId, 'stale_binding', 'The prepared receiver was replaced');
+        if (awaitingReceiverRefresh(receiver)) return false;
+        if (op.bindingId) requireValue(receiver?.state === 'active' &&
+          (receiver.bindingId === op.bindingId || op.sessionId === request.previousConversationId && sameSessionReceiver(receiver)),
+          'stale_binding', 'The prepared receiver was replaced');
         else requireValue((receiver?.generation ?? 0) === request.expectedBindingRevision && receiver?.state !== 'pending' ||
-          receiver?.key === attachmentKey, 'stale_binding', 'Receiving chat changed during preparation');
+          receiver?.key === attachmentKey || sameSessionReceiver(receiver), 'stale_binding', 'Receiving chat changed during preparation');
+        return true;
       };
+      if (awaitingReceiverRefresh(records.receiver(request.agentId))) continue;
       if (op.phase === 'initial') {
         if (grant.managed) {
           try { await snapshot(); }
@@ -249,7 +288,7 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
           }
           requireValue(['reserved', 'existing', 'consumed'].includes(admitted.admission?.state), 'interactive_admission_required', 'A confirmed reservation is required before filesystem effects');
         }
-        await progress('accepted'); await guard();
+        await progress('accepted'); if (!await guard()) continue;
         if (!existsSync(op.directory)) {
           requireValue(request.createDirectory && policy.allowCreateDirectories && grant.allowCreateDirectories, 'directory_creation_forbidden', 'Directory does not exist and creation is not authorised');
           if (request.worktree && request.worktreeSource && existsSync(request.worktreeSource)) {
@@ -276,7 +315,7 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         save({ directoryIdentity: directoryIdentity(op.directory), phase: 'directory' });
         continue;
       }
-      await guard();
+      if (!await guard()) continue;
       if (op.phase === 'directory') {
         if (request.newEnrolment) {
           requireValue(policy.allowNewEnrolments && records.list('enrolment').length < Math.min(policy.maxAgents ?? 10, grant.maxAgents) ||
@@ -321,7 +360,7 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         catch (error) { if (error.status !== 404 && !['NotFoundError', 'SessionNotFoundError'].includes(error.name)) throw error; }
         if (!value && op.sessionId === request.desiredSessionId && op.phase === 'selected') {
           requireValue(!op.sessionIntent, 'native_create_uncertain', 'A previous native session create has no observation. No resend is permitted.', 409);
-          await guard();
+          if (!await guard()) return;
           save({ sessionIntent: true });
           value = await connection.client.session.create({ id: op.sessionId, location: { directory: op.directory }, agent: request.profile, model: op.model,
             title: request.name, metadata: { relayProvisionRequest: request.id, relayDiscussionTopic: request.topic ?? '' } });
@@ -335,6 +374,7 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         return value;
       };
       const currentSession = await session();
+      if (!currentSession) continue;
       if (op.phase === 'selected') {
         const view = await snapshot();
         const matches = view.agents.filter(a => a.agent_session?.kind === 'id' && a.agent_session.value === op.sessionId);
@@ -348,7 +388,7 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         await progress('preparing_workspace');
         const label = `relay-${digest(request.id).slice(0, 20)}`;
         if (!op.workspaceIntent) {
-          await guard();
+          if (!await guard()) continue;
           save({ workspaceIntent: { label, beforeIds: view.workspaces.map(w => w.workspace_id) } });
           const result = await rpc('workspace.create', { cwd: op.directory, label, focus: false,
             ...(policy.environment ? { env: policy.environment } : {}) });
@@ -370,7 +410,7 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         const view = await snapshot(), { pane } = exactPlacement(view, op);
         if (!op.startIntent) {
           requireValue(!pane.agent && !view.agents.some(a => a.pane_id === pane.pane_id && a.agent), 'pane_occupied', 'Prepared shell is no longer empty');
-          await progress('opening_chat'); await guard();
+          await progress('opening_chat'); if (!await guard()) continue;
           save({ startIntent: true });
           await rpc('agent.start', { pane_id: pane.pane_id, name: `relay-${digest(request.id).slice(0, 20)}`, kind: 'opencode', args: ['--session', op.sessionId], timeout_ms: 30000 });
           save({ phase: 'opening' });
@@ -385,7 +425,18 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         save({ phase: 'attaching' }); continue;
       }
       if (op.phase === 'attaching') {
-        await progress('attaching'); await guard();
+        await progress('attaching'); if (!await guard()) continue;
+        const verifyReceiver = receiver => {
+          writeReceiverContext(receiver);
+          save({ bindingId: receiver.bindingId, generation: receiver.generation, phase: 'verifying' });
+        };
+        if (request.instance === 'ensure' && op.sessionId === request.previousConversationId) {
+          const currentReceiver = records.receiver(request.agentId);
+          if (sameSessionReceiver(currentReceiver)) {
+            if (await confirmSameSessionReceiver(currentReceiver, 'Receiving chat changed during preparation')) verifyReceiver(currentReceiver);
+            continue;
+          }
+        }
         const authFile = join(config.stateDirectory, `native-auth-${digest([connection.url, connection.password])}.json`);
         if (!existsSync(authFile)) writeFileSync(authFile, JSON.stringify({ password: connection.password }), { mode: 0o600, flag: 'wx', flush: true });
         const operation = records.prepare({ agentId: request.agentId, identity: { sessionId: currentSession.id, projectId: currentSession.projectID,
@@ -408,16 +459,26 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
         }
         const receiver = records.receiver(request.agentId);
         requireValue(receiver.state === 'active' && receiver.bindingId === operation.binding.id, 'stale_binding', 'Attachment was superseded');
-        records.put(`interactive-context:${receiver.bindingId}`, { requestId: request.id, requesterAgentId: request.requesterAgentId,
-          topic: request.topic ?? '', authority: 'discussion_context_only', at: now() });
-        save({ bindingId: receiver.bindingId, generation: receiver.generation, phase: 'verifying' }); continue;
+        verifyReceiver(receiver); continue;
       }
       if (op.phase === 'verifying') {
+        const receiverMatchesOp = () => {
+          const latest = records.receiver(request.agentId);
+          return latest?.state === 'active' && latest.bindingId === op.bindingId && latest.generation === op.generation;
+        };
+        const currentReceiver = records.receiver(request.agentId);
+        if (awaitingReceiverRefresh(currentReceiver)) continue;
+        if (currentReceiver?.bindingId !== op.bindingId && op.sessionId === request.previousConversationId && sameSessionReceiver(currentReceiver)) {
+          if (!await confirmSameSessionReceiver(currentReceiver, 'The prepared receiver was replaced')) continue;
+          writeReceiverContext(currentReceiver);
+          save({ bindingId: currentReceiver.bindingId, generation: currentReceiver.generation });
+        }
         const binding = await resolveBinding(request.agentId);
         if (binding?.id !== op.bindingId) continue;
         await binding.native.snapshot();
         if (!exactPlacement(await snapshot(), op, true)) continue;
-        await guard();
+        if (!await guard()) continue;
+        if (!receiverMatchesOp()) continue;
         // Keep the recovery marker until placement and attachment are proven.
         // Naming is presentation only and must never replay an attachment.
         let workspaceNameState = 'unconfirmed';
@@ -428,9 +489,30 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
           workspaceNameState = 'renamed';
         } catch {}
         save({ workspaceNameState });
+        if (!receiverMatchesOp()) continue;
         const receipt = { ...op.placement, agentId: request.agentId, conversationId: op.sessionId, bindingId: op.bindingId,
           generation: op.generation, directory: op.directory, reused: op.reused, readyAt: now(), ...(currentSession.model ? { model: currentSession.model } : {}) };
-        await progress('ready', { receipt }); save({ phase: 'ready', receipt });
+        const keySuffix = op.generation > request.expectedBindingRevision ? `-g${op.generation}` : '';
+        let readyKey, published;
+        try {
+          published = await progress('ready', { receipt }, { keySuffix, beforeQueue: current => {
+            if (!receiverMatchesOp()) return false;
+            readyKey = publicationKey(`progress-ready-${current.revision}${keySuffix}`);
+            return journal.receipt(readyKey)?.state !== 'superseded';
+          } });
+        } catch (error) {
+          if (error.code !== 'stale_binding' || request.instance !== 'ensure' || op.sessionId !== request.previousConversationId) throw error;
+          const currentAgent = await api('GET', `/v1/agents/${encodeURIComponent(request.agentId)}`);
+          if (!(currentAgent.conversationId === op.sessionId && currentAgent.directory === op.directory && currentAgent.bindingRevision > op.generation)) throw error;
+          const item = readyKey && journal.receipt(readyKey);
+          // Retire only the exact ready attempt rejected by the backend, not another outbox failure.
+          if (!item || !['conflict', 'refused'].includes(item.state) || item.error !== 'stale_binding' || item.applied === true || item.receipt) throw error;
+          journal.db.prepare('UPDATE outbox SET state=?,data=? WHERE key=? AND state=?').run('superseded', JSON.stringify({
+            ...item, state: 'superseded', outcome: 'refused', applied: false, effectsUncertain: false, inspectionRequired: false,
+          }), readyKey, item.state);
+          continue;
+        }
+        if (published) save({ phase: 'ready', receipt: published.receipt });
       }
     } catch (error) {
       // Do not expose native auth, environment, raw CLI errors or arbitrary

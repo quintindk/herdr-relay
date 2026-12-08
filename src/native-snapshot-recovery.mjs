@@ -28,13 +28,14 @@ export function deferSnapshot(journal, key, clock, scope) {
   } else if (entries.size < unscopedRetryLimit) entries.set(key, deadline);
 }
 
-export function saveIncompleteSnapshot(journal, work) {
+export function saveIncompleteSnapshot(journal, work, clock = Date.now()) {
   journal.transaction(() => {
     const current = journal.work(work.id);
     if (!work.invocation || !current?.invocation || current.state === 'administratively_abandoned' ||
       current.state === 'conflict' && current.error === snapshotIncomplete ||
       current.invocation.messageId !== work.invocation.messageId) return;
-    journal.save({ ...current, state: 'conflict', observation: { state: 'conflict', reason: snapshotIncomplete },
+    journal.save({ ...current, state: 'conflict', conflictAt: current.conflictAt ?? new Date(clock).toISOString(),
+      observation: { state: 'conflict', reason: snapshotIncomplete },
       ...(current.observation ? { previousSnapshotObservation: current.observation } : {}), error: snapshotIncomplete });
   });
 }

@@ -87,6 +87,45 @@ test('fresh presence, stale revisions and work added after the preview prevent a
   assert.throws(() => f.command(f.owner, 'stale', 'agent.delete', { id: 'agent', expectedRevision: original.revision, reason: 'Stale preview' }), { code: 'stale_revision' });
 });
 
+test('interactive deletion still waits for cancelled schedules to be acknowledged', async t => {
+  const f = await fixture(t), schedule = f.command(f.owner, 'install', 'schedule.install', f.schedule());
+  assert.deepEqual((await f.board.prepareAgentDelete({ agentId: 'agent' })).blockers, [{ kind: 'schedules', ids: [schedule.id] }]);
+  const cancelled = f.command(f.owner, 'cancel', 'schedule.cancel', { id: schedule.id, expectedRevision: schedule.revision, reason: 'Retire' });
+  assert.deepEqual((await f.board.prepareAgentDelete({ agentId: 'agent' })).blockers, [{ kind: 'pending_schedule_cancellations', ids: [schedule.id] }]);
+  assert.throws(() => f.remove(), { code: 'agent_in_use' });
+  f.command(f.actors.local, 'ack', 'schedule.acknowledge', { id: schedule.id, expectedRevision: cancelled.revision });
+  assert.equal((await f.board.prepareAgentDelete({ agentId: 'agent' })).eligible, true);
+});
+
+for (const state of ['requested', 'fenced', 'completed']) test(`headless worker deletion respects ${state} schedule transfer`, async t => {
+  const f = await fixture(t), worker = f.command(f.actors.local, 'worker', 'agent.register', {
+    id: 'worker', nodeId: 'local', name: 'Worker', directory: f.directory, mode: 'headless',
+  });
+  const incoming = state === 'completed';
+  let schedule = f.command(f.owner, 'install', 'schedule.install', f.schedule('schedule', {
+    nodeId: incoming ? 'remote' : 'local', targetAgentId: incoming ? 'remote-agent' : worker.id,
+  }));
+  schedule = f.command(f.owner, 'transfer', 'schedule.transfer_request', { id: schedule.id, expectedRevision: schedule.revision,
+    targetNodeId: incoming ? 'local' : 'remote', targetAgentId: incoming ? worker.id : 'remote-agent' });
+  if (state !== 'requested') schedule = f.command(f.actors[incoming ? 'remote' : 'local'], 'fence', 'schedule.transfer_fenced', { id: schedule.id, expectedRevision: schedule.revision });
+  if (incoming) schedule = f.command(f.owner, 'activate', 'schedule.transfer_activate', { id: schedule.id, expectedRevision: schedule.revision });
+  assert.equal(schedule.transfer.state, state);
+  const preview = await f.board.prepareAgentDelete({ agentId: worker.id });
+  const remove = () => f.command(f.owner, 'delete', 'agent.delete', { id: worker.id, expectedRevision: worker.revision, reason: 'Retire worker' });
+  if (incoming) {
+    assert.equal(preview.eligible, true);
+    assert.ok(remove().deletedAt);
+    const cancelled = f.store.get('schedule', schedule.id);
+    assert.equal(cancelled.cancelled, true); assert.equal(cancelled.definition.enabled, false);
+    assert.deepEqual(cancelled.transfer, schedule.transfer);
+  } else {
+    assert.deepEqual(preview.blockers, [{ kind: 'schedules', ids: [schedule.id] }]);
+    assert.throws(remove, { code: 'agent_in_use', status: 409 });
+    assert.deepEqual(f.store.get('agent', worker.id), worker);
+    assert.deepEqual(f.store.get('schedule', schedule.id), schedule);
+  }
+});
+
 for (const [kind, data] of [
   ['execution', { id: 'review', targetAgentId: 'agent', state: 'in_review' }],
   ['question', { id: 'question', status: 'open', addressedTo: { type: 'agent', id: 'agent' } }],

@@ -10,7 +10,7 @@ import { nodeGrantPolicy } from './grants.mjs';
 // roots and maxAgents ceiling.
 export const nodeOperatorActions = Object.freeze(['agent.enrol', 'agent.attach', 'agent.relocate', 'agent.rename', 'agent.delete', 'agent.lifecycle', 'agent.age_out', 'task.create', 'task.update', 'task.attach', 'task.detach', 'comment.create', 'reference.attach',
   'execution.request', 'execution.cancel', 'execution.handback', 'execution.review', 'execution.monitor_review', 'question.answer', 'question.forward', 'question.close',
-  'occurrence.review', 'notification.acknowledge', 'owner_message.read', 'schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications', 'review.grant', 'review.revoke', 'headless.grant', 'headless.revoke']);
+  'occurrence.review', 'notification.acknowledge', 'owner_message.read', 'schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications', 'review.grant', 'review.revoke', 'headless.grant', 'headless.revoke', 'headless.request', 'headless.contract_request']);
 
 function targetPolicy(store, nodeId, fallback) {
   try { return nodeGrantPolicy(store, nodeId); }
@@ -27,12 +27,15 @@ export function authoriseOperator(store, actor, action, payload) {
   }
   requireValue(actor.type === 'user' && actor.id === store.owner && scope.kind === 'node_operator' && nodeOperatorActions.includes(action),
     'forbidden', 'This node operator credential cannot perform backend administration', 403);
-  if (action === 'headless.grant' || action === 'headless.revoke') {
-    const grant = action === 'headless.grant' ? payload : store.get('headless_grant', payload.id);
-    const policy = targetPolicy(store, grant.nodeId, scope);
-    requireValue(canonicalDirectory(grant.directory) &&
-      (policy.mode === 'localUser' || withinRoots(grant.directory, policy.roots)),
-    'operator_scope_mismatch', 'Grant must stay within the destination node trusted roots', 403);
+  if (['headless.grant', 'headless.revoke', 'headless.request', 'headless.contract_request'].includes(action)) {
+    const target = action === 'headless.grant' ? payload : action === 'headless.contract_request' ? store.get('headless_setup', payload.setupId) :
+      store.get('headless_grant', action === 'headless.request' ? payload.grantId : payload.id);
+    if (action === 'headless.contract_request') requireValue(scope.nodeId === target.nodeId,
+      'headless_requester_scope', 'Instruction updates require the setup node operator', 403);
+    const policy = action === 'headless.request' || action === 'headless.contract_request' ? nodeGrantPolicy(store, target.nodeId) :
+      targetPolicy(store, target.nodeId, scope);
+    requireValue(canonicalDirectory(target.directory) && (policy.mode === 'localUser' || withinRoots(target.directory, policy.roots)),
+      'operator_scope_mismatch', 'Headless workspace must stay within the destination node trusted roots', 403);
   }
   if (['schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications'].includes(action)) {
     const schedule = action === 'schedule.install' ? { definition: payload.definition } : store.get('schedule', payload.id);
@@ -44,7 +47,7 @@ export function authoriseOperator(store, actor, action, payload) {
   }
   if (['agent.rename', 'agent.delete', 'agent.lifecycle'].includes(action)) {
     const agent = store.get('agent', payload.id, true, true);
-    const policy = targetPolicy(store, agent.nodeId, scope);
+    const policy = action === 'agent.delete' ? nodeGrantPolicy(store, agent.nodeId) : targetPolicy(store, agent.nodeId, scope);
     requireValue(policy.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, policy.roots),
       'operator_scope_mismatch', 'Agent is outside the destination node trusted roots', 403);
   }

@@ -67,10 +67,94 @@ test('versioned snapshot traverses native pages and rejects changed identity', a
     } },
   };
   const native = new NativeOpenCodeV2(client, { sessionId: 'session', projectId: 'project', directory: '/workspace', createdAt: 1 });
-  assert.deepEqual((await native.snapshot()).messages, [user, terminal]);
+  assert.deepEqual(await native.snapshot(), { messages: [user, terminal], truncated: false, idle: true, inbox: [] });
   assert.equal(pages, 2);
   session.location.directory = '/replacement';
   await assert.rejects(native.snapshot(), { code: 'native_identity_mismatch' });
+});
+
+function paginatedTranscript(messages, firstPageSize = 100) {
+  const identity = { sessionId: 'session', projectId: 'project', directory: '/workspace', createdAt: 1 };
+  const session = { id: identity.sessionId, projectID: identity.projectId, location: { directory: identity.directory }, time: { created: identity.createdAt } };
+  const calls = [];
+  const native = new NativeOpenCodeV2({
+    session: { get: async () => session, active: async () => ({}), inbox: { list: async () => [] } },
+    message: { list: async input => {
+      calls.push(input);
+      const [order, offset] = input.cursor ? input.cursor.split(':') : [input.order, 0];
+      const start = Number(offset), end = Math.min(messages.length, start + (start ? 100 : firstPageSize));
+      const data = order === 'asc' ? messages.slice(start, end) : messages.slice(messages.length - end, messages.length - start).reverse();
+      return { data, cursor: end === messages.length ? {} : { next: `${order}:${end}` } };
+    } },
+  }, identity);
+  return { native, calls, messages };
+}
+
+function largeTranscript() {
+  const messages = Array.from({ length: 10500 }, (_, index) => ({ id: `m-${index}`, type: 'user', text: 'Earlier input' }));
+  messages[10349] = user;
+  messages[10350] = terminal;
+  return paginatedTranscript(messages);
+}
+
+test('snapshot of a known invocation pages only the descending tail and observes the original terminal', async () => {
+  const { native, calls, messages } = largeTranscript();
+  const owned = { ...invocation, priorMessageIds: messages.slice(10149, 10349).map(message => message.id) };
+  const result = await native.snapshot({ sinceMessageId: owned.messageId, priorMessageIds: owned.priorMessageIds });
+  assert.deepEqual(calls, [{ sessionID: 'session', order: 'desc', limit: 100 }, { sessionID: 'session', cursor: 'desc:100' }]);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.messages, messages.slice(-200));
+  assert.deepEqual(observeV2(result, owned), { state: 'finished', messageId: 'terminal', outcome: 'succeeded' });
+
+  for (const sinceMessageId of ['m-0', 'm-499']) {
+    calls.length = 0;
+    await assert.rejects(native.snapshot({ sinceMessageId, priorMessageIds: ['m-498'] }), { code: 'native_snapshot_incomplete' });
+    assert.equal(calls.length, 101, 'Reject even an anchor found on the first over-budget page');
+  }
+});
+
+test('a newest anchor in a 10,001-message session needs only one page when prior IDs are omitted', async () => {
+  const prior = Array.from({ length: 10_000 }, (_, index) => ({ id: `m${index}`, type: 'user', text: 'Earlier input' }));
+  const { native, calls } = paginatedTranscript([...prior, user]);
+  const result = await native.snapshot({ sinceMessageId: user.id });
+  assert.deepEqual(calls, [{ sessionID: 'session', order: 'desc', limit: 100 }]);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.messages.at(-1), user);
+});
+
+test('descending snapshots cross the prompt page boundary to expose foreign input before the owned prompt', async () => {
+  const prior = Array.from({ length: 100 }, (_, index) => ({ id: `m${index}`, type: 'user', text: 'Earlier input' }));
+  const foreign = { id: 'm100', type: 'user', text: 'Foreign input' };
+  const owned = { ...user, id: 'm101' };
+  const messages = [...prior, foreign, owned, { ...terminal, id: 'm102' }];
+  const run = { ...invocation, messageId: owned.id, priorMessageIds: prior.map(message => message.id) };
+  for (const newestPageSize of [2, 100]) {
+    // Put the owned prompt at the oldest position of both a short and a full
+    // page. The adjacent foreign input and the prior IDs are on page two.
+    const later = Array.from({ length: newestPageSize - 2 }, (_, i) => ({ id: `later-${i}`, type: 'assistant', content: [] }));
+    const { native, calls } = paginatedTranscript([...messages, ...later], newestPageSize);
+    const result = await native.snapshot({ sinceMessageId: run.messageId, priorMessageIds: run.priorMessageIds });
+    assert.deepEqual(calls, [{ sessionID: 'session', order: 'desc', limit: 100 }, { sessionID: 'session', cursor: `desc:${newestPageSize}` }]);
+    assert.equal(result.truncated, true);
+    assert.deepEqual(observeV2(result, run), { state: 'conflict', reason: 'concurrent_native_input', inputId: foreign.id, inputType: 'user' });
+  }
+});
+
+test('descending snapshots reject duplicate IDs across pages', async () => {
+  const prior = { id: 'prior', type: 'user', text: 'Earlier input' };
+  const { native } = paginatedTranscript([prior, terminal, user, terminal], 2);
+  await assert.rejects(native.snapshot({ sinceMessageId: user.id, priorMessageIds: [prior.id] }), { code: 'invalid_native_response' });
+});
+
+test('an oversized ascending snapshot falls back to the latest chronological window', async () => {
+  const { native, calls, messages } = largeTranscript();
+  const result = await native.snapshot();
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.messages, messages.slice(-200));
+  assert.deepEqual(calls[0], { sessionID: 'session', order: 'asc', limit: 100 });
+  assert.equal(calls.length, 103);
+  assert.deepEqual(calls.slice(-2), [{ sessionID: 'session', order: 'desc', limit: 100 }, { sessionID: 'session', cursor: 'desc:100' }]);
+  assert.deepEqual((await native.snapshot({ tailLimit: 150 })).messages, messages.slice(-150));
 });
 
 test('availability verifies the pinned chat and never reads its transcript or inbox', async () => {
@@ -91,10 +175,11 @@ test('availability verifies the pinned chat and never reads its transcript or in
   assert.equal(await native.availability(), 'busy');
   active = [];
   await assert.rejects(native.availability(), { code: 'invalid_native_response' });
-  session.projectID = 'other-project';
-  await assert.rejects(native.availability(), { code: 'native_project_identity_changed' });
+  active = {};
+  session.projectID = 'global';
+  assert.equal(await native.availability(), 'available');
   assert.equal(identityReads, 4);
-  assert.equal(activityReads, 3);
+  assert.equal(activityReads, 4);
 });
 
 test('snapshot rejects looping native cursors instead of silently truncating', async () => {
@@ -106,29 +191,26 @@ test('snapshot rejects looping native cursors instead of silently truncating', a
   await assert.rejects(native.snapshot(), { code: 'invalid_native_cursor' });
 });
 
-test('a project-only identity change has a specific safe error and never adopts the new identity', async () => {
+test('project ID drift alone still verifies the exact session without changing the saved identity', async () => {
   const identity = { sessionId: 'session', projectId: 'old-project', directory: '/workspace', createdAt: 1 };
-  const session = { id: identity.sessionId, projectID: 'new-project', location: { directory: identity.directory }, time: { created: identity.createdAt } };
+  const session = { id: identity.sessionId, projectID: 'global', location: { directory: identity.directory }, time: { created: identity.createdAt } };
   const native = new NativeOpenCodeV2({ session: { get: async () => session } }, identity);
-  await assert.rejects(native.verify(), error => {
-    assert.equal(error.code, 'native_project_identity_changed'); assert.equal(error.status, 409);
-    assert.match(error.message, /\[native_project_identity_changed\]/); assert.match(error.message, /explicitly/);
-    assert.doesNotMatch(error.message, /old-project|new-project|\/workspace/);
-    return true;
-  });
+  assert.deepEqual(await native.verify(), session);
   assert.deepEqual(native.identity, identity);
 });
 
-test('changed session, workspace, creation time, archive/revert or missing project ID never gets project-only recovery advice', async () => {
+test('verify and availability still reject changed session identity, archive/revert or blank project ID', async () => {
   const identity = { sessionId: 'session', projectId: 'old-project', directory: '/workspace', createdAt: 1 };
   const base = { id: identity.sessionId, projectID: 'new-project', location: { directory: identity.directory }, time: { created: identity.createdAt } };
   for (const patch of [{ id: 'other' }, { location: { directory: '/elsewhere' } }, { time: { created: 2 } },
-    { time: { created: 1, archived: 2 } }, { revert: {} }, { projectID: '' }, { projectID: undefined }]) {
-    const native = new NativeOpenCodeV2({ session: { get: async () => ({ ...base, ...patch }) } }, identity);
+    { time: { created: 1, archived: 2 } }, { revert: {} }, { projectID: '' }, { projectID: '   ' }, { projectID: undefined }]) {
+    const native = new NativeOpenCodeV2({ session: { get: async () => ({ ...base, ...patch }),
+      active: () => assert.fail('Unverified identity must not read activity') } }, identity);
     await assert.rejects(native.verify(), error => {
       assert.equal(error.code, 'native_identity_mismatch'); assert.equal(error.status, 409);
       assert.match(error.message, /Do not automatically reattach/); assert.doesNotMatch(error.message, /\/relay-attach/);
       return true;
     });
+    await assert.rejects(native.availability(), { code: 'native_identity_mismatch', status: 409 });
   }
 });

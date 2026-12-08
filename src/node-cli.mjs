@@ -13,7 +13,7 @@ import { RelayError, requireValue, digest } from './protocol.mjs';
 import { tickAutomation } from './node-automation.mjs';
 import { hermesNodeBinding } from './node-hermes.mjs';
 import { tickAgentNotices } from './node-notices.mjs';
-import { bindingAvailability, herdrInventory, publishHerdrInventory } from './node-discovery.mjs';
+import { bindingPresence, createHerdrSnapshotCache, herdrInventory, publishHerdrInventory, resolveLiveHerdrSockets } from './node-discovery.mjs';
 import { nodeHeartbeat } from './node-heartbeat.mjs';
 import { provisionNodeWorktree, finaliseNodeWorktree, retireNodeWorktree } from './node-resources.mjs';
 import { nodeTasks } from './node-tasks.mjs';
@@ -39,6 +39,11 @@ const workerWorkspace = directory => {
   try { return { directory: path, directoryIdentity: { dev: entry.dev, ino: entry.ino } }; }
   finally { closeSync(fd); }
 };
+const transientBindingStatus = status => status === 408 || status === 429 || status >= 500;
+const transientBindingError = error => error?.code !== 'maintenance' && (transientBindingStatus(error?.status) || transientBindingStatus(error?.cause?.status) ||
+  error?.name === 'ClientError' && error.reason === 'Transport' || error?.message === 'fetch failed' ||
+  ['runtime_launch_uncertain', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN',
+    'UND_ERR_CONNECT_TIMEOUT'].includes(error?.code) || error?.name === 'TimeoutError');
 try {
   if (telemetryEnabled()) await initTelemetry({ serviceName: 'herdr-relay-node', serviceVersion: releaseVersion });
   const { values } = parseArgs({ options: { config: { type: 'string' } } });
@@ -73,12 +78,13 @@ try {
         requireValue(pinned.instanceId === info.instanceId && pinned.url === config.backend.url, 'backend_identity_mismatch', 'Node backend scope changed');
       }
     } catch (error) {
-      if ((error.status && error.status < 500) || !existsSync(infoPath)) throw error;
+      if ((error.status && !transientBindingStatus(error.status)) || !existsSync(infoPath)) throw error;
       info = readPrivateConfig(infoPath);
       connectedAtStartup = false;
       requireValue(info.url === config.backend.url, 'backend_identity_mismatch', 'Offline backend URL changed');
     }
     requireValue(info.protocol === 'relay/0.2', 'protocol_mismatch', 'Native backend protocol mismatch');
+    let backendConnected = connectedAtStartup, nextBackendProbe = 0;
     journal = new NodeJournal(join(directory, 'node.sqlite'), { nodeId: config.nodeId, instanceId: info.instanceId });
     const tasks = nodeTasks(journal, config.tasks, { nativeApi: api });
     const bindings = new Map();
@@ -99,11 +105,64 @@ try {
       try { await withSpan(name, attributes, run); }
       catch (error) { reportPhaseError(name, error); }
     };
-    const heartbeat = nodeHeartbeat({ journal, api, receivers, bindings, availability: bindingAvailability, reportError: reportPhaseError });
+    const heartbeat = nodeHeartbeat({ journal, api, receivers, bindings, availability: (binding, ctx) => bindingPresence(binding, ctx),
+      getInfo: () => api('GET', '/v1/info'),
+      herdrSessions: (_agentId, _binding, cache) => (cache ?? createHerdrSnapshotCache(herdrInventory)).getAllOpenSessions(resolveLiveHerdrSockets(config, receivers)),
+      reportError: reportPhaseError });
+    const deferredBindings = new Set();
+    const pendingConfiguredRegistrations = new Map(config.bindings.map(entry => [entry, 0]));
+    let startupIncomplete = false;
+    const registerConfiguredBinding = async (entry, binding) => {
+      let agent;
+      try { agent = await api('GET', `/v1/agents/${encodeURIComponent(entry.agentId)}`); }
+      catch (error) { if (error.status !== 404) throw error; }
+      if (!agent) {
+        requireValue(!maintenance(), 'maintenance', 'Do not register a new configured agent during upgrade health checks', 503);
+        agent = await api('POST', '/v1/commands', { key: `agent-register:${digest([config.nodeId, entry.agentId])}`,
+          action: 'agent.register', payload: { id: entry.agentId, nodeId: config.nodeId, name: entry.name ?? entry.agentId,
+            capabilities: entry.capabilities ?? [], mode: entry.mode ?? 'headless',
+            ...(binding.identity?.directory || entry.directory ? { directory: enrolledDirectory(binding) } : {}) } });
+      }
+      requireValue(agent.nodeId === config.nodeId, 'agent_owner_changed', 'Agent belongs to another node');
+      if (agent.deletedAt) { receivers.markDeleted(agent); return false; }
+      if (agent.directory) requireValue(agent.directory === enrolledDirectory(binding),
+        'agent_directory_changed', 'Configured native directory differs from enrolled folder');
+      heartbeat.remember(agent);
+      const key = `runtime-health:${entry.agentId}`;
+      if (receivers.get(key)?.terminal) journal.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+      return true;
+    };
+    const bindingNativeIdentity = (entry, binding) => digest(entry.harness === 'hermes'
+      ? ['hermes', entry.hermes.url, entry.hermes.profile ?? '', entry.conversationId]
+      : ['opencode-v2', binding.runtime?.descriptor.origin ?? entry.url, binding.identity?.sessionId ?? entry.identity.sessionId]);
+    const unloadConfiguredBinding = entry => {
+      const binding = bindings.get(entry.agentId);
+      if (binding?.id !== entry.id) return;
+      bindings.delete(entry.agentId);
+      historicalBindings.delete(entry.id);
+      contextFiles.delete(entry.id);
+      ownedDefinitions.delete(entry.agentId);
+      const sessionId = binding.identity?.sessionId ?? entry.conversationId;
+      const index = workers.findIndex(worker => worker.agentId === entry.agentId && worker.sessionId === sessionId &&
+        worker.bindingId === (entry.receiverGeneration ? entry.id : undefined));
+      if (index !== -1) workers.splice(index, 1);
+      if (![...historicalBindings.values()].some(item => item.agentId === entry.agentId)) nativeEndpoints.delete(bindingNativeIdentity(entry, binding));
+    };
+    const blockConfiguredBinding = (entry, error) => {
+      const code = safeErrorCode(error?.code) ?? 'binding_configuration_failed';
+      journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+        .run(`runtime-health:${entry.agentId}`, JSON.stringify({ state: 'blocked', reason: code, terminal: true, at: new Date().toISOString() }));
+      reportPhaseError('node.load_binding', error);
+      console.error(JSON.stringify({ code, agentId: entry.agentId, terminal: true }));
+      deferredBindings.delete(entry);
+      pendingConfiguredRegistrations.delete(entry);
+      unloadConfiguredBinding(entry);
+      startupIncomplete = false;
+    };
     const loadBinding = entry => withSpan('node.load_binding', { 'agent.id': entry.agentId }, () => loadBindingEntry(entry));
     const loadBindingEntry = async entry => {
       if (receivers.isDeleted(entry.agentId)) return;
-      if (connectedAtStartup) {
+      if (backendConnected) {
         try {
           const agent = await api('GET', `/v1/agents/${encodeURIComponent(entry.agentId)}`);
           heartbeat.remember(agent);
@@ -148,7 +207,6 @@ try {
             .run(`runtime-health:${entry.agentId}`, JSON.stringify({ state: 'blocked', reason: error.code, invocationReplayed: false }));
           return;
         }
-        ownedDefinitions.set(entry.agentId, { entry, contextFile, failures: 0 });
       } else {
         const { OpenCode } = await import('@opencode/client');
         const { NativeOpenCodeV2, observeV2, checkV2Version } = await import('../packages/opencode-relay/native.mjs');
@@ -181,8 +239,7 @@ try {
       }
       if (entry.harness.startsWith('opencode-v2')) await configureV2WorkerSession(binding, entry.sessionPermissions);
       else requireValue(entry.sessionPermissions === undefined, 'invalid_permissions', 'Session permissions require a V2 binding');
-      const nativeIdentity = digest(entry.harness === 'hermes' ? ['hermes', entry.hermes.url, entry.hermes.profile ?? '', entry.conversationId] :
-        ['opencode-v2', binding.runtime?.descriptor.origin ?? entry.url, binding.identity?.sessionId ?? entry.identity.sessionId]);
+      const nativeIdentity = bindingNativeIdentity(entry, binding);
       requireValue(!nativeEndpoints.has(nativeIdentity) || entry.receiverGeneration && nativeEndpoints.get(nativeIdentity) === entry.agentId,
         'conversation_alias', 'One exact conversation may receive work for only one agent');
       const worker = existsSync(contextFile) ? readPrivateConfig(contextFile) :
@@ -195,10 +252,8 @@ try {
       requireValue(worker.sessionId === (binding.identity?.sessionId ?? entry.identity?.sessionId ?? entry.conversationId),
         'context_conflict', 'Worker context belongs to a different conversation');
       if (!existsSync(contextFile)) writeFileSync(contextFile, JSON.stringify(worker), { flag: 'wx', mode: 0o600 });
-      workers.push(worker);
-      contextFiles.set(entry.id, contextFile);
       const cli = `herdr-relay native work --context ${quote(contextFile)}`;
-      const configured = { ...binding, interactive: entry.mode === 'interactive' && !!entry.receiverGeneration, agentId: entry.agentId, ...(entry.headlessSetupId ? { headlessSetupId: entry.headlessSetupId } : {}), ...(entry.receiverGeneration ? { receiverGeneration: entry.receiverGeneration } : {}),
+      const configured = { ...binding, nativeEndpoint: nativeIdentity, interactive: entry.mode === 'interactive' && !!entry.receiverGeneration, agentId: entry.agentId, ...(entry.headlessSetupId ? { headlessSetupId: entry.headlessSetupId } : {}), ...(entry.receiverGeneration ? { receiverGeneration: entry.receiverGeneration } : {}),
         ...(entry.directory ? { directory: resolve(entry.directory) } : {}), agentInstructions: () => nodeAgentInstructions({ directTools: directWorkerTools, cli }),
       workerInstructions: execution => directWorkerTools ? v2WorkerInstructions(execution) :
         `Read and check cancellation: ${cli} read --execution ${quote(execution.id)} --run ${quote(execution.runId)}\n` +
@@ -206,6 +261,9 @@ try {
         (execution.childExecutionIds?.length ? `Inspect supplied child receipts and refresh with ${cli} children --execution ${quote(execution.id)} --run ${quote(execution.runId)}. Only children with explicit agent review grants may be decided using ${cli} review-child --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key KEY --file JSON with {id,expectedRevision,candidate,decision,reason}. Others require the human. Final root review remains human.\n` : '') +
         `Use the assigned scope. Do not read credentials. When read returns inputRevision, pass --input-revision with that exact value on subsequent worker mutations. A stale revision means new human steering must be read first. To ask asynchronously, create JSON {"prompt":"...","humanRequired":false} and call ${cli} ask --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key QUESTION_KEY --file /absolute/question.json.\n` +
         `Otherwise write JSON {"candidate":"EXACT_CANDIDATE","summary":"RESULT"} and call ${cli} submit --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key RESULT_KEY --file /absolute/result.json. After ask or submit finish this turn immediately.\n` };
+      if (!workers.some(existing => existing.agentId === worker.agentId && existing.sessionId === worker.sessionId && existing.bindingId === worker.bindingId)) workers.push(worker);
+      contextFiles.set(entry.id, contextFile);
+      if (entry.harness === 'opencode-v2-owned') ownedDefinitions.set(entry.agentId, { entry, contextFile, failures: 0 });
       nativeEndpoints.set(nativeIdentity, entry.agentId);
       historicalBindings.set(entry.id, configured);
       if (!entry.receiverGeneration) bindings.set(entry.agentId, configured);
@@ -217,34 +275,70 @@ try {
       !['native_finished', 'settled', 'settled_waiting'].includes(work.state)) || journal.terminalUnresolvedWorkForBinding(id);
     const publishWorkerIndex = config.identityVersion === 2 ? receiverWorkerIndex({ path: join(directory, 'worker-index.json'),
       nodeId: config.nodeId, bindings, historicalBindings, contextFiles }) : () => {};
-    const refreshReceivers = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, loadBinding, publishWorkerIndex,
+    const registerPendingConfiguredBindings = async ({ startup = false } = {}) => {
+      if (!backendConnected) return;
+      let indexChanged = false;
+      for (const [entry, retryAt] of pendingConfiguredRegistrations) {
+        if (receivers.isDeleted(entry.agentId) || receivers.get(`retired-binding:${entry.id}`)) {
+          pendingConfiguredRegistrations.delete(entry);
+          deferredBindings.delete(entry);
+          continue;
+        }
+        const binding = bindings.get(entry.agentId);
+        if (binding?.id !== entry.id || Date.now() < retryAt) continue;
+        try {
+          if (!await registerConfiguredBinding(entry, binding)) {
+            unloadConfiguredBinding(entry);
+            indexChanged = true;
+          }
+          pendingConfiguredRegistrations.delete(entry);
+        } catch (error) {
+          if (transientBindingError(error) || (!startup && error.code === 'maintenance')) {
+            pendingConfiguredRegistrations.set(entry, Date.now() + 5_000);
+            reportPhaseError('node.load_binding', error);
+          } else if (startup) throw error;
+          else {
+            blockConfiguredBinding(entry, error);
+            indexChanged = true;
+          }
+        }
+      }
+      if (indexChanged) publishWorkerIndex(receivers.deletedSet(), receivers.retiredSet());
+    };
+    let initialRefresh = true;
+    const refreshReceivers = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, publishWorkerIndex,
+      loadBinding: async entry => {
+        // The startup loop already attempted these entries. Let the refresh
+        // timer back off before retrying native I/O.
+        if (deferredBindings.has(entry) && initialRefresh) return;
+        const loaded = await loadBinding(entry);
+        if (loaded) deferredBindings.delete(entry);
+        return loaded;
+      },
+      extraBindings: () => [...deferredBindings, ...receivers.list('headless-op').flatMap(op => op.binding ? [op.binding] : [])],
+      onExtraBindingError: (error, entry) => {
+        if (deferredBindings.has(entry) && !transientBindingError(error)) blockConfiguredBinding(entry, error);
+        else if (entry.headlessSetupId) console.error(JSON.stringify({ code: 'headless_binding_blocked', agentId: entry.agentId }));
+        else reportPhaseError('node.load_binding', error);
+      },
       reportError: error => reportPhaseError('node.load_binding', error) });
     const hotLoadBinding = receiverHotLoad({ receivers, loadBinding, publishWorkerIndex });
-    for (const entry of config.bindings) await loadBinding(entry);
-    for (const op of receivers.list('headless-op')) if (op.binding) {
-      try { await loadBinding(op.binding); }
-      catch { console.error(JSON.stringify({ code: 'headless_binding_blocked', agentId: op.binding.agentId })); }
-    }
-    await refreshReceivers();
-    if (connectedAtStartup) {
-      for (const entry of config.bindings) {
-        if (!bindings.has(entry.agentId)) continue;
-        let agent;
-        try { agent = await api('GET', `/v1/agents/${encodeURIComponent(entry.agentId)}`); }
-        catch (error) {
-          if (error.status !== 404) throw error;
-          requireValue(!maintenance(), 'maintenance', 'Do not register a new configured agent during upgrade health checks', 503);
-          agent = await api('POST', '/v1/commands', { key: `agent-register:${digest([config.nodeId, entry.agentId])}`,
-            action: 'agent.register', payload: { id: entry.agentId, nodeId: config.nodeId, name: entry.name ?? entry.agentId,
-              capabilities: entry.capabilities ?? [], mode: entry.mode ?? 'headless',
-              ...(bindings.get(entry.agentId)?.identity?.directory || entry.directory ? { directory: enrolledDirectory(bindings.get(entry.agentId)) } : {}) } });
+    for (const entry of config.bindings) {
+      try {
+        if (await loadBinding(entry) === undefined) {
+          if (receivers.isDeleted(entry.agentId) || receivers.get(`retired-binding:${entry.id}`)?.state === 'retired') pendingConfiguredRegistrations.delete(entry);
+          else deferredBindings.add(entry);
         }
-        requireValue(agent.nodeId === config.nodeId, 'agent_owner_changed', 'Agent belongs to another node');
-        heartbeat.remember(agent);
-        if (agent.directory) requireValue(agent.directory === enrolledDirectory(bindings.get(entry.agentId)),
-          'agent_directory_changed', 'Configured native directory differs from enrolled folder');
+      } catch (error) {
+        if (!transientBindingError(error)) throw error;
+        deferredBindings.add(entry);
+        reportPhaseError('node.load_binding', error);
       }
     }
+    const startupRefreshComplete = await refreshReceivers();
+    initialRefresh = false;
+    await registerPendingConfiguredBindings({ startup: true });
+    startupIncomplete = !startupRefreshComplete || pendingConfiguredRegistrations.size > 0;
     if (existsSync(socketPath)) {
       requireValue(lstatSync(socketPath).isSocket(), 'socket_conflict', 'Node socket path is not a socket');
       unlinkSync(socketPath);
@@ -315,7 +409,25 @@ try {
             instanceId: info.instanceId, admissionsPaused: paused, observedAt: new Date().toISOString() });
           reportedPause = paused;
         });
-        await phase('node.refresh_receivers', {}, refreshReceivers);
+        let bindingsReady = false;
+        await phase('node.refresh_receivers', {}, async () => {
+          if (!backendConnected && Date.now() >= nextBackendProbe) {
+            try {
+              const fresh = await api('GET', '/v1/info');
+              requireValue(fresh.instanceId === info.instanceId && fresh.protocol === info.protocol,
+                'backend_identity_mismatch', 'Node backend scope changed');
+              backendConnected = true;
+              journal.bumpSettingsEpoch();
+            } catch (error) { reportPhaseError('node.refresh_receivers', error); }
+            finally { nextBackendProbe = Date.now() + 5_000; }
+          }
+          bindingsReady = await refreshReceivers();
+        });
+        if (!maintenance() && pendingConfiguredRegistrations.size) await phase('node.register_configured_bindings', {}, () => registerPendingConfiguredBindings());
+        if (startupIncomplete && bindingsReady && !pendingConfiguredRegistrations.size) {
+          startupIncomplete = false;
+          console.log(JSON.stringify({ state: 'bindings_recovered', bindings: bindings.size }));
+        }
         if (maintenance()) await phase('node.maintenance_sync', {}, async () => { await journal.flush(api); await journal.poll(api); });
         else await phase('node.tick_node', {}, () => tickNode(journal, api, resolveBinding));
         if (maintenance()) return;
@@ -384,10 +496,14 @@ try {
         await phase('node.owned_lifecycle', {}, ownedLifecycle);
         const heartbeatCycle = async () => {
           lastHeartbeat = Date.now();
+          const herdrCache = createHerdrSnapshotCache(herdrInventory);
           await heartbeat.cycle(lastHeartbeat, info, (agentId, binding) =>
-            binding.identity?.sessionId ?? config.bindings.find(entry => entry.agentId === agentId).conversationId);
-          if (config.herdr?.socketPath) await withSpan('node.herdr_inventory', {}, async () => publishHerdrInventory(api,
-            { ...config.herdr, nodeId: config.nodeId }, await herdrInventory(config.herdr.socketPath)));
+            binding.identity?.sessionId ?? config.bindings.find(entry => entry.agentId === agentId).conversationId, herdrCache);
+          if (config.herdr?.socketPath) await withSpan('node.herdr_inventory', {}, async () => {
+            const snapshot = await herdrCache.getSnapshot(config.herdr.socketPath);
+            requireValue(snapshot, 'herdr_inventory_unavailable', 'Herdr inventory unavailable');
+            return publishHerdrInventory(api, { ...config.herdr, nodeId: config.nodeId }, snapshot);
+          });
         };
         if (Date.now() - lastHeartbeat >= 5000) await phase('node.heartbeat_cycle', { binding_count: bindings.size }, heartbeatCycle);
       };

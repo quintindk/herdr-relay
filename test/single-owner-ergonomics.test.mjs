@@ -15,9 +15,14 @@ import { archiveStaleAgents } from '../src/agent-lifecycle.mjs';
 import { SIMPSONS_POOL, pickSimpsonsName } from '../src/simpsons-names.mjs';
 import { call } from '../src/client.mjs';
 
-test('Simpsons name pool has 41 characters (excluding pinned homer/carl/willie), avoids active names, and handles exhaustion', () => {
-  assert.equal(SIMPSONS_POOL.length, 41);
-  for (const reserved of ['homer', 'carl', 'willie']) assert.equal(SIMPSONS_POOL.includes(reserved), false);
+test('Simpsons name pool has 38 unique characters including frink and hibbert, excludes pinned names, avoids active names, and handles exhaustion', () => {
+  assert.equal(SIMPSONS_POOL.length, 38);
+  for (const reserved of ['homer', 'carl', 'willie', 'lenny', 'barney', 'otto', 'skinner', 'smithers']) {
+    assert.equal(SIMPSONS_POOL.includes(reserved), false, `${reserved} is pinned`);
+  }
+  assert.equal(SIMPSONS_POOL.includes('frink'), true);
+  assert.equal(SIMPSONS_POOL.includes('hibbert'), true);
+  assert.equal(new Set(SIMPSONS_POOL).size, SIMPSONS_POOL.length);
   const first = pickSimpsonsName('herdr-relay', [], { random: () => 0 });
   assert.equal(first, 'herdr-relay-bart');
   const second = pickSimpsonsName('herdr-relay', ['herdr-relay-bart'], { random: () => 0 });
@@ -125,10 +130,11 @@ test('single-call interactive-spawn auto-generates IDs, Simpsons name, git workt
     return binding && { ...binding, native: { snapshot: async () => ({ idle: true, inbox: [], messages: [] }) } };
   };
 
-  for (let i = 0; i < 12 && store.get('provision_request', req.id).state !== 'ready'; i++) {
+  const tick = async () => {
     for (const r of store.all('provision_request')) receivers.put(`interactive-request:${r.id}`, r);
     await tickInteractive(journal, api, { stateDirectory: root, herdr: { socketPath: join(root, 'herdr.sock') } }, resolveBinding, { rpc, native });
-  }
+  };
+  for (let i = 0; i < 12 && store.get('provision_request', req.id).state !== 'ready'; i++) await tick();
   const ready = store.get('provision_request', req.id);
   assert.equal(ready.state, 'ready', `Expected ready, op=${JSON.stringify(receivers.get(`interactive-op:${req.id}`))}`);
   assert.ok(existsSync(join(req.directory, '.git')), 'git worktree created');
@@ -136,6 +142,32 @@ test('single-call interactive-spawn auto-generates IDs, Simpsons name, git workt
   assert.equal(store.get('agent', ready.agentId).ephemeral, true);
   assert.equal(ready.dispatchedExecutionId, req.initialTask.executionId);
   assert.equal(store.get('execution', req.initialTask.executionId).targetAgentId, ready.agentId);
+
+  const agent = view.agents[0];
+  agent.agent_status = 'idle';
+  const ensured = (await call({ socketPath, token: 'tok' }, 'POST', '/agent/interactive-spawn', {
+    agentId: ready.agentId, instance: 'ensure', instructions: 'Check the follow-up.',
+  })).receipt;
+  const phase = () => receivers.get(`interactive-op:${ensured.id}`)?.phase;
+  for (let i = 0; i < 8 && phase() !== 'opening'; i++) await tick();
+  assert.equal(phase(), 'opening');
+  agent.interactive_ready = false;
+  await tick(); assert.equal(phase(), 'opening');
+  delete agent.interactive_ready;
+  agent.launch_pending = true;
+  await tick(); assert.equal(phase(), 'opening');
+  agent.launch_pending = false;
+  await tick(); assert.equal(phase(), 'attaching');
+  await tick(); assert.equal(phase(), 'verifying');
+  await tick(); assert.equal(phase(), 'ready');
+  const reused = store.get('provision_request', ensured.id);
+  assert.equal(reused.state, 'ready');
+  assert.equal(reused.receipt.reused, true);
+  assert.equal(reused.receipt.paneId, ready.receipt.paneId);
+  assert.equal(reused.receipt.bindingId, ready.receipt.bindingId);
+  assert.equal(reused.dispatchedExecutionId, ensured.initialTask.executionId);
+  assert.equal(store.get('execution', ensured.initialTask.executionId).targetAgentId, ready.agentId);
+  assert.equal(view.agents.length, 1);
 });
 
 test('agent lifecycle supports pinned, ephemeral, non-destructive auto-age-out, visibility, capacity, and reactivation', t => {
