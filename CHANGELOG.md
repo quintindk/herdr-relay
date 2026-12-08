@@ -2,12 +2,32 @@
 
 ## 0.5.1 — 8 December 2026
 
-- Sync `SIMPSONS_POOL` with the pinned fleet roster. Remove `lenny`, `barney`
-  and `otto` (pinned per-machine scratch agents) and `hibbert` (pinned for
-  Scriptorium). Restore `frink`, bringing the pool to 38 characters.
-- Fix notice head-of-line blocking. Unconfirmed notices expire after 60 seconds
-  once the receiving chat is idle and its inbox is empty, without resending.
-  Expired and conflicted notices no longer block later deliveries or work.
+- Sync `SIMPSONS_POOL` with the pinned fleet roster. Remove pinned `lenny`,
+  `barney`, `otto` and `skinner`, and restore `frink` and `hibbert`. The pool
+  contains 38 unique characters.
+- Fix notice head-of-line blocking (REL-456). An unconfirmed notice moves to
+  `expired` after 60 seconds if the receiving chat is idle and its inbox is
+  empty, without resending. Expired and conflicted notices no longer block work.
+- Allow single-owner headless management from coordinators and operators across
+  joined nodes, including the standalone operator CLI without
+  `OPENCODE_SESSION_ID`. Route results consistently to cross-node requesters and
+  tear down headless workers with one `agent.delete` command (REL-457).
+- Recover stuck scheduled headless occurrences with anchored reverse tail
+  snapshots for OpenCode sessions over 10,000 messages, bounded conflict and
+  observation timeouts, and cancellation-race reconciliation. Deleting a
+  headless worker cancels outstanding scheduled executions and their
+  materialised tasks (REL-461).
+- Tolerate OpenCode `projectID` drift when `(sessionId, directory, createdAt)` is
+  unchanged, preventing false `unknown` availability. Accept omitted
+  `interactive_ready` on live Herdr panes, resolve checkpoint `driverSocket` on
+  managed nodes and reuse live same-session receivers on `instance: "ensure"`
+  refresh (REL-463).
+- Each joined node checks its own live Herdr sockets and uses OpenCode
+  `time.updated` to mark an interactive agent confirmed outside the reporting
+  node's live Herdr sockets `Offline` after more than one inactive day. After
+  seven days, Relay automatically deletes eligible non-pinned agents, freeing
+  names and `maxAgents` slots and allowing reuse despite historical `ready`
+  preparations.
 - Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
   unchanged.
 
