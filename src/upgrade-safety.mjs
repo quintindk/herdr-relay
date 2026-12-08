@@ -70,7 +70,7 @@ export function inspectDatabase(path, role, { checkIntegrity = true } = {}) {
         ['native_finished', 'settled_waiting'].includes(w.state) && w.observation?.state !== 'finished') blockers.push({ kind: 'native_work', id: w.id, state: w.state });
     }
     for (const row of db.prepare('SELECT id,state,data FROM notices').all()) {
-      if (!['pending', 'settled', 'obsolete'].includes(row.state) || row.state === 'pending' && JSON.parse(row.data).invocation) blockers.push({ kind: 'notice', id: row.id, state: row.state });
+      if (!['pending', 'settled', 'obsolete', 'expired'].includes(row.state) || row.state === 'pending' && JSON.parse(row.data).invocation) blockers.push({ kind: 'notice', id: row.id, state: row.state });
     }
     const refusedPublications = [];
     for (const row of db.prepare("SELECT key,hash,state,data FROM outbox WHERE state NOT IN ('recorded','superseded')").all()) {

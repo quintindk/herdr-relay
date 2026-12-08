@@ -1,7 +1,7 @@
 import { digest, now, requireValue } from './protocol.mjs';
 import { reconcileObservationConflict } from './native-observation-recovery.mjs';
 import { reconcileInteractiveWork, installInteractionPublicationGuard } from './native-interaction.mjs';
-import { abandonedWork, reservesBinding } from './node-journal.mjs';
+import { abandonedWork, hasActiveNoticeForBinding, reservesBinding } from './node-journal.mjs';
 import { childTerminal, peerExecutions } from './collaboration.mjs';
 import { withSpan } from './telemetry.mjs';
 import { deferSnapshot, saveIncompleteSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
@@ -167,8 +167,7 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
         return;
       }
       const snapshot = await binding.native.snapshot();
-      if (journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-        .some(row => JSON.parse(row.data).bindingId === binding.id)) return;
+      if (hasActiveNoticeForBinding(journal, binding.id)) return;
       // A backend-accepted run holds the exclusive reservation even
       // without a prompt. /work/current and reconcileInteractiveWork require
       // one owner. Keep siblings gated until that run settles or is cancelled.

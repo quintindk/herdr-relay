@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NodeJournal } from '../src/node-journal.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { BackendStore } from '../src/backend-store.mjs';
+import { tickAutomation } from '../src/node-automation.mjs';
+import { tickNode } from '../src/node-execution.mjs';
+import { DEFAULT_NOTICE_OBSERVATION_TIMEOUT_MS, NodeJournal } from '../src/node-journal.mjs';
 import { tickAgentNotices } from '../src/node-notices.mjs';
+import { NodeRunResultMessages } from '../src/node-run-result-messages.mjs';
+import { installLocalSchedule } from '../src/node-schedules.mjs';
+import { inspectDatabase } from '../src/upgrade-safety.mjs';
 
 test('addressed question delivers one bounded initiating-agent turn and refuses resend after lost native reply', async () => {
   const journal = new NodeJournal(':memory:', { nodeId: 'desktop', instanceId: 'backend' });
@@ -76,5 +84,144 @@ test('execution completion, failure, and human-addressed question push durable w
     assert.match(sends[2].prompt, /worker-3.*Approve production deploy/s);
     const states = journal.db.prepare('SELECT state FROM notices').all().map(r => r.state);
     assert.deepEqual(states, ['settled', 'settled', 'settled']);
+  } finally { journal.close(); }
+});
+
+const startedAt = Date.parse('2026-12-08T09:00:00Z');
+const timeoutAt = startedAt + DEFAULT_NOTICE_OBSERVATION_TIMEOUT_MS;
+const unconfirmed = { state: 'uncertain', reason: 'message_not_observed' };
+const finished = { state: 'finished', outcome: 'succeeded', messageId: 'terminal' };
+
+function outcomeNotice(journal, patch = {}) {
+  const notice = { id: 'earlier', state: 'observing', kind: 'execution_outcome', agentId: 'agent',
+    bindingId: 'binding', nativeConversationId: 'chat', invocation: { messageId: 'msg_earlier',
+      createdAt: new Date(startedAt).toISOString() }, ...patch };
+  journal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run(notice.id, notice.state, JSON.stringify(notice));
+  return notice;
+}
+
+function noticeFixture(t, state = 'observing', kind) {
+  const backend = kind === 'execution' ? new BackendStore(':memory:') : null;
+  if (backend) t.after(() => backend.close());
+  const journal = new NodeJournal(':memory:', { nodeId: 'node', instanceId: backend?.instance ?? 'backend' });
+  t.after(() => journal.close());
+  outcomeNotice(journal, { state, error: state === 'uncertain' ? 'native_delivery_uncertain' : null });
+  const sends = [], snapshot = { idle: true, inbox: [], messages: [] };
+  const f = { backend, journal, sends, snapshot, clock: startedAt, observation: unconfirmed };
+  const binding = { id: 'binding', agentId: 'agent', identity: { sessionId: 'chat' },
+    native: { snapshot: async () => snapshot, send: async invocation => { sends.push(invocation); return { id: invocation.messageId }; } },
+    observe: (_snapshot, invocation) => invocation.messageId === 'msg_earlier' ? f.observation : finished };
+  f.resolve = async () => binding;
+  f.tick = () => tickAgentNotices(journal, async () => assert.fail('Outcome notices need no backend request'), f.resolve, { clock: () => f.clock });
+  f.notice = (id = 'earlier') => JSON.parse(journal.db.prepare('SELECT data FROM notices WHERE id=?').get(id).data);
+  return f;
+}
+
+test('an unconfirmed execution outcome only expires after the timeout and when the chat is idle with an empty inbox', async t => {
+  const f = noticeFixture(t);
+  f.clock = timeoutAt - 1;
+  await f.tick();
+  assert.equal(f.notice().state, 'observing');
+  f.clock = timeoutAt + 1;
+  f.snapshot.idle = false;
+  await f.tick();
+  assert.equal(f.notice().state, 'observing');
+  f.snapshot.idle = true;
+  f.snapshot.inbox = [{ id: 'queued' }];
+  await f.tick();
+  assert.equal(f.notice().state, 'observing');
+  f.snapshot.inbox = [];
+  await f.tick();
+  assert.equal(f.notice().state, 'expired');
+  assert.equal(f.notice().error, 'native_observation_timeout');
+  assert.deepEqual(f.notice().observation, unconfirmed);
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+});
+
+test('an uncertain execution outcome that lands returns to observing even after the timeout', async t => {
+  const f = noticeFixture(t, 'uncertain');
+  f.clock = timeoutAt + 1;
+  f.observation = { state: 'observed' };
+  await f.tick();
+  assert.equal(f.notice().state, 'observing');
+  assert.equal(f.notice().error, null);
+  f.observation = finished;
+  await f.tick();
+  assert.equal(f.notice().state, 'settled');
+  assert.deepEqual(f.sends, []);
+});
+
+const admissions = {
+  notice(_t, f) {
+    outcomeNotice(f.journal, { id: 'later', state: 'pending', invocation: undefined, executionId: 'later' });
+    return f.tick;
+  },
+  execution(_t, f) {
+    const { backend } = f;
+    const owner = backend.authenticate(backend.bootstrap().token);
+    const cmd = (actor, key, action, payload) => backend.command(actor, { key, action, payload });
+    cmd(owner, 'node', 'node.enrol', { id: 'node', name: 'Node' });
+    const node = backend.authenticate(backend.enrolCredential(owner, 'node', 'credential').token);
+    cmd(node, 'agent', 'agent.register', { id: 'agent', nodeId: 'node', name: 'Agent', mode: 'headless' });
+    cmd(owner, 'task', 'task.create', { id: 'task', title: 'Work' });
+    cmd(owner, 'request', 'execution.request', { id: 'later', taskId: 'task', taskRevision: 1, targetAgentId: 'agent', instructions: 'Do work' });
+    const api = async (method, path, body) => {
+      if (method === 'POST') return backend.command(node, body);
+      if (path === '/v1/snapshot') return backend.snapshot();
+      if (path.startsWith('/v1/executions/')) return backend.get('execution', path.split('/').at(-1));
+      if (path.startsWith('/v1/tasks/')) return backend.get('task', path.split('/').at(-1));
+      return backend.events({ cursor: new URL(path, 'http://local').searchParams.get('cursor') ?? undefined });
+    };
+    return () => tickNode(f.journal, api, f.resolve);
+  },
+  schedule(_t, f) {
+    installLocalSchedule(f.journal, { id: 'job', revision: 1, nodeId: 'node', targetAgentId: 'agent', enabled: true,
+      at: new Date(startedAt).toISOString(), instructions: 'Run scheduled job' }, startedAt);
+    return () => tickAutomation(f.journal, f.resolve, f.clock);
+  },
+  'run-result delivery'(_t, f) {
+    const messages = new NodeRunResultMessages();
+    const item = { id: 'report', scheduleId: 'job', occurrenceId: 'occurrence', outcome: 'succeeded', summary: 'Job finished',
+      resultDigest: 'result', recipient: { nodeId: 'node', agentId: 'agent', bindingId: 'binding', conversationId: 'chat' } };
+    const api = async () => ({ items: [item], epoch: 'epoch' });
+    return () => messages.tick(f.journal, api, f.resolve);
+  },
+};
+
+for (const [kind, makeAdmission] of Object.entries(admissions)) {
+  test(`an observing notice fences ${kind} on its binding but expiry releases it immediately`, async t => {
+    const f = noticeFixture(t, 'observing', kind);
+    const admit = makeAdmission(t, f);
+    await admit();
+    assert.deepEqual(f.sends, []);
+    f.clock = timeoutAt;
+    await f.tick();
+    assert.equal(f.notice().state, 'expired');
+    if (kind !== 'notice') await admit(); // The next admission pass needs no extra notice tick.
+    assert.equal(f.sends.length, 1);
+    assert.notEqual(f.sends[0].messageId, 'msg_earlier');
+  });
+
+  test(`a terminal notice conflict never blocks ${kind} on its binding`, async t => {
+    const f = noticeFixture(t, 'conflict', kind);
+    await makeAdmission(t, f)();
+    assert.equal(f.notice().state, 'conflict');
+    assert.equal(f.sends.length, 1);
+    assert.notEqual(f.sends[0].messageId, 'msg_earlier');
+  });
+}
+
+test('an expired notice with a retained native invocation is not an upgrade blocker', t => {
+  const root = mkdtempSync('/tmp/opencode/notice-upgrade-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'node.sqlite');
+  const journal = new NodeJournal(path, { nodeId: 'node', instanceId: 'backend' });
+  try {
+    const notice = outcomeNotice(journal);
+    assert.deepEqual(inspectDatabase(path, 'node').blockers, [{ kind: 'notice', id: notice.id, state: 'observing' }]);
+    journal.db.prepare('UPDATE notices SET state=?,data=? WHERE id=?').run('expired',
+      JSON.stringify({ ...notice, state: 'expired', error: 'native_observation_timeout', observation: unconfirmed }), notice.id);
+    assert.deepEqual(inspectDatabase(path, 'node').blockers, []);
   } finally { journal.close(); }
 });

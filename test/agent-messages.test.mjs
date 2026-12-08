@@ -13,13 +13,13 @@ import plugin from '../packages/opencode-relay/server.mjs';
 import { startBackend } from '../src/backend-service.mjs';
 import { nativeBackendClient } from '../src/backend-client.mjs';
 
-function fixture(t, disk = false) {
+function fixture(t, disk = false, { sender = 'source', recipient = 'target' } = {}) {
   const root = mkdtempSync('/tmp/opencode/messages-');
   const store = new BackendStore(':memory:');
   const owner = store.authenticate(store.bootstrap().token);
   const cmd = (actor, key, action, payload) => store.command(actor, { key, action, payload });
   const nodes = {}, agents = {};
-  for (const name of ['source', 'target', 'foreign']) {
+  for (const name of [sender, recipient, 'foreign']) {
     cmd(owner, `node-${name}`, 'node.enrol', { id: name, name });
     nodes[name] = store.authenticate(store.enrolCredential(owner, name, `token-${name}`).token);
     cmd(owner, `agent-${name}`, 'agent.enrol', { id: name, nodeId: name, name, directory: `/${name}` });
@@ -29,29 +29,29 @@ function fixture(t, disk = false) {
   const f = { root, store, owner, cmd, nodes, agents, sends: [], idle: true, outcome: 'succeeded', observed: true };
   f.journalFile = disk ? join(root, 'node.sqlite') : ':memory:';
   f.open = () => {
-    f.journal = new NodeJournal(f.journalFile, { nodeId: 'target', instanceId: store.instance });
-    f.journal.db.prepare('INSERT OR REPLACE INTO settings VALUES (?,?)').run('receiver:target', JSON.stringify({ state: 'active', bindingId: 'binding-target', generation: 1 }));
+    f.journal = new NodeJournal(f.journalFile, { nodeId: recipient, instanceId: store.instance });
+    f.journal.db.prepare('INSERT OR REPLACE INTO settings VALUES (?,?)').run(`receiver:${recipient}`, JSON.stringify({ state: 'active', bindingId: `binding-${recipient}`, generation: 1 }));
   };
   f.open();
-  f.send = (key = 'one', changes = {}) => cmd(nodes.source, key, 'message.send', { id: `message-${key}`, senderAgentId: 'source',
-    sourceConversationId: 'ses_source', sourceBindingRevision: 1, recipientAgentId: 'target', kind: 'status',
+  f.send = (key = 'one', changes = {}) => cmd(nodes[sender], key, 'message.send', { id: `message-${key}`, senderAgentId: sender,
+    sourceConversationId: `ses_${sender}`, sourceBindingRevision: 1, recipientAgentId: recipient, kind: 'status',
     subject: 'Management connectivity recovered', body: 'Bridge running. Workload readiness remains unverified.', ...changes });
   f.api = async (method, path, body) => {
     if (method === 'POST') {
       if (f.beforeCommand) { const hook = f.beforeCommand; f.beforeCommand = null; hook(body); }
-      const result = store.command(nodes.target, body);
+      const result = store.command(nodes[recipient], body);
       if (f.loseBackendReply && body.action === f.loseBackendReply) { f.loseBackendReply = false; throw Error('Lost backend reply'); }
       return result;
     }
     return store.get('message', decodeURIComponent(path.split('/').at(-1)));
   };
-  f.resolve = async () => f.offline ? null : ({ id: 'binding-target', agentId: 'target', receiverGeneration: 1, identity: { sessionId: f.conversation ?? 'ses_target' },
+  f.resolve = async () => f.offline ? null : ({ id: `binding-${recipient}`, agentId: recipient, receiverGeneration: 1, identity: { sessionId: f.conversation ?? `ses_${recipient}` },
     native: { snapshot: async () => ({ idle: f.idle, inbox: [], messages: [] }), send: async invocation => {
       f.sends.push(invocation);
       if (f.lostNativeReply) throw Error('Lost native reply');
-    } }, observe: () => f.observed ? { state: 'finished', outcome: f.outcome } : { state: 'uncertain', reason: 'message_not_observed' } });
+    } }, observe: (_snapshot, invocation) => f.observe?.(invocation) ?? (f.observed ? { state: 'finished', outcome: f.outcome } : { state: 'uncertain', reason: 'message_not_observed' }) });
   f.consume = () => f.journal.reconcileSnapshot(store.snapshot());
-  f.tick = () => tickAgentNotices(f.journal, f.api, f.resolve);
+  f.tick = options => tickAgentNotices(f.journal, f.api, f.resolve, options);
   t.after(() => { f.journal.close(); store.close(); rmSync(root, { recursive: true, force: true }); });
   return f;
 }
@@ -176,6 +176,299 @@ test('lost native response and journal restart observe the same intent without d
   assert.equal(f.sends.length, 1);
   f.observed = true; await f.tick(); assert.equal(f.sends.length, 1);
   assert.equal(f.store.get('message', 'message-one').state, 'delivered');
+});
+
+const notObserved = { state: 'uncertain', reason: 'message_not_observed' };
+const succeeded = { state: 'finished', outcome: 'succeeded' };
+const readNotice = (journal, id) => JSON.parse(journal.db.prepare('SELECT data FROM notices WHERE id=?').get(id).data);
+
+test('REL-456: an unobserved execution outcome expires and delivers Lisa’s reply to Smithers on the same tick', async t => {
+  const f = fixture(t, false, { sender: 'lisa', recipient: 'smithers' });
+  const original = f.cmd(f.nodes.smithers, 'original', 'message.send', { id: 'original', senderAgentId: 'smithers',
+    sourceConversationId: 'ses_smithers', sourceBindingRevision: 1, recipientAgentId: 'lisa', replyPolicy: 'once', body: 'Did it work?' });
+  f.cmd(f.nodes.lisa, 'admit-original', 'message.admit', { id: original.id, expectedRevision: original.revision,
+    bindingId: 'binding-lisa', conversationId: 'ses_lisa', bindingRevision: 1, nativeMessageId: 'msg-original' });
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let clock = start;
+  const options = { clock: () => clock, observationTimeoutMs: 1_000 };
+  f.observe = invocation => invocation.noticeKind === 'execution_outcome' ? notObserved : succeeded;
+  f.journal.consume({ cursor: 'outcome', items: [{ id: 'completed', type: 'execution.complete', entityId: 'execution', revision: 3, data: {
+    id: 'execution', revision: 3, taskId: 'task', targetAgentId: 'lisa', originAgentId: 'smithers', originNodeId: 'smithers',
+    originConversation: 'ses_smithers', state: 'completed', result: { candidate: 'result', summary: 'Done' },
+  } }] });
+  const { id: outcomeId } = JSON.parse(f.journal.db.prepare('SELECT data FROM notices').get().data);
+  await f.tick(options);
+  const outcome = readNotice(f.journal, outcomeId);
+  assert.equal(outcome.state, 'observing');
+  assert.equal(outcome.invocation.createdAt, new Date(start).toISOString());
+
+  const reply = f.send('reply', { replyToMessageId: original.id, body: 'Yes, cleanly.' });
+  f.consume();
+  await f.tick(options);
+  assert.equal(f.store.get('message', reply.id).state, 'queued');
+  assert.equal(f.sends.length, 1);
+
+  clock += 1_000;
+  await f.tick(options);
+  assert.equal(readNotice(f.journal, outcomeId).state, 'expired');
+  assert.equal(readNotice(f.journal, outcomeId).error, 'native_observation_timeout');
+  const delivered = f.store.get('message', reply.id);
+  assert.equal(delivered.state, 'delivered');
+  assert.equal(delivered.delivery.conversationId, 'ses_smithers');
+  assert.equal(delivered.replyToMessageId, original.id);
+  assert.deepEqual(f.sends.map(invocation => invocation.noticeKind), ['execution_outcome', 'message']);
+  assert.match(f.sends[1].prompt, /Yes, cleanly\./);
+});
+
+test('an execution outcome expires before admitting a peer message inserted earlier on the same binding', async t => {
+  const f = fixture(t), message = f.send();
+  f.consume();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  const outcome = { id: 'later-outcome', kind: 'execution_outcome', agentId: 'target', bindingId: 'binding-target',
+    nativeConversationId: 'ses_target', state: 'observing', invocation: {
+      messageId: 'msg_outcome', createdAt: new Date(start).toISOString(), noticeKind: 'execution_outcome',
+    } };
+  f.journal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run(outcome.id, outcome.state, JSON.stringify(outcome));
+  assert.deepEqual(f.journal.db.prepare('SELECT id FROM notices ORDER BY rowid').all().map(row => row.id), [`message:${message.id}`, outcome.id]);
+  f.observe = invocation => invocation.noticeKind === 'execution_outcome' ? notObserved : succeeded;
+
+  await f.tick({ clock: () => start + 1_001, observationTimeoutMs: 1_000 });
+
+  assert.equal(readNotice(f.journal, outcome.id).state, 'expired');
+  assert.equal(readNotice(f.journal, `message:${message.id}`).state, 'settled');
+  assert.equal(f.store.get('message', message.id).state, 'delivered');
+  assert.deepEqual(f.sends.map(invocation => invocation.noticeKind), ['message']);
+});
+
+test('idle peer message observation timeout blocks that message without resending and releases the next one', async t => {
+  const f = fixture(t), first = f.send('first'), second = f.send('second');
+  f.consume();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let clock = start;
+  const options = { clock: () => clock, observationTimeoutMs: 1_000 };
+  f.observe = invocation => invocation.prompt.includes(first.id) ? notObserved : succeeded;
+  await f.tick(options);
+  assert.equal(f.store.get('message', first.id).state, 'uncertain');
+  assert.equal(f.store.get('message', second.id).state, 'queued');
+  const firstSend = f.sends[0];
+  assert.equal(firstSend.createdAt, new Date(start).toISOString());
+
+  clock += 1_000;
+  await f.tick(options);
+  const blocked = f.store.get('message', first.id);
+  assert.equal(blocked.state, 'blocked');
+  assert.match(blocked.delivery.evidence, /not observed before timeout while the receiving chat was idle/);
+  const expired = readNotice(f.journal, `message:${first.id}`);
+  assert.equal(expired.state, 'expired');
+  assert.equal(expired.error, 'native_observation_timeout');
+  assert.deepEqual(expired.invocation, firstSend);
+  assert.equal(f.store.get('message', second.id).state, 'delivered');
+  await f.tick(options);
+  assert.equal(f.sends.length, 2);
+  assert.match(f.sends[1].prompt, /message-second/);
+});
+
+test('a lost timeout receipt reconciles a blocked peer message to expired after journal restart', async t => {
+  const f = fixture(t, true), message = f.send();
+  const id = `message:${message.id}`;
+  f.consume();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let clock = start;
+  const options = { clock: () => clock, observationTimeoutMs: 1_000 };
+  f.observed = false;
+  await f.tick(options);
+  assert.equal(readNotice(f.journal, id).state, 'uncertain');
+  assert.equal(f.store.get('message', message.id).state, 'uncertain');
+
+  clock += 1_001;
+  f.loseBackendReply = 'message.progress';
+  await assert.rejects(f.tick(options), /Lost backend reply/);
+  assert.equal(f.store.get('message', message.id).state, 'blocked');
+  const interrupted = readNotice(f.journal, id);
+  assert.equal(interrupted.state, 'uncertain');
+  assert.equal(Object.hasOwn(interrupted, 'terminalState'), false);
+  assert.equal(interrupted.pendingProgress.terminalState, 'expired');
+  assert.equal(interrupted.pendingProgress.error, 'native_observation_timeout');
+  assert.equal(f.journal.receipt(interrupted.pendingProgress.key).state, 'pending');
+
+  f.journal.close(); f.open(); f.consume();
+  await f.tick(options);
+  const expired = readNotice(f.journal, id);
+  assert.equal(expired.state, 'expired');
+  assert.equal(expired.error, 'native_observation_timeout');
+  assert.equal(expired.pendingProgress, null);
+  assert.equal(f.store.get('message', message.id).state, 'blocked');
+  assert.equal(f.sends.length, 1);
+});
+
+test('a failed timeout GET cannot mask a later native conflict whose acknowledgement is lost', async t => {
+  const f = fixture(t, true), message = f.send();
+  const id = `message:${message.id}`;
+  f.consume();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let clock = start;
+  const options = { clock: () => clock, observationTimeoutMs: 1_000 };
+  f.observed = false;
+  await f.tick(options);
+  assert.equal(f.store.get('message', message.id).state, 'uncertain');
+
+  clock += 1_001;
+  let gets = 0;
+  const api = async (method, path, body) => {
+    if (method === 'GET' && path === `/v1/messages/${message.id}` && ++gets === 2) throw Error('Timeout progress GET failed');
+    return f.api(method, path, body);
+  };
+  await assert.rejects(tickAgentNotices(f.journal, api, f.resolve, options), /Timeout progress GET failed/);
+  assert.equal(f.store.get('message', message.id).state, 'uncertain');
+  const beforeConflict = readNotice(f.journal, id);
+  assert.equal(beforeConflict.state, 'uncertain');
+  assert.equal(beforeConflict.pendingProgress, undefined);
+  assert.equal(Object.hasOwn(beforeConflict, 'terminalState'), false);
+  assert.notEqual(beforeConflict.error, 'native_observation_timeout');
+  assert.equal(f.journal.db.prepare("SELECT COUNT(*) AS count FROM outbox WHERE state='pending'").get().count, 0);
+
+  f.observe = () => ({ state: 'conflict', reason: 'message_payload_mismatch' });
+  f.loseBackendReply = 'message.progress';
+  await assert.rejects(f.tick(options), /Lost backend reply/);
+  const blocked = f.store.get('message', message.id);
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.delivery.evidence, 'Native conversation or message identity conflicts with the original delivery intent');
+  const interrupted = readNotice(f.journal, id);
+  assert.equal(interrupted.pendingProgress.terminalState, 'conflict');
+  assert.equal(interrupted.pendingProgress.evidence, blocked.delivery.evidence);
+  assert.equal(f.journal.receipt(interrupted.pendingProgress.key).state, 'pending');
+
+  f.journal.close(); f.open(); f.consume();
+  await f.journal.flush(f.api);
+  assert.equal(f.journal.receipt(interrupted.pendingProgress.key).state, 'recorded');
+  await f.tick(options);
+  const conflict = readNotice(f.journal, id);
+  assert.equal(conflict.state, 'conflict');
+  assert.equal(conflict.error, 'native_delivery_conflict');
+  assert.equal(conflict.pendingProgress, null);
+  assert.equal(Object.hasOwn(conflict, 'terminalState'), false);
+  assert.deepEqual(f.store.get('message', message.id), blocked);
+  assert.equal(f.sends.length, 1);
+});
+
+test('replaying a terminal conflict takes precedence over native observation after restart', async t => {
+  const f = fixture(t, true), message = f.send();
+  const id = `message:${message.id}`;
+  f.consume();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let clock = start;
+  const options = { clock: () => clock, observationTimeoutMs: 1_000 };
+  f.observed = false;
+  await f.tick(options);
+  assert.equal(f.store.get('message', message.id).state, 'uncertain');
+
+  f.observe = () => ({ state: 'conflict', reason: 'message_payload_mismatch' });
+  f.beforeCommand = command => {
+    assert.equal(command.action, 'message.progress');
+    assert.equal(command.payload.state, 'blocked');
+    throw Error('POST failed before backend commit');
+  };
+  await assert.rejects(f.tick(options), /POST failed before backend commit/);
+  assert.equal(f.store.get('message', message.id).state, 'uncertain');
+  const { pendingProgress } = readNotice(f.journal, id);
+  assert.equal(pendingProgress.terminalState, 'conflict');
+  assert.equal(f.journal.receipt(pendingProgress.key).state, 'pending');
+
+  f.journal.close(); f.open(); f.consume();
+  clock += 1_001;
+  let snapshots = 0, observations = 0;
+  const resolve = f.resolve;
+  f.resolve = async () => {
+    const binding = await resolve();
+    const snapshot = binding.native.snapshot;
+    binding.native.snapshot = async () => { snapshots++; return snapshot(); };
+    return binding;
+  };
+  f.observe = () => { observations++; return notObserved; };
+  await f.tick(options);
+
+  assert.equal(f.journal.receipt(pendingProgress.key).state, 'recorded');
+  const blocked = f.store.get('message', message.id);
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.delivery.evidence, 'Native conversation or message identity conflicts with the original delivery intent');
+  const conflict = readNotice(f.journal, id);
+  assert.equal(conflict.state, 'conflict');
+  assert.equal(conflict.error, 'native_delivery_conflict');
+  assert.equal(conflict.pendingProgress, null);
+  assert.equal(snapshots, 0);
+  assert.equal(observations, 0);
+  assert.equal(f.sends.length, 1);
+});
+
+test('a conflict committed between message GETs takes precedence over native observation timeout', async t => {
+  const f = fixture(t), message = f.send();
+  f.consume();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let clock = start;
+  const options = { clock: () => clock, observationTimeoutMs: 1_000 };
+  f.observed = false;
+  await f.tick(options);
+  assert.equal(f.store.get('message', message.id).state, 'uncertain');
+
+  clock += 1_001;
+  let gets = 0;
+  const evidence = 'Native conversation or message identity conflicts with the original delivery intent';
+  const api = async (method, path, body) => {
+    assert.equal(method, 'GET', 'Reconciliation must not publish a second terminal command');
+    if (path === `/v1/messages/${message.id}` && ++gets === 2) {
+      const current = f.store.get('message', message.id);
+      f.cmd(f.nodes.target, 'concurrent-conflict', 'message.progress', { id: current.id, expectedRevision: current.revision,
+        nativeMessageId: current.delivery.nativeMessageId, state: 'blocked', evidence });
+    }
+    return f.api(method, path, body);
+  };
+  await tickAgentNotices(f.journal, api, f.resolve, options);
+
+  assert.equal(gets, 2);
+  const blocked = f.store.get('message', message.id);
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.delivery.evidence, evidence);
+  const conflict = readNotice(f.journal, `message:${message.id}`);
+  assert.equal(conflict.state, 'conflict');
+  assert.equal(conflict.error, null, 'No matching local intent exists from which to recover a more specific error');
+  assert.equal(conflict.pendingProgress, null);
+  assert.equal(f.sends.length, 1);
+});
+
+test('a peer message observed after timeout returns to observing and clears its native error', async t => {
+  const f = fixture(t), message = f.send();
+  f.consume();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let clock = start;
+  const options = { clock: () => clock, observationTimeoutMs: 1_000 };
+  f.lostNativeReply = true;
+  await f.tick(options);
+  const id = `message:${message.id}`;
+  assert.equal(readNotice(f.journal, id).state, 'uncertain');
+  assert.equal(readNotice(f.journal, id).error, 'native_delivery_uncertain');
+  clock += 2_000;
+  f.observe = () => ({ state: 'observed' });
+  await f.tick(options);
+  assert.equal(readNotice(f.journal, id).state, 'observing');
+  assert.equal(readNotice(f.journal, id).error, null);
+  assert.equal(f.store.get('message', message.id).state, 'uncertain');
+  f.observe = () => succeeded;
+  await f.tick(options);
+  assert.equal(f.store.get('message', message.id).state, 'delivered');
+  assert.equal(f.sends.length, 1);
+});
+
+test('a terminal conflict on the receiving binding does not block a new peer delivery', async t => {
+  const f = fixture(t), first = f.send('first'), second = f.send('second');
+  f.consume();
+  f.observe = invocation => invocation.prompt.includes(first.id) ? { state: 'conflict' } : succeeded;
+  await f.tick();
+  const conflict = readNotice(f.journal, `message:${first.id}`);
+  assert.equal(conflict.bindingId, 'binding-target');
+  assert.equal(conflict.state, 'conflict');
+  assert.equal(f.store.get('message', first.id).state, 'blocked');
+  assert.equal(f.store.get('message', second.id).state, 'delivered');
+  assert.equal(f.sends.length, 2);
 });
 
 test('lost backend admission response reconciles before the one native send', async t => {

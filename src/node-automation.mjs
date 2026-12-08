@@ -1,7 +1,7 @@
 import { digest, now } from './protocol.mjs';
 import { installLocalSchedule, tickLocalSchedules } from './node-schedules.mjs';
 import { reconcileObservationConflict } from './native-observation-recovery.mjs';
-import { abandonedWork, hasBackendExecution, reservesBinding } from './node-journal.mjs';
+import { abandonedWork, hasActiveNoticeForBinding, hasBackendExecution, reservesBinding } from './node-journal.mjs';
 import { deferSnapshot, saveIncompleteSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
 
 export function reconcileScheduleDefinitions(journal, clock = Date.now()) {
@@ -124,8 +124,7 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
     if (work?.nativeConversationId && work.nativeConversationId !== exactConversation) {
       journal.save({ ...work, state: 'conflict', error: 'native_conversation_replaced' }); continue;
     }
-    const capacityAvailable = () => !journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-      .some(item => JSON.parse(item.data).bindingId === binding.id) &&
+    const capacityAvailable = () => !hasActiveNoticeForBinding(journal, binding.id) &&
       !journal.openWorkForBinding(binding.id).some(other => other.id !== work?.id && reservesBinding(other));
     if (work?.execution.cancellationRequested) {
       // A backend cancellation request is not native settlement. Reuse durable

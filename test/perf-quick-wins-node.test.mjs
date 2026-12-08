@@ -186,7 +186,7 @@ test('all six production outbox and notice state queries use the state indexes',
     ['notices', "SELECT data FROM notices WHERE state IN ('pending','observing','uncertain') ORDER BY rowid"],
     ['notices', "SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')"],
     ['notices', "SELECT data FROM notices WHERE state IN ('observing','uncertain')"],
-    ['notices', "SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict') AND id<>?", ['notice']],
+    ['notices', "SELECT data FROM notices WHERE state IN ('observing','uncertain') AND id<>?", ['notice']],
   ]) {
     const details = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...parameters).map(row => row.detail).join('\n');
     assert.match(details, new RegExp(`SEARCH ${table} USING (?:COVERING )?INDEX ${table}_state \\(state=\\?\\)`));
