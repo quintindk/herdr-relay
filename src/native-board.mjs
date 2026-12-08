@@ -101,8 +101,10 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
       name: `${nativeAgentLabel(agent)} @ ${node?.name ?? 'Unknown node'} / ${node?.machine?.hostname ?? 'machine not advertised'}`,
       nodeName: node?.name ?? 'Unknown node', nodeLastSeenAt: node?.lastSeenAt ?? null,
       machineName: node?.machine?.hostname ?? 'Not advertised', machinePlatform: node?.machine?.platform ?? null,
-      reportedAvailability: reported, availabilityLabel: fresh && reported === 'busy' ? 'Busy (reported)' : fresh && reported === 'available'
-        ? 'Available (reported)' : 'Unknown or stale', availability: fresh ? 'present' : 'unknown', nativeState: 'unknown', bridgeState: null };
+      reportedAvailability: reported, availabilityLabel: fresh && reported === 'offline' ? 'Offline' : fresh && reported === 'busy' ? 'Busy (reported)'
+        : fresh && reported === 'available' ? 'Available (reported)' : 'Unknown or stale',
+      availability: !fresh ? 'unknown' : reported === 'offline' ? 'offline' : ['busy', 'available'].includes(reported) ? 'present' : 'unknown',
+      nativeState: 'unknown', bridgeState: null };
   };
   const routine = (schedule, agents = [], setups = []) => {
     const d = schedule.definition;

@@ -370,7 +370,8 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(snapshot.protocol === 22 && snapshot.agents.some(agent => agent.agent === 'opencode' && agent.agent_session?.kind === 'id' && agent.agent_session.value === worker.sessionId),
           'native_placement_mismatch', 'Herdr must report the exact calling OpenCode session');
         journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-          .run(`interactive-driver:${worker.agentId}`, JSON.stringify({ agentId: worker.agentId, herdrSocketPath: socket, verifiedAt: new Date().toISOString() }));
+          .run(`interactive-driver:${worker.agentId}`, JSON.stringify({ agentId: worker.agentId, bindingId: worker.bindingId,
+            bindingRevision: worker.bindingRevision, conversationId: worker.sessionId, herdrSocketPath: socket, verifiedAt: new Date().toISOString() }));
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ state: 'registered' }); return;
       }
       if (path === '/agent/interactive-status') {

@@ -3,7 +3,7 @@ import { withSpanSync } from './telemetry.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync } from 'node:fs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { canonical, digest, now, requireValue, validKey } from './protocol.mjs';
+import { canonical, digest, normaliseIsoTimestamp, now, requireValue, validKey } from './protocol.mjs';
 import { previewCron } from './cron-schedule.mjs';
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { applyInteractive, canonicalDirectory } from './interactive-contract.mjs';
@@ -18,7 +18,7 @@ import { runResultNotifications, runResultReport, scheduleRequester, OnlineRunRe
 import { backendSchema, taskIdentitySchema, assertTaskIdentityIntegrity, claimTaskReference, indexTaskAliases, authoriseTaskReference, namespaceGrantId, referencePrefix } from './task-identity.mjs';
 import { agentName } from './agent-name.mjs';
 import { collaborationRequest, childTerminal } from './collaboration.mjs';
-import { applyAgentLifecycle, archiveStaleAgents, isHeadlessWorker, requireDeletableAgent, teardownHeadlessWorker } from './agent-lifecycle.mjs';
+import { applyAgentLifecycle, deleteStaleAgents, isHeadlessWorker, requireDeletableAgent, teardownHeadlessWorker } from './agent-lifecycle.mjs';
 import { applyOwnerMessage } from './owner-messages.mjs';
 import { applyTaskAttachment, authoriseBlobUpload, FilesystemBlobStore, MemoryBlobStore } from './task-attachments.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
@@ -329,10 +329,12 @@ export class BackendStore {
       const value = fn();
       // Nodes on relay/0.2 project task.* events as task records. Attachment
       // events must never overwrite a task projection with attachment metadata.
+      // Age-out emits its own per-agent tombstones; the summary is not an agent.
       const eventType = value?.permissionRequest && action === 'interactive.request' ? 'grant.requested' :
         value?.permissionRequest && action === 'interactive.cancel' ? 'grant.request_cancelled' :
         action === 'schedule.result_notifications' || action === 'agent.schedule_result_notifications' ? 'schedule.install' :
         action.startsWith('agent.schedule_') ? `schedule.${action.slice('agent.schedule_'.length)}` :
+        action === 'agent.age_out' ? 'agent_lifecycle.age_out' :
         ['task.attach', 'task.detach'].includes(action) ? `task_attachment.${action.slice('task.'.length)}` :
         reusedSource ? 'task.reference_reused' : action;
       this.event(eventType, value, actor, key);
@@ -374,7 +376,8 @@ export class BackendStore {
     return result;
   }
   advertise(actor, p) {
-    fields(p, ['id', 'expectedRevision', 'availability', 'bindingRevision', 'conversationId'], ['id', 'expectedRevision', 'availability']);
+    fields(p, ['id', 'expectedRevision', 'availability', 'bindingRevision', 'conversationId', 'lastActivityAt', 'inHerdr'],
+      ['id', 'expectedRevision', 'availability']);
     const historical = this.get('agent', p.id, true, true);
     if (historical.deletedAt) {
       // Old nodes may still advertise a stale configured binding. Acknowledge
@@ -382,19 +385,27 @@ export class BackendStore {
       this.nodeOnly(actor, historical.nodeId); return historical;
     }
     const agent = this.agent(actor, p.id); this.revision(agent, p.expectedRevision);
+    const normalisedLastActivityAt = p.lastActivityAt === undefined ? undefined : normaliseIsoTimestamp(p.lastActivityAt);
     requireValue(['available', 'busy', 'offline', 'unknown'].includes(p.availability) &&
       (p.bindingRevision === undefined || Number.isSafeInteger(p.bindingRevision) && p.bindingRevision > 0) &&
-      (p.conversationId === undefined || typeof p.conversationId === 'string' && p.conversationId.length <= 512),
-    'invalid_advertisement', 'Invalid agent availability or identity');
+      (p.conversationId === undefined || typeof p.conversationId === 'string' && p.conversationId.length <= 512) &&
+      (p.lastActivityAt === undefined || typeof p.lastActivityAt === 'string' && normalisedLastActivityAt !== null) &&
+      (p.inHerdr === undefined || p.inHerdr === null || typeof p.inHerdr === 'boolean'),
+    'invalid_advertisement', 'Invalid agent availability, identity or activity');
     requireValue(!agent.conversationId || p.conversationId === undefined || p.conversationId === agent.conversationId,
       'conversation_adoption_required', 'Explicit human adoption required to replace an advertised conversation');
     requireValue(!agent.standingGrant || p.conversationId === agent.conversationId && p.bindingRevision === agent.bindingRevision,
       'stale_binding', 'Advertisement cannot replace the designated receiver');
     const nextBindingRevision = p.bindingRevision ?? null, nextConversationId = p.conversationId ?? null, seen = now();
     const durableChanged = agent.availability !== p.availability || (agent.bindingRevision ?? null) !== nextBindingRevision ||
-      (agent.conversationId ?? null) !== nextConversationId;
+      (agent.conversationId ?? null) !== nextConversationId ||
+      (normalisedLastActivityAt !== undefined && (agent.lastActivityAt ?? null) !== normalisedLastActivityAt) ||
+      (p.inHerdr !== undefined && (agent.inHerdr ?? null) !== p.inHerdr);
     const result = durableChanged ? this.transaction(() => this.changed('agent', agent, { availability: p.availability,
-      bindingRevision: nextBindingRevision, conversationId: nextConversationId, lastSeenAt: seen })) : { ...agent, lastSeenAt: seen };
+      bindingRevision: nextBindingRevision, conversationId: nextConversationId, lastSeenAt: seen,
+      ...(normalisedLastActivityAt !== undefined ? { lastActivityAt: normalisedLastActivityAt } : {}),
+      ...(p.inHerdr !== undefined ? { inHerdr: p.inHerdr } : {}),
+    })) : { ...agent, lastSeenAt: seen };
     (this.pendingAgentPresence ?? this.agentPresence).set(agent.id, seen);
     return result;
   }
@@ -486,9 +497,9 @@ export class BackendStore {
     if (action === 'agent.lifecycle') return applyAgentLifecycle(this, actor, p, { changed });
     if (action === 'agent.age_out') {
       this.ownerOnly(actor);
-      fields(p, ['ephemeralAgeOutDays', 'idleAgeOutDays', 'nowMs'], []);
-      const archived = archiveStaleAgents(this, actor, p);
-      return { id: 'agent_age_out', revision: 1, archivedCount: archived.length, archivedIds: archived.map(a => a.id) };
+      fields(p, ['deleteAfterDays', 'nowMs']);
+      const deleted = deleteStaleAgents(this, actor, p);
+      return { id: 'agent_age_out', revision: 1, deletedCount: deleted.length, deletedIds: deleted.map(a => a.id) };
     }
     if (action === 'agent.rename') {
       this.ownerOnly(actor);

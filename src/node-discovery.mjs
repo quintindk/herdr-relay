@@ -1,9 +1,12 @@
 import { SPAN_KIND, withSpan } from './telemetry.mjs';
 import { connect } from 'node:net';
-import { isAbsolute, basename } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { isAbsolute, basename, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { digest, requireValue } from './protocol.mjs';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
+
+export const DEFAULT_OFFLINE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 // A hostname is a node-reported display label, never a machine identity or grant.
 export function nodeHeartbeatPayload(nodeId, info, machine = { hostname: hostname(), platform: process.platform }) {
@@ -18,6 +21,109 @@ export async function bindingAvailability(binding) {
       return (await binding.native.snapshot()).idle ? 'available' : 'busy';
     } catch { return 'unknown'; }
   });
+}
+
+export async function bindingPresence(binding, { openHerdrSessions = null, nowMs = Date.now(), offlineAfterMs = DEFAULT_OFFLINE_AFTER_MS } = {}) {
+  try {
+    const presence = await binding.native.presence?.();
+    const updatedAt = presence?.updatedAt ?? null;
+    const rawAvailability = presence?.availability ?? await binding.native.availability?.() ??
+      ((await binding.native.snapshot()).idle ? 'available' : 'busy');
+    if (binding.interactive !== true || binding.headlessSetupId)
+      return { availability: rawAvailability, lastActivityAt: updatedAt, inHerdr: null };
+
+    const sessionId = binding.identity?.sessionId ?? binding.conversationId ?? null;
+    const inHerdr = openHerdrSessions instanceof Set && sessionId ? openHerdrSessions.has(sessionId) : null;
+    const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN;
+    const offline = inHerdr === false && rawAvailability === 'available' && Number.isFinite(updatedMs) && nowMs - updatedMs > offlineAfterMs;
+    return { availability: offline ? 'offline' : rawAvailability, lastActivityAt: updatedAt, inHerdr };
+  } catch { return { availability: 'unknown', lastActivityAt: null, inHerdr: null }; }
+}
+
+export function resolveHerdrSocket(config, receivers, { env = process.env, home = homedir() } = {}) {
+  const candidates = new Set([config?.herdr?.socketPath, config?.interactive?.herdrSocketPath,
+    ...(receivers?.list?.('interactive-driver') ?? []).map(driver => driver.herdrSocketPath),
+    env.HERDR_SOCKET_PATH, join(env.XDG_CONFIG_HOME || join(home, '.config'), 'herdr', 'herdr.sock')]);
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || !isAbsolute(candidate)) continue;
+    try { if (statSync(candidate).isSocket()) return candidate; }
+    catch { /* Try the next candidate if this one vanished or is inaccessible. */ }
+  }
+  return null;
+}
+
+function liveSocket(path) {
+  if (typeof path !== 'string' || !isAbsolute(path)) return null;
+  try { return statSync(path).isSocket() ? realpathSync(path) : null; }
+  catch { return null; }
+}
+
+export function resolveLiveHerdrSockets(config, receivers, { env = process.env, home = homedir() } = {}) {
+  const configured = [config?.herdr?.socketPath, config?.interactive?.herdrSocketPath, env.HERDR_SOCKET_PATH].filter(value => value !== undefined && value !== null);
+  const required = [...new Set(configured)].map(liveSocket);
+  // A configured instance is still in scope even if its socket disappeared.
+  if (required.includes(null)) return null;
+  const candidates = [
+    ...(receivers?.list?.('interactive-driver') ?? []).map(driver => driver?.herdrSocketPath),
+    ...(receivers?.list?.('interactive-op') ?? []).map(op => op?.driverSocket),
+    join(env.XDG_CONFIG_HOME || join(home, '.config'), 'herdr', 'herdr.sock'),
+  ];
+  const sockets = new Set(required);
+  for (const path of new Set(candidates)) {
+    const socket = liveSocket(path);
+    if (socket !== null) sockets.add(socket);
+  }
+  return sockets.size ? [...sockets] : null;
+}
+
+const validHerdrAgent = value => typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value);
+
+export function openHerdrSessionsFromSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || snapshot.protocol !== 22 ||
+    !['agents', 'panes', 'tabs', 'workspaces'].every(key => Array.isArray(snapshot[key]))) return null;
+  const sessions = new Set();
+  for (const entry of snapshot.agents) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !validHerdrAgent(entry.agent)) return null;
+    const ref = entry.agent_session;
+    if (ref?.agent !== undefined && !validHerdrAgent(ref.agent)) return null;
+    if (entry.agent !== 'opencode') {
+      if (ref?.agent === 'opencode') return null;
+      continue;
+    }
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref) || (ref.agent !== undefined && ref.agent !== 'opencode') ||
+      ref.kind !== 'id' || typeof ref.value !== 'string' || !ref.value || /\s/.test(ref.value)) return null;
+    sessions.add(ref.value);
+  }
+  return sessions;
+}
+
+export async function readOpenHerdrSessions(socketPath, inventory = herdrInventory) {
+  if (!socketPath) return null;
+  try { return openHerdrSessionsFromSnapshot(await inventory(socketPath)); }
+  catch { return null; }
+}
+
+export function createHerdrSnapshotCache(inventory = herdrInventory) {
+  const snapshots = new Map();
+  const getSnapshot = async socketPath => {
+    if (typeof socketPath !== 'string' || !isAbsolute(socketPath)) return null;
+    if (snapshots.has(socketPath)) return snapshots.get(socketPath);
+    const path = liveSocket(socketPath) ?? socketPath;
+    if (!snapshots.has(path)) snapshots.set(path, Promise.resolve().then(() => inventory(path)).catch(() => null));
+    const snapshot = snapshots.get(path);
+    snapshots.set(socketPath, snapshot);
+    return snapshot;
+  };
+  const getOpenSessions = socketPath => readOpenHerdrSessions(socketPath, getSnapshot);
+  const getAllOpenSessions = async sockets => {
+    if (!Array.isArray(sockets) || !sockets.length) return null;
+    const inventories = await Promise.all(sockets.map(getOpenSessions));
+    if (inventories.includes(null)) return null;
+    const sessions = new Set();
+    for (const inventory of inventories) for (const id of inventory) sessions.add(id);
+    return sessions;
+  };
+  return { getSnapshot, getOpenSessions, getAllOpenSessions };
 }
 
 export function herdrInventory(socketPath) {
@@ -53,8 +159,9 @@ export async function publishHerdrInventory(api, { nodeId, socketPath, excludedW
     const clean = value => stripVTControlCharacters(String(value ?? '')).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 240);
     const seen = new Map();
     for (const item of snapshot.agents) {
-      const ref = item.agent_session;
-      if (excludedWorkspaces.includes(item.workspace_id) || !ref || ref.agent !== item.agent ||
+      const ref = item?.agent_session;
+      if (!ref) continue;
+      if (excludedWorkspaces.includes(item.workspace_id) || ref.agent !== item.agent ||
         !['id', 'path'].includes(ref.kind) || typeof ref.value !== 'string' || !ref.value || ref.kind === 'path' && !isAbsolute(ref.value)) continue;
       const id = `observed_${digest([nodeId, socketPath, item.agent, ref.kind, ref.value])}`;
       seen.set(id, [...(seen.get(id) ?? []), item]);

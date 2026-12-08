@@ -8,10 +8,10 @@ import { TaskBoardInkApp } from '../src/task-board-ink.mjs';
 const h = React.createElement;
 const tick = () => new Promise(resolve => setTimeout(resolve, 40));
 
-async function fixture(t, { width = 100, height = 28, enabled = true, secondAgent = false } = {}) {
+async function fixture(t, { width = 100, height = 28, enabled = true, secondAgent = false, presence = {} } = {}) {
   const f = { name: 'Original', writes: [], opened: [], pending: [], fail: false };
   const agent = () => ({ id: 'agent', companyId: 'native', name: `${f.name} @ Local`, rawName: f.name, displayName: f.name, nodeId: 'local', nodeName: 'Local',
-    locality: 'local', mode: 'interactive', availability: 'present', directory: '/workspace', capabilities: [] });
+    locality: 'local', mode: 'interactive', availability: 'present', directory: '/workspace', capabilities: [], ...presence });
   f.instance = render(h(TaskBoardInkApp, {
     read: async () => ({ companies: [{ id: 'native', name: 'Relay' }], projects: [], tasks: [], agents: [agent(),
       ...(secondAgent ? [{ ...agent(), id: 'another', name: 'Zulu @ Local', displayName: 'Zulu', rawName: 'Zulu' }] : [])], nodes: [{ id: 'local', name: 'Local' }],
@@ -54,6 +54,18 @@ test('agent detail also offers rename and cancelling either edit or confirmation
   await f.key('n'); await f.key('\x15'); await f.key('Not applied'); await f.key('\r');
   await f.key('\x1b'); assert.match(f.frame(), /Rename Relay agent/);
   await f.key('\x1b'); assert.doesNotMatch(f.frame(), /Rename Relay agent|Confirm agent rename/); assert.equal(f.writes.length, 0);
+});
+
+test('agent detail shows Offline and last activity, with Herdr presence under technical details', async t => {
+  const f = await fixture(t, { height: 32, presence: { availability: 'offline', availabilityLabel: 'Offline',
+    lastActivityAt: '2026-12-07T09:00:00Z', inHerdr: false } });
+  assert.match(f.frame(), /Original.*Offline/);
+  await f.key('\r');
+  assert.match(f.frame(), /Availability: Offline/);
+  assert.match(f.frame(), /Last activity: .*SAST/);
+  assert.doesNotMatch(f.frame(), /In Herdr:/);
+  await f.key('t'); await f.key('\x1b[6~');
+  assert.match(f.frame(), /In Herdr: no/);
 });
 
 test('blank, unchanged and multiline names cannot reach confirmation or publish', async t => {

@@ -217,7 +217,7 @@ test('verified enrolled TUI driver registration supplies managed provisioning wi
   const server = createServer(connection => connection.on('data', data => {
     const request = JSON.parse(String(data));
     connection.end(`${JSON.stringify({ id: request.id, result: { snapshot: { protocol: 22,
-      agents: [{ agent: 'opencode', agent_session: { kind: 'id', value: session } }] } } })}\n`);
+      agents: [{ agent: 'opencode', agent_session: { kind: 'id', value: session } }], panes: [], tabs: [], workspaces: [] } } })}\n`);
   }));
   await new Promise(resolve => server.listen(socket, resolve));
   const worker = { agentId: 'local-driver', sessionId: 'ses_driver', bindingId: 'driver-binding', bindingRevision: 1, token: 'driver-token' };
@@ -230,6 +230,10 @@ test('verified enrolled TUI driver registration supplies managed provisioning wi
   assert.equal(f.receivers.list('interactive-driver').length, 0);
   session = worker.sessionId;
   assert.equal((await call(connection, 'POST', '/agent/interactive-driver', { herdrSocketPath: socket })).state, 'registered');
+  const { verifiedAt, ...driver } = f.receivers.get(`interactive-driver:${worker.agentId}`);
+  assert.ok(Number.isFinite(Date.parse(verifiedAt)));
+  assert.deepEqual(driver, { agentId: worker.agentId, bindingId: worker.bindingId, bindingRevision: worker.bindingRevision,
+    conversationId: worker.sessionId, herdrSocketPath: socket });
   assert.equal((await f.ready()).state, 'ready');
   assert.equal(f.receivers.get(`interactive-op:${f.request.id}`).driverSocket, socket);
 });

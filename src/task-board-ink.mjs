@@ -160,6 +160,7 @@ function AgentDetailModal({ detail, close, rename, remove, width, height }) {
     `Node: ${agent.nodeName || 'Unknown node'}${agent.locality === 'local' ? ' (local node)' : agent.locality === 'remote' ? ' (remote node)' : ''}`, `Workspace: ${agent.directory || 'Not advertised'}`,
     `Machine: ${agent.machineName || 'Not advertised'}${agent.machinePlatform ? ` (${agent.machinePlatform})` : ''}`,
     `Agent last seen: ${lastSeenLabel(agent.lastSeenAt)}`, `Node last seen: ${lastSeenLabel(agent.nodeLastSeenAt)}`,
+    ...(agent.lastActivityAt ? [`Last activity: ${lastSeenLabel(agent.lastActivityAt)}`] : []),
     `Capabilities: ${agent.capabilities?.length ? agent.capabilities.join(', ') : 'None advertised'}`,
     ...(agent.standingGrant ? [`Receiving chat: ${agent.conversationId || 'Not attached'}`, `Receiver generation: ${agent.bindingRevision ?? 0}`,
       `Persistent schedules: ${detail.data.persistentSchedules ?? 0}`,
@@ -168,7 +169,8 @@ function AgentDetailModal({ detail, close, rename, remove, width, height }) {
     `Outstanding tasks (${detail.data.tasks.length})`,
     ...(detail.data.tasks.length ? detail.data.tasks.flatMap(t => [t.title, `  ${t.attentionLabel || 'State unavailable'}`]) : ['No outstanding tasks reported.']),
     ...(technical ? ['', `Agent identity: ${agent.id}`, `Node identity: ${agent.nodeId}`, `Conversation identity: ${agent.conversationId || 'None advertised'}`,
-      `Binding revision: ${agent.bindingRevision ?? 'Unknown'}`, `Last reported availability: ${agent.reportedAvailability || 'unknown'}`] : []),
+      `Binding revision: ${agent.bindingRevision ?? 'Unknown'}`, `Last reported availability: ${agent.reportedAvailability || 'unknown'}`,
+      ...(typeof agent.inHerdr === 'boolean' ? [`In Herdr: ${agent.inHerdr ? 'yes' : 'no'}`] : [])] : []),
   ] : [detail.error ? `Agent detail unavailable: ${detail.error}` : 'Loading agent…']).flatMap(line => wrapBoardText(line, w - 6));
   const start = Math.min(scroll, Math.max(0, lines.length - viewport));
   useInput((input, key) => {

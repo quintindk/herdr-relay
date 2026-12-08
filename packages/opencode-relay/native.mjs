@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { supportingInput, humanInput, agentReference, agentSelectionInput, modelReference, modelSelectionInput } from './native-input.mjs';
-import { digest, requireValue } from '../../src/protocol.mjs';
+import { digest, normaliseIsoTimestamp, requireValue } from '../../src/protocol.mjs';
 import { SPAN_KIND, withSpan } from '../../src/telemetry.mjs';
 
 function check(condition, code) {
@@ -46,6 +46,16 @@ export class NativeOpenCodeV2 {
       const active = await this.client.session.active();
       check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
       return Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available';
+    });
+  }
+
+  presence() {
+    return withSpan('opencode.session_availability', { kind: SPAN_KIND.CLIENT }, async () => {
+      const session = await this.verify();
+      const active = await this.client.session.active();
+      check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
+      return { availability: Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available',
+        updatedAt: normaliseIsoTimestamp(session?.time?.updated), idleAt: normaliseIsoTimestamp(session?.time?.idle) };
     });
   }
 

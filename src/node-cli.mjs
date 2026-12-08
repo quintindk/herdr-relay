@@ -13,7 +13,7 @@ import { RelayError, requireValue, digest } from './protocol.mjs';
 import { tickAutomation } from './node-automation.mjs';
 import { hermesNodeBinding } from './node-hermes.mjs';
 import { tickAgentNotices } from './node-notices.mjs';
-import { bindingAvailability, herdrInventory, publishHerdrInventory } from './node-discovery.mjs';
+import { bindingPresence, createHerdrSnapshotCache, herdrInventory, publishHerdrInventory, resolveLiveHerdrSockets } from './node-discovery.mjs';
 import { nodeHeartbeat } from './node-heartbeat.mjs';
 import { provisionNodeWorktree, finaliseNodeWorktree, retireNodeWorktree } from './node-resources.mjs';
 import { nodeTasks } from './node-tasks.mjs';
@@ -99,7 +99,10 @@ try {
       try { await withSpan(name, attributes, run); }
       catch (error) { reportPhaseError(name, error); }
     };
-    const heartbeat = nodeHeartbeat({ journal, api, receivers, bindings, availability: bindingAvailability, reportError: reportPhaseError });
+    const heartbeat = nodeHeartbeat({ journal, api, receivers, bindings, availability: (binding, ctx) => bindingPresence(binding, ctx),
+      getInfo: () => api('GET', '/v1/info'),
+      herdrSessions: (_agentId, _binding, cache) => (cache ?? createHerdrSnapshotCache(herdrInventory)).getAllOpenSessions(resolveLiveHerdrSockets(config, receivers)),
+      reportError: reportPhaseError });
     const loadBinding = entry => withSpan('node.load_binding', { 'agent.id': entry.agentId }, () => loadBindingEntry(entry));
     const loadBindingEntry = async entry => {
       if (receivers.isDeleted(entry.agentId)) return;
@@ -384,10 +387,14 @@ try {
         await phase('node.owned_lifecycle', {}, ownedLifecycle);
         const heartbeatCycle = async () => {
           lastHeartbeat = Date.now();
+          const herdrCache = createHerdrSnapshotCache(herdrInventory);
           await heartbeat.cycle(lastHeartbeat, info, (agentId, binding) =>
-            binding.identity?.sessionId ?? config.bindings.find(entry => entry.agentId === agentId).conversationId);
-          if (config.herdr?.socketPath) await withSpan('node.herdr_inventory', {}, async () => publishHerdrInventory(api,
-            { ...config.herdr, nodeId: config.nodeId }, await herdrInventory(config.herdr.socketPath)));
+            binding.identity?.sessionId ?? config.bindings.find(entry => entry.agentId === agentId).conversationId, herdrCache);
+          if (config.herdr?.socketPath) await withSpan('node.herdr_inventory', {}, async () => {
+            const snapshot = await herdrCache.getSnapshot(config.herdr.socketPath);
+            requireValue(snapshot, 'herdr_inventory_unavailable', 'Herdr inventory unavailable');
+            return publishHerdrInventory(api, { ...config.herdr, nodeId: config.nodeId }, snapshot);
+          });
         };
         if (Date.now() - lastHeartbeat >= 5000) await phase('node.heartbeat_cycle', { binding_count: bindings.size }, heartbeatCycle);
       };

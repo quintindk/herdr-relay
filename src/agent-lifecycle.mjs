@@ -1,4 +1,6 @@
-import { now, requireValue } from './protocol.mjs';
+import { normaliseIsoTimestamp, now, requireValue } from './protocol.mjs';
+import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
+import { nodeGrantPolicy } from './grants.mjs';
 
 const terminal = new Set(['completed', 'cancelled', 'failed', 'rejected']);
 const references = (value, id) => value && typeof value === 'object' && Object.entries(value).some(([key, item]) =>
@@ -95,6 +97,61 @@ export function requireDeletableAgent(store, agent) {
 }
 
 const DAY_MS = 86_400_000;
+export const DEFAULT_AGE_OUT_DELETE_DAYS = 7;
+export const DEFAULT_AGE_OUT_PRESENCE_FRESH_MS = 60_000;
+
+const revocableGrants = new Map([
+  ['provision_grant', { agentField: 'requesterAgentId', event: 'interactive.revoke' }],
+  ['review_grant', { agentField: 'reviewerAgentId', event: 'review.revoke' }],
+]);
+
+export function deleteStaleAgents(store, actor, { deleteAfterDays = DEFAULT_AGE_OUT_DELETE_DAYS,
+  presenceFreshMs = DEFAULT_AGE_OUT_PRESENCE_FRESH_MS, nowMs = Date.now() } = {}) {
+  requireValue(Number.isFinite(deleteAfterDays) && deleteAfterDays > 0, 'invalid_request', 'Positive age-out days required');
+  requireValue(Number.isFinite(presenceFreshMs) && presenceFreshMs > 0, 'invalid_request', 'Positive age-out presence window required');
+  requireValue(Number.isFinite(nowMs) && Number.isFinite(new Date(nowMs).getTime()), 'invalid_request', 'Valid age-out clock required');
+  const fresh = seen => Number.isFinite(seen) && nowMs - seen >= 0 && nowMs - seen <= presenceFreshMs;
+  return store.transaction(() => {
+    const deleted = [], stamp = new Date(nowMs).toISOString();
+    for (const raw of store.all('agent')) {
+      const agent = store.withPresence('agent', raw);
+      if (agent.deletedAt || agent.pinned || agent.mode !== 'interactive' || agent.headlessSetupId) continue;
+      if (agent.inHerdr !== false || agent.availability !== 'offline') continue;
+      const lastActive = typeof agent.lastActivityAt === 'string' ? Date.parse(normaliseIsoTimestamp(agent.lastActivityAt)) : NaN;
+      if (!Number.isFinite(lastActive) || nowMs - lastActive < deleteAfterDays * DAY_MS) continue;
+      const node = store.get('node', agent.nodeId, false);
+      const nodeSeen = Date.parse(node?.lastSeenAt ?? ''), agentSeen = Date.parse(agent.lastSeenAt ?? '');
+      if (!fresh(nodeSeen) || !fresh(agentSeen)) continue;
+      if (actor?.scope?.kind === 'node_operator') {
+        try {
+          const policy = nodeGrantPolicy(store, agent.nodeId);
+          if (policy.mode !== 'localUser' && !(canonicalDirectory(agent.directory) && withinRoots(agent.directory, policy.roots))) continue;
+        } catch { continue; }
+      }
+
+      const preview = agentDeletionPreview(store, agent, nowMs);
+      if (!preview.blockers.every(({ kind, ids }) => {
+        const rule = revocableGrants.get(kind);
+        return rule && ids.every(id => store.get(kind, id, false)?.[rule.agentField] === agent.id);
+      })) continue;
+
+      const key = `age-out:${agent.id}:${stamp}`;
+      for (const [kind, { agentField, event }] of revocableGrants) {
+        for (const grant of store.all(kind).filter(g => g.state === 'active' && g[agentField] === agent.id)) {
+          const revoked = store.changed(kind, grant, { state: 'revoked' });
+          store.event(event, revoked, actor, key);
+        }
+      }
+      const tombstone = store.changed('agent', raw, { deletedAt: stamp,
+        deletion: { userId: actor.id, reason: `Aged out after ${deleteAfterDays} days inactive outside Herdr`, nativeProcessTerminationClaimed: false },
+        availability: 'offline', capabilities: [...new Set([...(raw.capabilities ?? []), 'observation_only'])] });
+      store.pendingAgentPresence?.set(agent.id, null);
+      store.event('agent.delete', tombstone, actor, key);
+      deleted.push(tombstone);
+    }
+    return deleted;
+  });
+}
 
 export function applyAgentLifecycle(store, actor, p, { changed }) {
   store.ownerOnly(actor);
