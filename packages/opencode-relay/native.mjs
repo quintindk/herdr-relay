@@ -33,8 +33,6 @@ export class NativeOpenCodeV2 {
         session.location?.directory === this.identity.directory && session.time?.created === this.identity.createdAt &&
         !session.time.archived && !session.revert, 'native_identity_mismatch',
         '[native_identity_mismatch] The saved OpenCode conversation identity no longer matches. Stop and ask the human or coordinator to inspect the exact chat, workspace and pinned binding. Do not automatically reattach, replace the agent or replay work.', 409);
-      requireValue(session.projectID === this.identity.projectId, 'native_project_identity_changed',
-        '[native_project_identity_changed] OpenCode reports a different project ID for the same conversation, workspace and creation time. The saved binding is no longer verified. Ask the human or coordinator to inspect and refresh that binding explicitly. Do not adopt the new project ID or replay work automatically.', 409);
       if (span.isRecording()) span.setAttribute('session.id', session.id);
       return session;
     });

@@ -246,9 +246,10 @@ running release's supported commands.
   changing history. Unknown effects and missing checkpoints require inspection,
   never a resend, new identity, journal edit or borrowed credential. Upgrade the
   backend, destination node and Relay plugin before using this recovery flow.
-- `native_project_identity_changed` during interactive preparation means this
-  same chat, directory and creation time now report a different OpenCode project
-  ID. No request was queued. Ask the human to run `/relay-attach` in this existing
+- Older nodes can return `native_project_identity_changed` during interactive
+  preparation. Current nodes accept `projectID` changes when the session ID,
+  directory and creation time match. If the error occurs, no request was queued.
+  Ask the human to run `/relay-attach` in the existing
   initiating chat and confirm the same enrolment. Wait for confirmed attachment,
   then retry the original preparation ID, key and payload using the existing
   worktree. Do not attach automatically, create duplicates, alter identity pins,

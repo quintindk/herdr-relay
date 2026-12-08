@@ -388,12 +388,12 @@ test('session pseudonyms and allowlisted error codes protect plugin telemetry ac
       request: async () => ({ snapshot: { panes: [{ pane_id: 'p1', workspace_id: 'w1', tab_id: 't1', cwd: directory }],
         workspaces: [{ workspace_id: 'w1', label: 'Agent' }] } }) };
     const receipt = { agentName: 'Agent', directory };
-    const native = (sessionId, projectId = 'project') => new NativeOpenCodeV2({ session: ctx.session }, { sessionId, projectId, directory, createdAt: 1 });
+    const native = (sessionId, createdAt = 1) => new NativeOpenCodeV2({ session: ctx.session }, { sessionId, projectId: 'project', directory, createdAt });
 
     await assert.rejects(readAttachmentStatus(ctx, { sessionId: badSession }), /belongs to another workspace/);
     await assert.rejects(renameHerdrWorkspace({ client: ctx }, { ...receipt, sessionId: badSession }, herdr), /Receiving chat and Herdr workspace differ/);
     await assert.rejects(native(badSession).verify(), { code: 'native_identity_mismatch' });
-    await assert.rejects(native(verifiedSession, 'different-project').verify(), { code: 'native_project_identity_changed' });
+    await assert.rejects(native(verifiedSession, 2).verify(), { code: 'native_identity_mismatch' });
     assert.equal((await readAttachmentStatus(ctx, { sessionId: verifiedSession })).state, 'not_attached');
     assert.equal((await renameHerdrWorkspace({ client: ctx }, { ...receipt, sessionId: verifiedSession }, herdr)).state, 'already_named');
     assert.equal((await native(verifiedSession).verify()).id, verifiedSession);
