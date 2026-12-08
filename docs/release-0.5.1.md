@@ -35,6 +35,21 @@ and frees names and capacity held by stale interactive agents.
   non-pinned agents if node and agent presence are fresh. This frees display
   names and `maxAgents` slots without removing history. Historical `ready`
   preparations no longer block name reuse.
+- **Run-result wakeups:** `Relay run result` wakeups no longer impose the
+  `run_result_information_only` lock. When a scheduled worker finishes,
+  single-owner coordinators can create, edit and comment on tasks via `relay_cli`,
+  message peers and post to the owner Inbox via `relay_owner_message`. Malformed
+  run-result metadata cannot pass as human input. Permission, question and
+  message notices remain read-only in the CLI bridge, and interactive
+  reconciliation `apply` remains human-only.
+- **Node binding recovery:** On subsequent healthy ticks, the node retries
+  transiently blocked interactive, headless (`headless-op`) and static
+  `config.bindings` loads and deferred backend registrations every 5 seconds.
+  Retries cover HTTP `408`/`429` and transient network or server failures, so a
+  boot-order race no longer leaves the node at `bindings: 0`. Permanent
+  configuration mismatches persist a terminal `runtime-health` record and stop
+  retries. Retirement removes the active binding and its `worker-index.json`
+  entry and frees only its `nativeEndpoint`.
 
 ## Upgrade
 

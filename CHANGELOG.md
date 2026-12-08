@@ -28,6 +28,19 @@
   seven days, Relay automatically deletes eligible non-pinned agents, freeing
   names and `maxAgents` slots and allowing reuse despite historical `ready`
   preparations.
+- Remove the `run_result_information_only` lock from `Relay run result` wakeups.
+  When a scheduled worker finishes, single-owner coordinators can create, edit
+  and comment on tasks via `relay_cli`, message peers and post to the owner Inbox
+  via `relay_owner_message`. Malformed run-result metadata cannot pass as human
+  input. Permission, question and message notices remain read-only in the CLI
+  bridge, and interactive reconciliation `apply` remains human-only.
+- Retry transiently blocked interactive, headless (`headless-op`) and static
+  `config.bindings` loads and deferred backend registrations every 5 seconds on
+  healthy ticks, including HTTP `408`/`429` and transient network or server
+  failures. Nodes no longer stay at `bindings: 0` after a boot-order race.
+  Permanent configuration mismatches record terminal `runtime-health` and stop
+  retrying. Retirement removes the active binding and its `worker-index.json`
+  entry and frees only its `nativeEndpoint`.
 - Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
   unchanged.
 
