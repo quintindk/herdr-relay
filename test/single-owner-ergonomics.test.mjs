@@ -15,9 +15,13 @@ import { archiveStaleAgents } from '../src/agent-lifecycle.mjs';
 import { SIMPSONS_POOL, pickSimpsonsName } from '../src/simpsons-names.mjs';
 import { call } from '../src/client.mjs';
 
-test('Simpsons name pool has 41 characters (excluding pinned homer/carl/willie), avoids active names, and handles exhaustion', () => {
-  assert.equal(SIMPSONS_POOL.length, 41);
-  for (const reserved of ['homer', 'carl', 'willie']) assert.equal(SIMPSONS_POOL.includes(reserved), false);
+test('Simpsons name pool has 38 unique characters including frink, excludes pinned names, avoids active names, and handles exhaustion', () => {
+  assert.equal(SIMPSONS_POOL.length, 38);
+  for (const reserved of ['homer', 'carl', 'willie', 'lenny', 'barney', 'otto', 'hibbert', 'smithers']) {
+    assert.equal(SIMPSONS_POOL.includes(reserved), false, `${reserved} is pinned`);
+  }
+  assert.equal(SIMPSONS_POOL.includes('frink'), true);
+  assert.equal(new Set(SIMPSONS_POOL).size, SIMPSONS_POOL.length);
   const first = pickSimpsonsName('herdr-relay', [], { random: () => 0 });
   assert.equal(first, 'herdr-relay-bart');
   const second = pickSimpsonsName('herdr-relay', ['herdr-relay-bart'], { random: () => 0 });
