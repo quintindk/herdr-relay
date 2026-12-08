@@ -7,7 +7,7 @@ import { NodeJournal } from '../src/node-journal.mjs';
 import { tickNode } from '../src/node-execution.mjs';
 import { startNodeService } from '../src/node-service.mjs';
 import { call } from '../src/client.mjs';
-import { observeV2 } from '../packages/opencode-relay/native.mjs';
+import { NativeOpenCodeV2, observeV2 } from '../packages/opencode-relay/native.mjs';
 import { reconcileInteractiveWork, previewInteractiveRecovery, installInteractionPublicationGuard } from '../src/native-interaction.mjs';
 
 function fixture(t) {
@@ -104,6 +104,53 @@ test('new human input supersedes an unattempted staged publication, but an uncer
     if (attempted) assert.equal(f.journal.work('current').recovery.reason, 'publication_input_race');
     assert.equal(f.store.get('execution', 'current').state, 'accepted');
   }
+});
+
+test('interactive recovery and observation anchor to the original prompt beyond the newest 200 messages', async t => {
+  const f = fixture(t);
+  f.messages.push(...Array.from({ length: 10_200 }, (_, i) => ({ id: `prior-${i}`, type: 'user', text: 'Earlier message' })));
+  f.request(); await f.tick();
+  const original = f.journal.work('current');
+  const work = f.journal.save({ ...original, state: 'conflict', observation: { state: 'conflict', reason: 'concurrent_native_input' } });
+  f.messages.push({ id: 'correction', type: 'user', text: 'New scope' },
+    ...Array.from({ length: 240 }, (_, i) => ({ id: `output-${i}`, type: 'assistant', content: [] })),
+    { id: 'terminal', type: 'idle', outcome: 'succeeded' });
+  const identity = { sessionId: 'session', projectId: 'project', directory: f.root, createdAt: 1 };
+  const session = { id: 'session', projectID: 'project', location: { directory: f.root }, time: { created: 1 } };
+  const queries = [];
+  const native = new NativeOpenCodeV2({
+    session: { get: async () => session, active: async () => ({}), inbox: { list: async () => [] } },
+    message: { list: async query => {
+      queries.push(query);
+      if (!query.cursor) assert.equal(query.order, 'desc', 'Do not start a full transcript read');
+      const start = Number(query.cursor ?? 0), end = start + 100;
+      return { data: f.messages.slice(f.messages.length - end, f.messages.length - start).reverse(), cursor: { next: String(end) } };
+    } },
+  }, identity);
+  const binding = { ...f.binding, native };
+  const preview = await previewInteractiveRecovery(f.journal, binding, work);
+  assert.deepEqual(preview.inputIds, ['correction']);
+  assert.equal(preview.observation.messageId, 'terminal');
+  const recovered = await reconcileInteractiveWork(f.journal, binding, work);
+  assert.equal(recovered.state, 'native_finished');
+  assert.equal(recovered.interaction.revision, preview.inputRevision);
+  assert.equal(queries.length, 6, 'Each observation reads three descending pages and overlaps the admission snapshot');
+});
+
+test('the publication guard does not authorise a cached input revision when the prompt is not observed', async t => {
+  const f = fixture(t); f.request(); await f.tick();
+  f.messages.push({ id: 'terminal', type: 'idle', outcome: 'succeeded' }); f.idle = true; await f.tick();
+  const work = f.journal.work('current');
+  const command = { key: 'missing-prompt', action: 'execution.submit', payload: { id: work.id, expectedRevision: work.execution.revision,
+    candidate: 'cached', summary: 'Cached result', evidence: 'terminal' } };
+  f.journal.queue(command, { inputRevision: work.interaction.revision });
+  f.messages = [];
+  installInteractionPublicationGuard(f.journal, f.resolve);
+  assert.equal(await f.journal.beforePublish(f.journal.receipt(command.key)), false);
+  assert.deepEqual(f.journal.work(work.id).observation, { state: 'uncertain', reason: 'message_not_observed' });
+  assert.equal(f.journal.work(work.id).interaction.revision, work.interaction.revision);
+  await f.journal.flush(() => assert.fail('Unobserved work must not publish'));
+  assert.equal(f.journal.receipt(command.key).state, 'pending');
 });
 
 test('steering is interactive-only and peer/control inputs, cancellation and replacement cannot acquire ownership', async t => {

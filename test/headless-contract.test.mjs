@@ -4,21 +4,31 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSyn
 import { join } from 'node:path';
 import { BackendStore } from '../src/backend-store.mjs';
 import { NodeJournal } from '../src/node-journal.mjs';
-import { headlessAuthority, headlessProbeId } from '../src/headless-setup-contract.mjs';
+import { headlessAuthority, headlessProbeId, headlessRunAuthority } from '../src/headless-setup-contract.mjs';
 import { digest } from '../src/protocol.mjs';
 import { startNodeService } from '../src/node-service.mjs';
 import { call } from '../src/client.mjs';
 import { inspectContract, tickHeadlessContractUpdates } from '../src/node-headless-contract.mjs';
 import { buildGrantsView } from '../src/grants-view.mjs';
 import { nativeBoard } from '../src/native-board.mjs';
+import { bootstrapNode } from '../src/node-bootstrap.mjs';
+import { agentDeletionPreview } from '../src/agent-lifecycle.mjs';
+import { inspectDatabase } from '../src/upgrade-safety.mjs';
+import { requestContractUpdate } from '../src/headless-contract.mjs';
+import { readHeadlessSetupStatus } from '../src/headless-setup-status.mjs';
+import { tickAutomation } from '../src/node-automation.mjs';
 
-async function fixture(t) {
-  const root = mkdtempSync('/tmp/opencode/contract-revisions-'), store = new BackendStore(':memory:');
+async function fixture(t, { joined = true } = {}) {
+  const root = mkdtempSync('/tmp/opencode/contract-revisions-'), database = join(root, 'backend.sqlite'), store = new BackendStore(database);
   const owner = store.authenticate(store.bootstrap().token), command = (key, action, payload, actor = owner) => store.command(actor, { key, action, payload });
-  command('node', 'node.enrol', { id: 'node', name: 'Surface' });
-  const node = store.authenticate(store.enrolCredential(owner, 'node', 'credential').token);
+  const bundle = joined ? bootstrapNode(store, owner, { key: 'node', id: 'node', name: 'Worker node', mode: 'roots', roots: [root] }) : null;
+  if (!joined) command('worker-node', 'node.enrol', { id: 'node', name: 'Worker node' });
+  const node = store.authenticate(bundle?.nodeToken ?? store.enrolCredential(owner, 'node', 'legacy-node').token);
+  const operator = bundle && store.authenticate(bundle.operatorToken);
   command('coordinator', 'agent.enrol', { id: 'mason', nodeId: 'node', directory: root, name: 'Mason' });
   command('attach', 'agent.attach', { id: 'mason', expectedBindingRevision: 0, conversationId: 'coordinator-session', directory: root, bindingId: 'coordinator-binding' });
+  command('peer', 'agent.enrol', { id: 'peer', nodeId: 'node', directory: root, name: 'Peer' });
+  command('attach-peer', 'agent.attach', { id: 'peer', expectedBindingRevision: 0, conversationId: 'peer-session', directory: root, bindingId: 'peer-binding' });
   const contract = '.opencode/skills/sweep/SKILL.md', protocol = '.opencode/skills/sweep/protocol.md';
   mkdirSync(join(root, '.opencode/skills/sweep'), { recursive: true }); writeFileSync(join(root, contract), 'Approved instructions');
   const grant = command('grant', 'headless.grant', { id: 'grant', requesterAgentId: 'mason', nodeId: 'node', name: 'sweep', directory: root,
@@ -33,7 +43,12 @@ async function fixture(t) {
   setup = command('activate', 'headless.activate', { id: setup.id, receipt: { nativeTerminalId: 'idle', permissionsToolCallId: 'permission', permissions: grant.permissions, accessDigest: 'access' } }, node);
   command('ack', 'schedule.acknowledge', { id: 'sweep', expectedRevision: 1 }, node);
   const journal = new NodeJournal(':memory:', { nodeId: 'node', instanceId: store.instance });
-  journal.db.prepare('INSERT INTO settings VALUES (?,?)').run('receiver:mason', JSON.stringify({ state: 'active', bindingId: 'coordinator-binding', generation: 1 }));
+  const socketPath = join(root, 'node.sock');
+  const worker = { agentId: 'mason', sessionId: 'coordinator-session', bindingId: 'coordinator-binding', bindingRevision: 1, socketPath, token: 'coordinator' };
+  const peer = { agentId: 'peer', sessionId: 'peer-session', bindingId: 'peer-binding', bindingRevision: 1, socketPath, token: 'peer' };
+  const headless = { agentId: agent.id, sessionId: setup.sessionId, bindingId: setup.bindingId, bindingRevision: 1, socketPath, token: 'headless', headlessSetupId: setup.id };
+  for (const receiver of [worker, peer, headless]) journal.db.prepare('INSERT INTO settings VALUES (?,?)').run(`receiver:${receiver.agentId}`,
+    JSON.stringify({ state: 'active', bindingId: receiver.bindingId, generation: 1 }));
   journal.db.prepare('INSERT INTO settings VALUES (?,?)').run(`headless-op:${setup.id}`, JSON.stringify({ phase: 'ready', contractDigest: digest('Approved instructions') }));
   const api = async (method, path, body) => {
     if (method === 'POST') return store.command(node, body);
@@ -43,9 +58,8 @@ async function fixture(t) {
     const [, , collection, id] = path.split('/'); return store.get(collection.slice(0, -1), id);
   };
   await journal.poll(api);
-  const worker = { agentId: 'mason', sessionId: 'coordinator-session', bindingId: 'coordinator-binding', bindingRevision: 1, socketPath: join(root, 'node.sock'), token: 'worker' };
-  const service = await startNodeService({ journal, api, socketPath: worker.socketPath, workers: [worker], getBackendFeatures: async () => ({ headlessContractRevisions: true, headlessSetup: true }) });
-  const f = { root, store, owner, node, command, grant, setup, journal, api, worker, contract, protocol, idle: true };
+  const service = await startNodeService({ journal, api, socketPath, workers: [worker, peer, headless], getBackendFeatures: async () => ({ headlessContractRevisions: true, headlessSetup: true, nodeHeadlessGrants: true }) });
+  const f = { root, database, store, owner, node, operator, command, grant, setup, journal, api, worker, peer, headless, contract, protocol, idle: true };
   f.candidates = [{ path: contract, content: 'Separate bounded email, Teams and calendar queries. Follow protocol.md.' }, { path: protocol, content: 'Candidates first. Check original messages and later replies. Use available tools only. Report gaps.' }];
   f.preview = (files = f.candidates) => call(worker, 'POST', '/agent/headless-contract-preview', { setupId: setup.id, files });
   f.request = async (key = 'v1', files = f.candidates) => {
@@ -58,6 +72,219 @@ async function fixture(t) {
   t.after(async () => { await service.close(); journal.close(); store.close(); rmSync(root, { recursive: true, force: true }); });
   return f;
 }
+
+test('standalone contract requests require the setup node operator, while remote operators can request setup', async t => {
+  const f = await fixture(t);
+  const bundle = bootstrapNode(f.store, f.owner, { key: 'remote', id: 'remote', name: 'Remote', mode: 'roots', roots: [join(f.root, 'elsewhere')] });
+  const remote = f.store.authenticate(bundle.operatorToken);
+  const remoteGrant = f.command('remote-grant', 'headless.grant', { id: 'remote-grant', requesterAgentId: f.grant.requesterAgentId,
+    nodeId: f.setup.nodeId, name: 'Second job', directory: f.root, model: f.grant.model, permissions: f.grant.permissions,
+    contract: f.contract, schedule: { ...f.grant.schedule, id: 'remote-schedule' } }, remote);
+  const remoteSetup = f.command('remote-setup', 'headless.request', { grantId: remoteGrant.id }, remote);
+  assert.equal(remoteSetup.state, 'requested'); assert.equal(remoteSetup.nodeId, f.setup.nodeId);
+  const { setupId, expectedRevision, grantRevision, fromDigest, files, previewHash } = await f.preview();
+  const input = { id: 'operator-contract', setupId, expectedRevision, grantRevision, fromDigest, files, previewHash };
+  const mismatch = { code: 'headless_requester_scope', status: 403 };
+  assert.throws(() => f.command('remote-contract', 'headless.contract_request', input, remote), mismatch);
+  assert.throws(() => requestContractUpdate(f.store, remote, input, { created: () => assert.fail('Remote scope bypassed the contract check') }), mismatch);
+  assert.equal(f.command('local-contract', 'headless.contract_request', input, f.operator).state, 'awaiting_approval');
+  assert.equal(f.command('root-contract', 'headless.contract_request', { ...input, id: 'owner-contract' }).state, 'awaiting_approval');
+});
+
+test('operator setup and contract requests fail closed without a destination policy', async t => {
+  const f = await fixture(t), directory = join(f.root, 'legacy');
+  f.command('legacy-node', 'node.enrol', { id: 'legacy', name: 'Legacy' });
+  f.command('legacy-coordinator', 'agent.enrol', { id: 'legacy-coordinator', nodeId: 'legacy', name: 'Legacy coordinator', directory });
+  const grant = f.command('legacy-grant', 'headless.grant', { id: 'legacy-grant', requesterAgentId: 'legacy-coordinator', nodeId: 'legacy',
+    name: 'Legacy job', directory, model: f.grant.model, permissions: f.grant.permissions, contract: f.contract,
+    schedule: { ...f.grant.schedule, id: 'legacy-schedule' } });
+  assert.throws(() => f.command('legacy-operator-setup', 'headless.request', { grantId: grant.id }, f.operator), { code: 'node_policy_unavailable' });
+  const setup = f.command('legacy-owner-setup', 'headless.request', { grantId: grant.id });
+  // Exercise the policy check with an in-flight local actor but no persisted destination policy.
+  const localWithoutPolicy = { ...f.operator, scope: { ...f.operator.scope, nodeId: 'legacy' } };
+  assert.throws(() => f.command('legacy-operator-contract', 'headless.contract_request', { setupId: setup.id }, localWithoutPolicy),
+    { code: 'node_policy_unavailable' });
+});
+
+test('another local coordinator can preview and request updates; the headless worker cannot administer them or grants', async t => {
+  const f = await fixture(t), body = { setupId: f.setup.id, files: f.candidates };
+  const preview = await call(f.peer, 'POST', '/agent/headless-contract-preview', body);
+  assert.equal(preview.previewHash, (await f.preview()).previewHash);
+  const update = { ...body, key: 'peer-update', previewHash: preview.previewHash };
+  const { receipt } = await call(f.peer, 'POST', '/agent/headless-contract-request', update);
+  assert.equal(receipt.state, 'awaiting_approval'); assert.equal(receipt.requesterAgentId, f.peer.agentId);
+  for (const [path, input] of [
+    ['headless-grant', { key: 'grant', payload: f.grant }],
+    ['headless-revoke', { key: 'revoke', payload: { id: f.grant.id, expectedRevision: f.grant.revision } }],
+    ['headless-setup', { key: 'setup', grantId: f.grant.id }],
+    ['headless-contract-preview', body], ['headless-contract-request', update],
+  ]) await assert.rejects(call(f.headless, 'POST', `/agent/${path}`, input), { code: 'headless_requester_scope' });
+  const workerSource = { requesterAgentId: f.headless.agentId, sourceConversationId: f.headless.sessionId, sourceBindingRevision: 1 };
+  assert.throws(() => f.command('worker-setup', 'headless.request', { grantId: f.grant.id, ...workerSource }, f.node), { code: 'headless_requester_scope' });
+  const { scopeDigest: _scopeDigest, ...operation } = receipt.operation;
+  assert.throws(() => f.command('worker-contract', 'headless.contract_request', { ...operation, id: 'worker-contract',
+    previewHash: preview.previewHash, ...workerSource }, f.node), { code: 'headless_requester_scope' });
+});
+
+function admitScheduled(f, agent, intendedAt) {
+  const schedule = f.store.get('schedule', f.setup.scheduleId);
+  const id = `occurrence_${digest([schedule.id, intendedAt])}`;
+  return f.command(`admit-${id}`, 'schedule.admit', { id, scheduleId: schedule.id, definitionRevision: schedule.revision,
+    intendedAt, targetAgentId: agent.id, bindingId: f.setup.bindingId, conversationId: f.setup.sessionId, runId: `run_${digest(id)}` }, f.node);
+}
+
+for (const role of ['root owner', 'cross-node operator']) test(`${role} can delete an online worker with stuck scheduled work in one command`, async t => {
+  const f = await fixture(t), { request } = await f.request();
+  const agent = f.store.get('agent', f.setup.agentId);
+  assert.equal(agent.availability, 'available'); assert.ok(Date.now() - Date.parse(agent.lastSeenAt) < 15000);
+  assert.equal(f.store.agentPresence.has(agent.id), true);
+  assert.equal(f.store.get('schedule', f.setup.scheduleId).definition.enabled, true);
+  assert.equal(f.store.get('headless_setup', f.setup.id).state, 'ready');
+  const prior = f.command('prior-schedule', 'schedule.install', { id: 'prior-schedule', definition: { nodeId: agent.nodeId,
+    targetAgentId: agent.id, instructions: 'Earlier job', cron: '0 7 * * *', enabled: false } });
+  const priorCancellation = f.command('prior-cancel', 'schedule.cancel', { id: prior.id, expectedRevision: prior.revision, reason: 'Earlier retirement' });
+  assert.notEqual(priorCancellation.appliedRevision, priorCancellation.revision);
+  const occurrences = ['2026-10-27T08:00:00.000Z', '2026-10-27T09:00:00.000Z'].map(at => admitScheduled(f, agent, at));
+  assert.ok(occurrences.every(execution => execution.state === 'accepted' && execution.localOccurrence && execution.headlessScheduled));
+  const [stuck] = occurrences;
+  const observation = { state: 'conflict', reason: 'concurrent_native_input' };
+  f.journal.save({ id: stuck.id, execution: stuck, state: 'conflict', bindingId: stuck.bindingId,
+    invocation: { runId: stuck.runId, messageId: 'stuck-turn', createdAt: stuck.intendedAt }, observation });
+  const localOccurrence = { id: stuck.id, scheduleId: stuck.scheduleId, definition: f.store.get('schedule', stuck.scheduleId).definition,
+    intendedAt: stuck.intendedAt, state: 'admitted' };
+  f.journal.db.prepare('INSERT INTO occurrences VALUES (?, ?, ?, ?)').run(stuck.id, stuck.scheduleId, localOccurrence.state, JSON.stringify(localOccurrence));
+  assert.deepEqual(inspectDatabase(f.database, 'backend').blockers.map(item => item.id).sort(), occurrences.map(item => item.id).sort());
+  const preview = agentDeletionPreview(f.store, agent);
+  assert.equal(preview.eligible, true); assert.deepEqual(preview.blockers, []);
+  const remote = bootstrapNode(f.store, f.owner, { key: 'remote', id: 'remote', name: 'Remote', mode: 'roots', roots: [join(f.root, 'unrelated')] });
+  const actor = role === 'root owner' ? f.owner : f.store.authenticate(remote.operatorToken);
+  const reason = 'Retire this worker';
+  const deleted = f.command('delete-worker', 'agent.delete', { id: agent.id, expectedRevision: agent.revision, reason }, actor);
+  assert.ok(deleted.deletedAt); assert.equal(deleted.availability, 'offline'); assert.equal(f.store.agentPresence.has(agent.id), false);
+  assert.equal(f.store.get('headless_grant', f.grant.id).state, 'revoked');
+  const setup = f.store.get('headless_setup', f.setup.id);
+  assert.equal(setup.state, 'blocked'); assert.equal(setup.blocker, 'agent_deleted');
+  const status = await readHeadlessSetupStatus(f.api, setup.id);
+  assert.equal(status.state, 'blocked'); assert.equal(status.blocker, 'agent_deleted');
+  const schedule = f.store.get('schedule', f.setup.scheduleId);
+  assert.equal(schedule.cancelled, true); assert.equal(schedule.definition.enabled, false); assert.equal(schedule.cancellationReason, reason);
+  assert.deepEqual(f.store.get('schedule', prior.id), priorCancellation);
+  const cancelled = f.store.get('grant_request', request.id);
+  assert.equal(cancelled.state, 'cancelled'); assert.equal(cancelled.reason, reason);
+  for (const { id } of occurrences) {
+    const execution = f.store.get('execution', id);
+    assert.equal(execution.state, 'cancelled');
+    assert.equal(execution.cancellationRequested, true);
+    assert.equal(execution.cancellationReason, reason);
+    assert.equal(execution.settlement.outcome, 'cancelled');
+    assert.equal(execution.settlement.evidence, 'Headless worker deleted by owner; scheduled occurrence withdrawn.');
+    assert.ok(Number.isFinite(Date.parse(execution.settlement.at)));
+  }
+  const audit = f.store.events().items.filter(event => event.entityId !== prior.id &&
+    ['headless.revoke', 'headless.block', 'schedule.cancel', 'grant.request_cancelled', 'execution.settle', 'agent.delete'].includes(event.type));
+  assert.deepEqual(audit.map(event => event.type), ['headless.revoke', 'headless.block', 'grant.request_cancelled', 'schedule.cancel',
+    'execution.settle', 'execution.settle', 'agent.delete']);
+  assert.deepEqual(audit.filter(event => event.type === 'execution.settle').map(event => event.entityId).sort(), occurrences.map(item => item.id).sort());
+  assert.deepEqual(inspectDatabase(f.database, 'backend').blockers, []);
+  await f.journal.poll(f.api);
+  await tickAutomation(f.journal, () => assert.fail('Withdrawn work must not resolve a native binding'));
+  assert.equal(f.journal.work(stuck.id).state, 'settled');
+  assert.deepEqual(f.journal.work(stuck.id).observation, observation);
+  assert.equal(f.journal.db.prepare('SELECT state FROM occurrences WHERE id=?').get(stuck.id).state, 'cancelled');
+  assert.equal(f.journal.db.prepare("SELECT count(*) AS count FROM outbox WHERE json_extract(data, '$.command.action') IN ('schedule.fail','execution.settle')").get().count, 0);
+});
+
+test('a localUser operator cannot delete a headless worker on a node without a destination policy', async t => {
+  const f = await fixture(t, { joined: false });
+  const surface = bootstrapNode(f.store, f.owner, { key: 'surface', id: 'surface', name: 'Surface', mode: 'localUser' });
+  const operator = f.store.authenticate(surface.operatorToken);
+  const records = [['agent', f.setup.agentId], ['headless_grant', f.grant.id], ['headless_setup', f.setup.id], ['schedule', f.setup.scheduleId]];
+  const before = records.map(([kind, id]) => f.store.get(kind, id));
+  assert.throws(() => f.command('delete-no-policy', 'agent.delete', { id: before[0].id, expectedRevision: before[0].revision,
+    reason: 'Retire worker' }, operator), { code: 'node_policy_unavailable' });
+  assert.deepEqual(records.map(([kind, id]) => f.store.get(kind, id)), before);
+});
+
+test('worker deletion still refuses active work without changing the grant or schedule', async t => {
+  const f = await fixture(t), agent = f.store.get('agent', f.setup.agentId);
+  const scheduled = admitScheduled(f, agent, '2026-10-27T08:00:00.000Z');
+  f.command('task', 'task.create', { id: 'task', title: 'Work to retain' });
+  f.command('execution', 'execution.request', { id: 'run', taskId: 'task', taskRevision: 1, targetAgentId: agent.id, instructions: 'Do not discard' });
+  assert.deepEqual(agentDeletionPreview(f.store, agent).blockers, [{ kind: 'outstanding_work', ids: ['run'] }]);
+  assert.throws(() => f.command('delete-worker', 'agent.delete', { id: agent.id, expectedRevision: agent.revision, reason: 'Try to retire' }), { code: 'agent_in_use' });
+  assert.equal(f.store.get('headless_grant', f.grant.id).state, 'active');
+  assert.equal(f.store.get('schedule', f.setup.scheduleId).definition.enabled, true);
+  assert.equal(f.store.get('execution', scheduled.id).state, 'accepted');
+});
+
+for (const mode of ['conflict', 'observation']) test(`scheduled ${mode} timeout reads a fresh backend cancellation and releases the next cron tick`, async t => {
+  const f = await fixture(t);
+  const start = Date.parse('2026-10-26T05:00:00.000Z'); // Monday 07:00 SAST.
+  const sends = [], apiCalls = [];
+  const api = async (method, path, body) => {
+    apiCalls.push({ method, path, body });
+    if (path === '/v1/info') return { features: { scheduledHeadlessAdmission: true, headlessContractRevisions: true } };
+    if (path === '/v1/headless/read') return headlessRunAuthority(f.store, f.node, { executionId: body.executionId, runId: body.runId });
+    return f.api(method, path, body);
+  };
+  const binding = { id: f.setup.bindingId, agentId: f.setup.agentId, identity: { sessionId: f.setup.sessionId }, headlessSetupId: f.setup.id,
+    native: { snapshot: async () => ({ messages: [], idle: true, inbox: [] }), send: async invocation => sends.push(invocation) },
+    observe: () => sends.length !== 1 ? { state: 'observed' } : mode === 'conflict' ?
+      { state: 'conflict', reason: 'concurrent_native_input' } : { state: 'uncertain', reason: 'message_not_observed' } };
+  const resolve = async () => binding;
+  const tick = (elapsed, resolver = resolve) => tickAutomation(f.journal, resolver, start + elapsed, api, { conflictTimeoutMs: 10_000, observationTimeoutMs: 10_000 });
+  await tick(-1);
+  await tick(0);
+  const id = `occurrence_${digest([f.setup.scheduleId, new Date(start).toISOString()])}`;
+  const original = f.journal.work(id);
+  assert.equal(original.state, mode === 'conflict' ? 'conflict' : 'intent');
+  assert.equal(original.execution.state, 'accepted');
+  f.journal.save({ ...original, invocation: { ...original.invocation, createdAt: new Date(start).toISOString() } });
+  const cancellation = f.command('cancel-stuck', 'execution.cancel', { id, expectedRevision: original.execution.revision, reason: 'Withdraw stale run' });
+  assert.equal(cancellation.state, 'accepted');
+  assert.equal(cancellation.cancellationRequested, true);
+  assert.equal(f.journal.work(id).execution.cancellationRequested, false, 'The cancellation has not been polled');
+  await tick(10_000, mode === 'conflict' ? () => assert.fail('Do not resolve an expired conflict') : resolve);
+  const key = `settle:${digest([id, original.execution.runId])}`;
+  const code = mode === 'conflict' ? 'concurrent_native_input' : 'native_observation_timeout';
+  assert.deepEqual(f.journal.receipt(key).command.payload, { id, expectedRevision: cancellation.revision, outcome: 'cancelled',
+    evidence: `Scheduled occurrence ${mode} (${code}) timed out after cancellation request, run ${original.execution.runId}` });
+  assert.equal(f.journal.work(id).state, 'settled');
+  assert.equal(f.journal.db.prepare('SELECT state FROM occurrences WHERE id=?').get(id).state, 'cancelled');
+  assert.equal(f.journal.db.prepare("SELECT count(*) AS count FROM outbox WHERE json_extract(data, '$.command.action') = 'schedule.fail'").get().count, 0);
+  await f.journal.flush(api);
+  await f.journal.poll(api);
+  assert.equal(f.journal.receipt(key).state, 'recorded');
+  assert.equal(f.store.get('execution', id).state, 'cancelled');
+  assert.equal(f.journal.work(id).execution.state, 'cancelled');
+  await tick(3_600_000);
+  const admissions = apiCalls.filter(({ body }) => body?.action === 'schedule.admit');
+  assert.equal(admissions.length, 2);
+  assert.equal(f.store.get('execution', admissions[1].body.payload.id).state, 'accepted');
+  assert.equal(sends.length, 2);
+  assert.notEqual(sends[0].messageId, sends[1].messageId);
+});
+
+test('an open scheduled question blocks worker deletion, then deletion cancels the answered occurrence and materialised task', async t => {
+  const f = await fixture(t), agent = f.store.get('agent', f.setup.agentId);
+  const execution = admitScheduled(f, agent, '2026-10-27T08:00:00.000Z');
+  const question = f.command('ask-scheduled', 'schedule.ask', { id: 'question', occurrenceId: execution.id, scheduleId: execution.scheduleId,
+    definitionRevision: execution.definitionRevision, intendedAt: execution.intendedAt, bindingId: execution.bindingId, runId: execution.runId,
+    prompt: 'Continue this occurrence?' }, f.node);
+  const waiting = f.store.get('execution', execution.id);
+  assert.equal(waiting.state, 'waiting');
+  assert.equal(f.store.get('task', waiting.taskId).status, 'in_progress');
+  const remove = key => f.command(key, 'agent.delete', { id: agent.id, expectedRevision: agent.revision, reason: 'Retire this worker' });
+  assert.deepEqual(agentDeletionPreview(f.store, agent).blockers, [{ kind: 'open_questions', ids: [question.id] }]);
+  assert.throws(() => remove('delete-with-question'), { code: 'agent_in_use' });
+  f.command('answer-scheduled', 'question.answer', { id: question.id, expectedRevision: question.revision, body: 'No, retire the worker.' });
+  assert.equal(agentDeletionPreview(f.store, agent).eligible, true);
+  assert.ok(remove('delete-answered').deletedAt);
+  assert.equal(f.store.get('execution', execution.id).state, 'cancelled');
+  assert.equal(f.store.get('task', waiting.taskId).status, 'cancelled');
+  assert.ok(f.store.events().items.some(event => event.type === 'task.execution_disposition' && event.entityId === waiting.taskId));
+  assert.deepEqual(inspectDatabase(f.database, 'backend').blockers, []);
+});
 
 test('exact instruction approval resumes at idle, pins cron revision and preserves all worker/grant/schedule identities', async t => {
   const f = await fixture(t), beforeGrant = f.store.get('headless_grant', 'grant'), beforeSchedule = f.store.get('schedule', 'sweep');

@@ -12,9 +12,10 @@ startup. The per-schedule setting is **Run result notifications**, stored as:
 }
 ```
 
-Both switches default to `false`. Neither is inferred from job instructions.
-An absent field preserves the existing silent behaviour. When the setting is
-supplied, both booleans must be explicit. There is no global opt-in.
+Both switches default to `true` when omitted on a non-reminder schedule with a
+recorded requester. Without a requester, only Inbox reporting is available.
+Neither switch is inferred from job instructions. When the setting is supplied,
+both booleans must be explicit. There is no global opt-in.
 
 ## Independent outputs
 
@@ -118,13 +119,13 @@ herdr-relay native schedule result-notifications SCHEDULE_ID \
   --context OPERATOR_JSON
 ```
 
-The enrolled original coordinator can use `relay_schedule_result_notifications`
-with `{key,payload:{id,expectedRevision,runResultNotifications}}`. This route is
-scoped to that coordinator's schedules, including its headless worker's cron.
-Workers cannot choose another requester or expand their grant. The joined node
-operator is restricted to its own node/workspace; the backend owner can manage
-the owner's schedules. Requester delivery requires a recorded interactive
-requester. Schedules without one can still use Inbox reporting.
+Any enrolled interactive owner coordinator can use
+`relay_schedule_result_notifications` with
+`{key,payload:{id,expectedRevision,runResultNotifications}}` to update a headless
+schedule across joined nodes. Interactive schedules still require their enrolled
+requester. Joined node operators can update headless schedules within the
+destination node's trusted roots. The update preserves the recorded requester.
+Workers cannot choose another requester or expand their grant.
 
 The revisioned update changes only reporting preferences. It preserves the worker,
 grant, identity, instructions, cron, enabled state and previous results. The node

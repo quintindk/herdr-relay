@@ -1339,7 +1339,7 @@ test('OpenCode snapshot reports pagination counts without retaining messages or 
   const native = new NativeOpenCodeV2({ session: { get: async () => session, active: async () => ({}), inbox: { list: async () => [] },
     prompt: async input => { assert.equal(input.text, secretPrompt); return 'queued'; } },
     message: { list: async ({ cursor }) => cursor ? { data: [second], cursor: {} } : { data: [first], cursor: { next: 'next' } } } }, identity);
-  assert.deepEqual(await native.snapshot(), { messages: [first, second], inbox: [], idle: true });
+  assert.deepEqual(await native.snapshot(), { messages: [first, second], truncated: false, inbox: [], idle: true });
   assert.equal(await native.send({ messageId: 'third', prompt: secretPrompt }), 'queued');
   await shutdownTelemetry();
   const records = await recordsAt(file), snapshot = records.find(span => span.name === 'opencode.session_snapshot');

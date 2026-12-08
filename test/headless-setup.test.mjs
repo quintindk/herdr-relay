@@ -126,6 +126,48 @@ test('explicit retry preserves worker identity, retains the failed attempt and r
   assert.equal(store.all('agent').length, 1); assert.equal(store.all('schedule').length, 0);
 });
 
+test('re-probe and scheduled admission both use the existing schedule requester on their own node', t => {
+  const { command: c, owner, node, grant, store } = fixture(t);
+  for (const id of ['setup-requester', 'schedule-requester']) {
+    c(owner, `node-${id}`, 'node.enrol', { id: `node-${id}`, name: id });
+    c(owner, `enrol-${id}`, 'agent.enrol', { id, nodeId: `node-${id}`, directory: '/work/twd', name: id });
+    c(owner, `attach-${id}`, 'agent.attach', { id, directory: '/work/twd', expectedBindingRevision: 0,
+      conversationId: `ses_${id}`, bindingId: `binding-${id}` });
+  }
+  const requesterNode = store.authenticate(store.enrolCredential(owner, 'node-setup-requester', 'requester-token').token);
+  c(owner, 'grant', 'headless.grant', grant);
+  const setup = c(requesterNode, 'setup', 'headless.request', { grantId: grant.id, requesterAgentId: 'setup-requester',
+    sourceConversationId: 'ses_setup-requester', sourceBindingRevision: 1 });
+  assert.equal(setup.requesterAgentId, 'setup-requester');
+  const agent = c(node, 'register', 'headless.register', { id: setup.id });
+  c(node, 'advertise', 'agent.advertise', { id: agent.id, expectedRevision: agent.revision, availability: 'available',
+    conversationId: setup.sessionId, bindingRevision: 1 });
+  function completeProbe(attempt) {
+    const probe = c(node, `probe-${attempt}`, 'headless.probe', { id: setup.id });
+    store.save('execution', { ...probe, state: 'completed', revision: probe.revision + 1, result: { candidate: 'headless-readiness' } });
+    c(node, `activate-${attempt}`, 'headless.activate', { id: setup.id, receipt: { nativeTerminalId: 'idle', permissionsToolCallId: 'tool',
+      permissions: grant.permissions, accessDigest: 'refs' } });
+    return probe;
+  }
+  assert.equal(completeProbe(1).originAgentId, 'setup-requester');
+  const initial = store.get('schedule', setup.scheduleId);
+  assert.equal(initial.requesterAgentId, 'setup-requester');
+  // Model a retained schedule whose recorded requester differs from the setup requester.
+  const schedule = store.save('schedule', { ...initial, requesterAgentId: 'schedule-requester' });
+  const blocked = c(node, 'block-access', 'headless.block', { id: setup.id, reason: 'model_unavailable' });
+  const retry = c(node, 'retry-access', 'headless.retry_access', { id: setup.id, expectedRevision: blocked.revision });
+  assert.equal(retry.attempt, 2);
+  const probe = completeProbe(2);
+  assert.equal(probe.originAgentId, 'schedule-requester');
+  assert.equal(probe.originNodeId, 'node-schedule-requester');
+  c(node, 'ack', 'schedule.acknowledge', { id: schedule.id, expectedRevision: schedule.revision });
+  const intendedAt = '2026-10-27T08:00:00.000Z', id = `occurrence_${digest([schedule.id, intendedAt])}`;
+  const execution = c(node, 'admit-scheduled', 'schedule.admit', { id, scheduleId: schedule.id, definitionRevision: schedule.revision,
+    intendedAt, targetAgentId: agent.id, bindingId: setup.bindingId, conversationId: setup.sessionId, runId: `run_${digest(id)}` });
+  assert.equal(execution.originAgentId, 'schedule-requester');
+  assert.equal(execution.originNodeId, 'node-schedule-requester');
+});
+
 test('a model success claim without actual native permission inspection never activates the schedule', async t => {
   const f = fixture(t), root = mkdtempSync('/tmp/opencode/setup-proof-');
   t.after(() => rmSync(root, { recursive: true, force: true }));

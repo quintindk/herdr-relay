@@ -95,11 +95,11 @@ The direct plugin methods are `relay_headless_grant({key,payload})` and
 `relay_headless_revoke({key,payload:{id,expectedRevision}})`. Grant payloads use the
 job specification above. `requesterAgentId`, `nodeId` and `directory` can be omitted:
 the backend derives them from the enrolled coordinator. Supplied values must
-match that identity, node and workspace. An agent cannot issue/revoke another
-agent's grants, and headless agent credentials cannot issue grants.
+match that identity, node and workspace. Any enrolled interactive coordinator can
+revoke an owner grant across joined nodes. Headless workers cannot issue or revoke grants.
 
-Node operators can administer grants within their existing node/workspace scope,
-not another node's grants. The backend records the issuing agent or node operator.
+Node operators can administer grants across joined nodes within the destination
+node's trusted roots. The backend records the issuing agent or node operator.
 Current receiver checks, revisions and immutable operation keys still apply.
 Creating a grant does not create a worker or start a schedule. No connector-specific
 grant fields or compatibility bridges are accepted. Existing grants remain valid.
@@ -126,8 +126,13 @@ relay_headless_status({"id":"EXACT_SETUP_ID_FROM_RECEIPT"})
 ```
 
 CLI equivalents are `headless connections`, `headless grants`, `headless setup
---grant-id ID --key KEY` and `headless status --id ID` from the enrolled coordinator.
-Setup requires the coordinator and destination on the same node.
+--grant-id ID --key KEY` and `headless status --id ID`. Only connection discovery
+requires an enrolled chat. The other commands use the enrolled chat when present
+or default to the joined node's `operator.json` in a standalone terminal. Use
+`--context OPERATOR_JSON` to select an explicit operator or owner context.
+Setup and `setup --retry` can target another joined node. Operator and remote
+status check the grant and the destination's schedule acknowledgement but have no
+local next-firing preview. A schedule transferred away from its worker is blocked.
 
 Setup hot-loads the dedicated binding without rewriting `node.json`, restarting
 the node or opening a TUI. The exact contract file is hashed and must remain
@@ -197,7 +202,7 @@ node scripts/verify-headless-setup.mjs --connection-bound-responses --capabiliti
 
 ### Updating approved instructions
 
-Use the existing coordinator and setup, not a replacement grant or worker:
+Use any enrolled interactive coordinator on the setup node, with the existing setup:
 
 ```text
 relay_headless_contract({operation:"preview", setupId:"SETUP_ID", files:[
@@ -208,8 +213,12 @@ relay_headless_contract({operation:"request", setupId:"SETUP_ID", files:[...],
   key:"instructions-v2", previewHash:"EXACT_PREVIEW_HASH"})
 ```
 
-CLI equivalents in that coordinator are `headless contract-preview --file JSON`
-and `headless contract-request --file JSON`. The payload has `setupId` and `files`;
+CLI equivalents are `headless contract-preview --file JSON` and
+`headless contract-request --file JSON`. Outside a chat they use the joined node
+operator by default and accept `--context OPERATOR_JSON`. Use the setup node's
+operator context and `--config NODE_JSON`. The workspace must be in that node's
+trusted roots. The preview reads its local journal without writing to it.
+The payload has `setupId` and `files`;
 the request additionally needs `key` and `previewHash`. Candidate files are supplied
 as content. Do not edit the live approved skill to prepare a preview. All pinned
 resources must be included on later revisions. Markdown files must remain within

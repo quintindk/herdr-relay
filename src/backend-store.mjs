@@ -7,7 +7,7 @@ import { canonical, digest, now, requireValue, validKey } from './protocol.mjs';
 import { previewCron } from './cron-schedule.mjs';
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { applyInteractive, canonicalDirectory } from './interactive-contract.mjs';
-import { applyHeadlessSetup, headlessAuthority } from './headless-setup-contract.mjs';
+import { applyHeadlessSetup, headlessAuthority, headlessRequester } from './headless-setup-contract.mjs';
 import { authoriseOperator } from './node-bootstrap.mjs';
 import { applyMessage } from './agent-messages.mjs';
 import { headlessTaskCommand, headlessTaskProbe } from './headless-tasks.mjs';
@@ -18,7 +18,7 @@ import { runResultNotifications, runResultReport, scheduleRequester, OnlineRunRe
 import { backendSchema, taskIdentitySchema, assertTaskIdentityIntegrity, claimTaskReference, indexTaskAliases, authoriseTaskReference, namespaceGrantId, referencePrefix } from './task-identity.mjs';
 import { agentName } from './agent-name.mjs';
 import { collaborationRequest, childTerminal } from './collaboration.mjs';
-import { applyAgentLifecycle, archiveStaleAgents, requireDeletableAgent } from './agent-lifecycle.mjs';
+import { applyAgentLifecycle, archiveStaleAgents, isHeadlessWorker, requireDeletableAgent, teardownHeadlessWorker } from './agent-lifecycle.mjs';
 import { applyOwnerMessage } from './owner-messages.mjs';
 import { applyTaskAttachment, authoriseBlobUpload, FilesystemBlobStore, MemoryBlobStore } from './task-attachments.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
@@ -508,6 +508,7 @@ export class BackendStore {
       requireValue(validId(p.id), 'invalid_request', 'Exact bounded agent identity required');
       const agent = this.get('agent', p.id); this.revision(agent, p.expectedRevision);
       string(p.reason, 'reason', 2000); requireDeletableAgent(this, agent);
+      teardownHeadlessWorker(this, actor, agent, p.reason, { changed });
       // Retain identity/history and make older code refuse new execution as well.
       const deleted = changed('agent', agent, { deletedAt: now(), deletion: { userId: actor.id, reason: p.reason,
         nativeProcessTerminationClaimed: false }, availability: 'offline', capabilities: [...new Set([...agent.capabilities, 'observation_only'])] });
@@ -589,8 +590,11 @@ export class BackendStore {
       string(p.payload.id, 'schedule id', 256);
       if (operation === 'result_notifications') {
         const schedule = this.get('schedule', p.payload.id);
-        requireValue(schedule.definition.nodeId === agent.nodeId && scheduleRequester(this, schedule)?.id === agent.id &&
-          agent.mode === 'interactive' && !agent.headlessSetupId, 'forbidden', 'Only this schedule\'s enrolled requester may change run result notifications', 403);
+        const target = schedule.definition.targetAgentId ? this.get('agent', schedule.definition.targetAgentId, false) : null;
+        const headlessTarget = isHeadlessWorker(target);
+        requireValue(agent.mode === 'interactive' && !agent.headlessSetupId && (headlessTarget ? agent.ownerId === this.owner :
+          schedule.definition.nodeId === agent.nodeId && scheduleRequester(this, schedule)?.id === agent.id),
+        'forbidden', headlessTarget ? 'Enrolled owner coordinator required' : 'Only this schedule\'s enrolled requester may change run result notifications', 403);
         return this.apply(actor, 'schedule.result_notifications', p.payload, { scheduleAgent: agent });
       }
       const definition = operation === 'install' ? p.payload?.definition : this.get('schedule', p.payload?.id).definition;
@@ -764,10 +768,11 @@ export class BackendStore {
       }
       requireValue(!setup.contract || setup.contract.revision === setup.appliedContractRevision,
         'contract_activation_pending', 'Approved instructions must be acknowledged by the node before new admission', 409);
+      const { originAgentId, originNodeId } = headlessRequester(this, setup, grant, schedule);
       const execution = created('execution', { id: p.id, taskId: null, scheduleId: schedule.id, definitionRevision: schedule.revision,
         intendedAt: p.intendedAt, targetAgentId: agent.id, targetNodeId: actor.id, targetConversationId: p.conversationId,
         bindingId: p.bindingId, runId: p.runId, instructions: schedule.definition.instructions, reviewPolicy: schedule.definition.reviewPolicy ?? 'none',
-        responsibleUserId: this.owner, originAgentId: grant.requesterAgentId, originNodeId: actor.id, state: 'accepted',
+        responsibleUserId: this.owner, originAgentId, originNodeId, state: 'accepted',
         localOccurrence: true, headlessScheduled: true, grantRevision: grant.revision, contractRevision: setup.appliedContractRevision ?? 0,
         ...(setup.contract ? { contractDigest: setup.contract.digest } : {}), cancellationRequested: false });
       this.event('execution.schedule_admitted', execution, actor, p.id);

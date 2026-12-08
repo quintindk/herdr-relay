@@ -178,10 +178,11 @@ test('open-work helpers select indexed obligations, native reservations exclude 
   assert.equal(prepare('PRAGMA user_version').get().user_version, 1);
 });
 
-test('all six production outbox and notice state queries use the state indexes', t => {
+test('production outbox and notice state queries use the state indexes', t => {
   const { db } = journalFor(t);
   for (const [table, sql, parameters = []] of [
     ['outbox', "SELECT data FROM outbox WHERE state='pending' ORDER BY rowid"],
+    ['outbox', "SELECT data FROM outbox WHERE state='conflict'"],
     ['outbox', "SELECT COUNT(*) AS n FROM outbox WHERE state IN ('pending','conflict')"],
     ['notices', "SELECT data FROM notices WHERE state IN ('pending','observing','uncertain') ORDER BY rowid"],
     ['notices', "SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')"],

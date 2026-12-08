@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { DatabaseSync } from 'node:sqlite';
 import { digest, requireValue } from './protocol.mjs';
 import { nativeNodeConfig } from './native-enrol.mjs';
 import { createPrivateJson, readPrivateJson, writePrivateJson } from './private-files.mjs';
@@ -11,6 +12,9 @@ import { workerConnection } from '../packages/opencode-relay/worker-context.mjs'
 import { call } from './client.mjs';
 import { waitHeadlessSetup } from './headless-setup-wait.mjs';
 import { runResultNotifications } from './run-result-notifications.mjs';
+import { listHeadlessGrants, readHeadlessSetupStatus } from './headless-setup-status.mjs';
+import { previewContractUpdate } from './node-headless-contract.mjs';
+import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 
 export const headlessHelp = `herdr-relay headless provision --file MANIFEST_JSON [--config NODE_JSON] [--apply] [--schedule-output NEW_JSON]
   Plan by default. --apply saves a dedicated persistent native binding, never starts a runtime or installs a schedule.
@@ -19,18 +23,18 @@ export const headlessHelp = `herdr-relay headless provision --file MANIFEST_JSON
 herdr-relay headless inspect --file MANIFEST_JSON [--config NODE_JSON]
   Inspect configuration only. Node readiness and schedule acknowledgement must be checked separately.
 Also available as herdr-relay native agent provision with the same provisioning options.
-herdr-relay headless connections|grants [--config NODE_JSON]  [enrolled coordinator; no secrets]
-  All jobs automatically follow the approved provider/model's active connection, without a coordinator or opt-in.
-herdr-relay headless contract-preview|contract-request --file JSON [--config NODE_JSON]
-  Original coordinator only. Preview {setupId,files:[{path,content}]}; request also needs key and previewHash.
+herdr-relay headless connections [--config NODE_JSON]  [enrolled coordinator; no secrets]
+herdr-relay headless grants [--config NODE_JSON] [--context OPERATOR_JSON]
+herdr-relay headless contract-preview|contract-request --file JSON [--config NODE_JSON] [--context OPERATOR_JSON]
+  Run on the setup node. Preview {setupId,files:[{path,content}]}; request also needs key and previewHash.
   Human approves the exact instruction revision in Grants. Idle-boundary activation preserves worker/grant/schedule.
 herdr-relay headless grant|revoke --file PAYLOAD_JSON --key KEY [--config NODE_JSON] [--context OPERATOR_JSON]
   Enrolled chats use their existing agent identity. Outside a chat, the joined node operator is used by default.
-  No backend-owner context is required. Agents manage only their own node/workspace grants.
+  Enrolled coordinators create grants for their own workspace and can revoke owner grants across nodes.
   Grants require permissions:{mcp:BOOLEAN,shell:BOOLEAN}. Shell allowed is full OS-user access, not an artifact-path sandbox.
-herdr-relay headless setup --grant-id ID --key KEY [--config NODE_JSON] [--run-result-inbox true|false --run-result-requester true|false]
-  Run result notifications default off. Inbox is persistent; requester messages are online-only. No run-start alerts.
-herdr-relay headless status --id SETUP_ID [--config NODE_JSON]`;
+herdr-relay headless setup --grant-id ID --key KEY [--retry] [--config NODE_JSON] [--context OPERATOR_JSON] [--run-result-inbox true|false --run-result-requester true|false]
+  Inbox and requester notifications default on. Set the flags to override. Inbox is persistent; requester messages are online-only.
+herdr-relay headless status --id SETUP_ID [--config NODE_JSON] [--context OPERATOR_JSON]`;
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const text = (value, max = 256) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
@@ -127,6 +131,37 @@ export function inspectHeadless(input) {
     liveReadinessVerified: false, scheduleState: 'not_inspected' };
 }
 
+async function operatorContract(api, configFile, action, input) {
+  requireValue(object(input) && typeof input.setupId === 'string' && input.setupId &&
+    Object.keys(input).every(k => ['setupId', 'files', 'key', 'previewHash'].includes(k)), 'invalid_contract_update', 'Exact setup and candidate files required');
+  const [identity, { setup, grant }] = await Promise.all([
+    api('GET', '/v1/identity'), api('GET', `/v1/headless_setups/${encodeURIComponent(input.setupId)}/authority`),
+  ]);
+  requireValue(identity?.type === 'user', 'forbidden', 'Human owner or node operator credential required', 403);
+  const config = readPrivateJson(configFile);
+  requireValue(config.nodeId === setup.nodeId && setup.directory === grant.directory,
+    'headless_requester_scope', 'Instruction updates require the setup node', 403);
+  if (identity.scope) {
+    requireValue(identity.scope.kind === 'node_operator' && identity.scope.nodeId === setup.nodeId,
+      'headless_requester_scope', 'Instruction updates require the setup node operator', 403);
+    const policy = await api('GET', `/v1/nodes/${encodeURIComponent(setup.nodeId)}/provisioning-policy`);
+    requireValue(canonicalDirectory(setup.directory) && (policy.mode === 'localUser' || withinRoots(setup.directory, policy.roots)),
+      'operator_scope_mismatch', 'Headless workspace must stay within the destination node trusted roots', 403);
+  }
+  const db = new DatabaseSync(join(config.stateDirectory, 'node.sqlite'), { readOnly: true });
+  let preview;
+  try { preview = previewContractUpdate({ db }, setup, grant, input.files); }
+  finally { db.close(); }
+  if (action === 'contract-preview') return preview;
+  requireValue(typeof input.key === 'string' && /^[A-Za-z0-9:_.-]{1,100}$/.test(input.key) && input.previewHash === preview.previewHash,
+    'stale_contract_preview', 'Stable key and exact preview hash required');
+  const id = digest([setup.id, input.key]);
+  return api('POST', '/v1/commands', { key: `headless-contract:${id}`, action: 'headless.contract_request', payload: {
+    id: `contract_${id}`, setupId: setup.id, expectedRevision: setup.revision, grantRevision: grant.revision,
+    fromDigest: preview.fromDigest, files: preview.files, previewHash: preview.previewHash,
+  } });
+}
+
 export async function headlessCli(args) {
   if (args[0] !== 'headless') return false;
   if (args.includes('--help')) { console.log(headlessHelp); return true; }
@@ -135,27 +170,32 @@ export async function headlessCli(args) {
     context: { type: 'string' }, key: { type: 'string' }, 'grant-id': { type: 'string' }, id: { type: 'string' }, retry: { type: 'boolean' },
     'run-result-inbox': { type: 'string' }, 'run-result-requester': { type: 'string' },
   } });
+  const configFile = values.config ?? nativeNodeConfig(), sessionId = process.env.OPENCODE_SESSION_ID;
+  const useWorker = !values.context && sessionId;
+  const connection = () => workerConnection({ workerDirectory: dirname(resolve(configFile)) }, sessionId);
+  const operatorContext = () => readPrivateJson(values.context ?? defaultOperatorContext(configFile));
   if (['contract-preview', 'contract-request'].includes(positionals[1])) {
-    requireValue(positionals.length === 2 && values.file && Object.keys(values).every(k => ['file', 'config'].includes(k)), 'invalid_request', 'Use headless contract operations with --file JSON from the original enrolled coordinator');
-    const sessionId = process.env.OPENCODE_SESSION_ID;
-    requireValue(sessionId, 'human_coordinator_required', 'Use the original enrolled coordinator, not an operator credential workaround');
-    const connection = workerConnection({ workerDirectory: dirname(resolve(values.config ?? nativeNodeConfig())) }, sessionId);
-    console.log(JSON.stringify(await call(connection, 'POST', `/agent/headless-${positionals[1]}`, readPrivateJson(values.file)), null, 2)); return true;
+    requireValue(positionals.length === 2 && values.file && Object.keys(values).every(k => ['file', 'config', 'context'].includes(k)),
+      'invalid_request', 'Use --file JSON on the setup node');
+    const action = positionals[1], input = readPrivateJson(values.file);
+    const result = useWorker ? await call(connection(), 'POST', `/agent/headless-${action}`, input) :
+      await operatorContract(contextClient(operatorContext()), configFile, action, input);
+    console.log(JSON.stringify(result, null, 2)); return true;
   }
   if (['grant', 'revoke', 'setup', 'status', 'grants', 'connections'].includes(positionals[1])) {
     const action = positionals[1];
-    const permitted = ['grant', 'revoke'].includes(action) ? ['file', 'context', 'key', 'config'] : ['config', ...(action === 'setup' ? ['key', 'grant-id', 'retry', 'run-result-inbox', 'run-result-requester'] : action === 'status' ? ['id'] : [])];
+    const permitted = ['grant', 'revoke'].includes(action) ? ['file', 'context', 'key', 'config'] : ['config', ...(action !== 'connections' ? ['context'] : []),
+      ...(action === 'setup' ? ['key', 'grant-id', 'retry', 'run-result-inbox', 'run-result-requester'] : action === 'status' ? ['id'] : [])];
     requireValue(Object.keys(values).every(k => permitted.includes(k)), 'invalid_request', 'Unsupported setup/grant option');
     requireValue(positionals.length === 2 && !values.apply && !values['schedule-output'], 'invalid_request', 'Setup/grant commands do not accept provisioning options');
     let result;
     if (['grant', 'revoke'].includes(action)) {
       requireValue(values.file && values.key, 'invalid_request', 'Explicit payload and stable key required');
-      const payload = readPrivateJson(values.file), sessionId = process.env.OPENCODE_SESSION_ID;
-      if (!values.context && sessionId) {
-        const connection = workerConnection({ workerDirectory: dirname(resolve(values.config ?? nativeNodeConfig())) }, sessionId);
-        result = await call(connection, 'POST', `/agent/headless-${action}`, { key: values.key, payload });
+      const payload = readPrivateJson(values.file);
+      if (useWorker) {
+        result = await call(connection(), 'POST', `/agent/headless-${action}`, { key: values.key, payload });
       } else {
-        const context = readPrivateJson(values.context ?? defaultOperatorContext(values.config ?? nativeNodeConfig()));
+        const context = operatorContext();
         const api = contextClient(context), info = await api('GET', '/v1/info');
         if (context.scope) requireValue(info.features?.nodeHeadlessGrants, 'backend_upgrade_required', 'Backend must support node-local headless grants');
         if (action === 'grant' && payload.permissions) requireValue(info.features?.headlessToolPermissions,
@@ -167,16 +207,27 @@ export async function headlessCli(args) {
         result = await api('POST', '/v1/commands', { key: values.key, action: `headless.${action}`, payload });
       }
     } else {
-      const sessionId = process.env.OPENCODE_SESSION_ID;
-      requireValue(sessionId, 'human_coordinator_required', 'Use an enrolled coordinator chat; this command does not borrow operator credentials');
-      const connection = workerConnection({ workerDirectory: dirname(resolve(values.config ?? nativeNodeConfig())) }, sessionId);
+      requireValue(action !== 'connections' || useWorker, 'human_coordinator_required', 'Connection discovery requires an enrolled coordinator chat');
       const selected = ['run-result-inbox', 'run-result-requester'].some(key => values[key] !== undefined);
       if (selected) requireValue(['run-result-inbox', 'run-result-requester'].every(key => values[key] === undefined || ['true', 'false'].includes(values[key])),
         'invalid_run_result_notifications', 'Run result options accept true or false');
-      const body = action === 'setup' ? { key: values.key, grantId: values['grant-id'], ...(values.retry ? { retry: true } : {}),
+      if (action === 'setup') requireValue(text(values.key, 100) && text(values['grant-id']), 'invalid_request', 'Stable key and authorised grant ID required');
+      if (action === 'status') requireValue(text(values.id), 'invalid_request', 'Exact setup ID required');
+      const body = action === 'setup' ? { grantId: values['grant-id'], ...(values.retry ? { retry: true } : {}),
         ...(selected ? { runResultNotifications: { inbox: values['run-result-inbox'] === 'true', requester: values['run-result-requester'] === 'true' } } : {}) } : action === 'status' ? { id: values.id } : {};
-      result = await call(connection, 'POST', `/agent/headless-${action}`, body);
-      if (action === 'setup') result = await waitHeadlessSetup(connection, result);
+      if (useWorker) {
+        const worker = connection();
+        result = await call(worker, 'POST', `/agent/headless-${action}`, action === 'setup' ? { ...body, key: values.key } : body);
+        if (action === 'setup') result = await waitHeadlessSetup(worker, result);
+      } else {
+        const api = contextClient(operatorContext()), status = id => readHeadlessSetupStatus(api, id);
+        if (action === 'grants') result = await listHeadlessGrants(api);
+        else if (action === 'status') result = await status(body.id);
+        else {
+          const setup = await api('POST', '/v1/commands', { key: values.key, action: 'headless.request', payload: body });
+          result = await waitHeadlessSetup(status, { state: 'recorded', receipt: setup });
+        }
+      }
     }
     console.log(JSON.stringify(result, null, 2)); return true;
   }

@@ -20,6 +20,8 @@ import { validateOwnerMessage } from './owner-messages.mjs';
 import { MAX_ATTACHMENT_BYTES, validateAttachmentSize, validateSha256 } from './task-attachments.mjs';
 import { attachmentReceiptPath, pipeAttachmentDownload } from './attachment-transport.mjs';
 import { releaseVersion } from './release-info.mjs';
+import { isHeadlessWorker } from './agent-lifecycle.mjs';
+import { listHeadlessGrants, readHeadlessSetupStatus } from './headless-setup-status.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseNodeRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan } from './telemetry.mjs';
 
@@ -203,12 +205,12 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       };
       if (['/agent/headless-contract-preview', '/agent/headless-contract-request'].includes(path)) {
         currentReceiver();
-        requireValue(api && !worker.headlessSetupId && (await getBackendFeatures?.())?.headlessContractRevisions,
+        requireValue(api && !isHeadlessWorker(worker) && (await getBackendFeatures?.())?.headlessContractRevisions,
           'headless_requester_scope', 'Interactive coordinator and contract-revision capable backend required', 403);
         requireValue(Object.keys(body).every(k => ['setupId', 'files', 'key', 'previewHash'].includes(k)) && typeof body.setupId === 'string', 'invalid_contract_update', 'Exact setup and candidate files required');
         const { setup, grant } = await api('GET', `/v1/headless_setups/${encodeURIComponent(body.setupId)}/authority`);
-        requireValue(setup.requesterAgentId === worker.agentId && setup.nodeId === journal.nodeId && setup.directory === grant.directory,
-          'headless_requester_scope', 'Only the original local coordinator may update instructions', 403);
+        requireValue(setup.nodeId === journal.nodeId && setup.directory === grant.directory,
+          'headless_requester_scope', 'Instruction updates must be requested on the setup node', 403);
         const request = path.endsWith('request');
         const key = `contract-request:${worker.agentId}:${body.key}`;
         const previous = request && journal.receipt(key);
@@ -288,7 +290,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       }
       if (path === '/agent/headless-grant' || path === '/agent/headless-revoke') {
         currentReceiver();
-        requireValue(!worker.headlessSetupId, 'headless_requester_scope', 'A headless worker cannot issue or revoke grants', 403);
+        requireValue(!isHeadlessWorker(worker), 'headless_requester_scope', 'A headless worker cannot issue or revoke grants', 403);
         requireValue(api && (await getBackendFeatures?.())?.nodeHeadlessGrants, 'backend_upgrade_required', 'Backend must support node-local headless grants');
         requireValue(Object.keys(body).every(k => ['key', 'payload'].includes(k)) && typeof body.key === 'string' &&
           body.key.trim() && body.key.length <= 100 && body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload),
@@ -309,12 +311,9 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         let result;
         if (path.endsWith('grants')) {
           requireValue(Object.keys(body).length === 0, 'invalid_request', 'Grant discovery takes no overrides');
-          const items = []; let cursor;
-          do { const page = await api('GET', `/v1/headless_grants?${new URLSearchParams({ limit: '100', ...(cursor ? { cursor } : {}) })}`);
-            items.push(...page.items.filter(g => g.requesterAgentId === worker.agentId)); cursor = page.nextCursor;
-          } while (cursor);
-          result = { items, complete: true };
+          result = await listHeadlessGrants(api);
         } else if (path.endsWith('setup')) {
+          requireValue(!isHeadlessWorker(worker), 'headless_requester_scope', 'A headless worker cannot request setups', 403);
           requireValue(Object.keys(body).every(k => ['key', 'grantId', 'retry', 'runResultNotifications'].includes(k)) && typeof body.key === 'string' && body.key.trim() && body.key.length <= 100 && typeof body.grantId === 'string' && (body.retry === undefined || typeof body.retry === 'boolean'),
             'invalid_request', 'Stable key and authorised grant ID required');
           if (body.runResultNotifications !== undefined) {
@@ -332,29 +331,17 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           journal.queue(command); await journal.flush(api); result = journal.receipt(command.key);
         } else {
           requireValue(Object.keys(body).length === 1 && typeof body.id === 'string', 'invalid_request', 'Exact setup ID required');
-          const setup = await api('GET', `/v1/headless_setups/${encodeURIComponent(body.id)}`);
-          requireValue(setup.requesterAgentId === worker.agentId, 'forbidden', 'Only the original coordinator may inspect this setup', 403);
-          let schedule = null; try { schedule = await api('GET', `/v1/schedules/${setup.scheduleId}`); } catch (e) { if (e.status !== 404) throw e; }
-          const local = journal.db.prepare('SELECT data FROM schedules WHERE id=?').get(setup.scheduleId);
-          const installed = local && JSON.parse(local.data);
-          let blocker = setup.blocker ?? null;
-          try { const authority = await api('GET', `/v1/headless_setups/${setup.id}/authority`); checkContract(setup, authority.grant); await getHeadlessAccess?.(worker, setup); } catch (error) { blocker = error.code ?? 'headless_grant_unavailable'; }
-          const activationPending = setup.contract && setup.appliedContractRevision !== setup.contract.revision;
-          const opRow = journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`headless-op:${setup.id}`);
-          const op = opRow ? JSON.parse(opRow.value) : null;
-          result = { id: setup.id, agentId: setup.agentId, scheduleId: setup.scheduleId, state: blocker ? setup.state === 'ready' || setup.state === 'blocked' ? 'blocked' : 'waiting_for_access' : setup.contract && setup.appliedContractRevision !== setup.contract.revision ? 'awaiting_contract_activation' : setup.state === 'ready' && schedule?.appliedRevision !== schedule?.revision ? 'awaiting_schedule_ack' : setup.state,
-            blocker, revision: schedule?.revision ?? null, appliedRevision: schedule?.appliedRevision ?? null,
-            runResultNotifications: runResultNotifications(schedule?.definition.runResultNotifications ?? setup.runResultNotifications),
-            contract: setup.contract ?? null, appliedContractRevision: setup.appliedContractRevision ?? 0,
-            contractActivation: setup.contractActivation ? { ...setup.contractActivation, localState: op?.contractActivation?.state ?? null,
-              blocker: activationPending ? op?.contractBlocker ?? null : null,
-              wait: activationPending ? op?.contractWait?.requestId === setup.contract.requestId ? op.contractWait : {
-                reason: 'awaiting_node_activation_check', requestId: setup.contract.requestId,
-              } : null } : null,
-            connectionRebind: setup.connectionRebind ?? null,
-            nextFiring: setup.state === 'ready' && !blocker && !activationPending && schedule?.definition.enabled && !schedule.cancelled &&
-              schedule.revision === schedule.appliedRevision && installed?.definition.revision === schedule.revision && installed.state === 'active'
-              ? installed.nextAt : null, runtime: 'shared-auth-headless', restartRequired: false };
+          result = await readHeadlessSetupStatus(api, body.id, { nodeId: journal.nodeId,
+            checkLocalAccess: async (setup, grant) => {
+              checkContract(setup, grant);
+              await getHeadlessAccess?.(worker, setup);
+            },
+            readLocalState: setup => {
+              const schedule = journal.db.prepare('SELECT data FROM schedules WHERE id=?').get(setup.scheduleId);
+              const op = journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`headless-op:${setup.id}`);
+              return { installed: schedule && JSON.parse(schedule.data), op: op && JSON.parse(op.value) };
+            },
+          });
         }
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }

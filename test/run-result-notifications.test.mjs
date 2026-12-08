@@ -160,12 +160,14 @@ test('settings updates are revisioned, scoped and affect future schedule revisio
   assert.throws(() => f.command(f.owner, 'schedule.result_notifications', update), { code: 'stale_revision' });
 });
 
-test('only the original enrolled coordinator or correctly scoped human operator can edit the reporting policy', t => {
+test('interactive reporting requires the enrolled requester and operator edits respect workspace scope', t => {
   const f = fixture(t);
   f.command(f.owner, 'agent.enrol', { id: 'unrelated', nodeId: 'node', name: 'Other coordinator', directory: '/workspace/other' });
   f.command(f.owner, 'agent.attach', { id: 'unrelated', expectedBindingRevision: 0, conversationId: 'unrelated-chat', directory: '/workspace/other', bindingId: 'unrelated-binding' });
   const payload = { id: 'inbox-sweep', expectedRevision: 1, runResultNotifications: { inbox: true, requester: true } };
-  assert.throws(() => f.command(f.node, 'agent.schedule_result_notifications', { agentId: 'unrelated', conversationId: 'unrelated-chat', bindingRevision: 1, payload }), { code: 'forbidden' });
+  f.command(f.owner, 'schedule.install', { id: 'interactive-sweep', definition: { ...f.definition, targetAgentId: 'mason' } });
+  assert.throws(() => f.command(f.node, 'agent.schedule_result_notifications', { agentId: 'unrelated', conversationId: 'unrelated-chat', bindingRevision: 1,
+    payload: { ...payload, id: 'interactive-sweep' } }), { code: 'forbidden' });
   assert.throws(() => f.command({ type: 'user', id: 'owner', scope: { kind: 'node_operator', nodeId: 'node', mode: 'roots', roots: ['/elsewhere'] } }, 'schedule.result_notifications', payload), { code: 'operator_scope_mismatch' });
   assert.throws(() => f.command(f.owner, 'schedule.result_notifications', { ...payload, requesterAgentId: 'unrelated' }), { code: 'invalid_request' });
   const before = f.store.get('schedule', 'inbox-sweep');

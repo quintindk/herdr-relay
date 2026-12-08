@@ -105,12 +105,14 @@ running release's supported commands.
 ## Recurring automation
 
 - `runResultNotifications: {inbox:BOOLEAN,requester:BOOLEAN}` is per schedule and
-  defaults off. It reports published completed/failed results, not cron firing,
+  defaults to both on when omitted. It reports published completed/failed results, not cron firing,
   admission, progress or readiness. Inbox entries persist until marked read;
   requester messages are online-only and may be dropped without affecting the run.
   Marking a result read is not approving work or claiming business completeness.
 - Select reporting during `relay_headless_setup`, or use the revisioned
-  `relay_schedule_result_notifications` tool with the original coordinator's scope.
+  `relay_schedule_result_notifications` tool. Any enrolled owner coordinator can
+  update a headless schedule across joined nodes. Interactive schedules still
+  require their enrolled requester.
   CLI: `native schedule result-notifications ID --revision N --inbox true|false
   --requester true|false --key KEY`. Existing workers/grants/crons remain intact.
   Do not repeat setup or change an old operation key's payload to edit preferences.
@@ -144,12 +146,13 @@ running release's supported commands.
   context, parent execution or manual transfer to the backend host is needed.
   Requester, node and workspace are inferred; supplied values must match. Use a
   stable key and reconcile existing grants before creating another operation.
-  `relay_headless_revoke` revokes only this coordinator's own grant at its inspected
-  revision. Headless workers cannot issue grants through these methods.
-- The matching `headless grant|revoke --file JSON --key KEY` CLI uses the enrolled
-  agent connection in a chat, or the joined node's scoped operator outside a chat.
-  Do not read or copy credential files. Node operators remain limited to their own
-  node/workspace scope. Grant creation alone does not provision or activate work.
+  Any enrolled owner coordinator can revoke an owner grant across joined nodes
+  with `relay_headless_revoke` at its inspected revision. Headless workers cannot
+  issue or revoke grants through these methods.
+- The CLI `headless grants`, `status`, `setup`, `grant` and `revoke` commands use
+  the enrolled agent connection in chat or the joined node's scoped operator in
+  a standalone terminal. Operators can work across joined nodes within the
+  destination's trusted roots. Grant creation alone does not provision or activate work.
 - With that grant, use `relay_headless_setup` once and inspect `relay_headless_status`.
   It creates/reuses a dedicated headless session in the existing authenticated
   OpenCode service. No credential store is copied and no second login is needed.
@@ -176,9 +179,10 @@ running release's supported commands.
   artifact paths, not an OS sandbox. Readiness and staged outcomes never execute
   shell commands or MCP effects. Revocation blocks new dispatch but cannot undo
   effects or stop processes already started.
-- This coordinator flow currently requires the coordinator and worker on the same
-  node. Cross-node authenticated headless setup is not implemented. Do not substitute
-  another provisioning workflow or an external tracker for an unsupported destination.
+- Enrolled owner coordinators and joined operators can inspect and set up owner
+  workers across joined nodes. Remote status checks schedule acknowledgement but
+  has no next-firing preview. Contract updates must be prepared on the setup node.
+  See [Authenticated headless setup](headless-authenticated-setup.md) for CLI options.
 
 ## Work, questions and review
 
