@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1 — 8 December 2026
+
+- Sync `SIMPSONS_POOL` with the pinned fleet roster. Remove `lenny`, `barney`
+  and `otto` (pinned per-machine scratch agents) and `hibbert` (pinned for
+  Scriptorium). Restore `frink`, bringing the pool to 38 characters.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged.
+
 ## 0.5.0 — 7 December 2026
 
 - Realign `herdr-relay` around the single-owner personal agent fleet threat model
