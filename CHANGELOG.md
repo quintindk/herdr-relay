@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.2 — 9 December 2026
+
+- Allow agents woken by an incoming peer message or status to send follow-ups
+  to other peers and post updates to the owner's inbox.
+- Cap outbound peer sends at 10 distinct queued keys per active incoming
+  notice. Reject excess sends before queueing and count same-key retries only
+  once. At the 256-notice tracking limit, remove only completed notices and
+  reject sends that need a new slot if all 256 remain active. Recipient queues
+  must still contain fewer than 100 items, and explicit replies are still
+  limited to one per message.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 0.6.1 — 9 December 2026
 
 - Hide per-step `usage` and `message.stop` messages in Matrix by default. Keep
