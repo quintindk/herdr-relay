@@ -11,18 +11,21 @@ production package name is `@herdr/relay-opencode`.
 | `tui-setup.mjs` | Testable terminal setup, commands and lifecycle cleanup |
 | `attachment-sidebar.tsx` | Reactive selected-chat attachment status renderer |
 | `status-clock.mjs` | Local-time clock and bottom status-bar contributions |
-| `rpc.mjs` | Read-only runtime/status RPC and filtered notifications |
+| `rpc.mjs` | Runtime RPC, including scoped attachment status |
 | `cli-bridge.mjs` | Human interactive access to the installed native CLI |
 | `headless-grant-tools.mjs` | Own-node coordinator grant creation/revocation without an owner context |
 | `native.mjs` | Exact identity, paginated snapshots, single-send and observation |
 | `owned-runtime.mjs` | Isolated test/owned-runtime launch and verified stop |
-| `human-inbox.mjs` | Keyboard-confirmed human decisions, separate from model tools |
-| `enrolment-commands.mjs` | Human enrolment/attachment and chat continuity |
-| `test/` | Permission, identity, lifecycle and decision regressions |
+| `enrolment-commands.mjs` | Human enrolment/attachment, Matrix opt-in and chat continuity |
+| `test/` | Permission, identity and lifecycle regressions |
 
-The plugin IDs are `herdr.relay.server` and `herdr.relay.tui`. The read-only runtime
-RPC is `herdr.relay.runtime`. `/relay-status` inspects the selected chat's runtime;
-`/relay-diagnostic-confirm` is a disposable diagnostic, not task approval.
+The plugin IDs are `herdr.relay.server` and `herdr.relay.tui`. The only Relay slash
+commands are `/enrol` for a durable agent and `/attach` to select an existing
+agent's receiving chat. Both offer Matrix remote access. On the backend host, use
+`herdr-relay matrix init` and `herdr-relay matrix status` to set up and inspect Matrix.
+Use `herdr-relay native agent remote` to manage an existing agent's opt-in. See the
+[Matrix gateway guide](../../docs/matrix-gateway.md).
+Human questions can also be answered in Matrix `#inbox`. Reviews use the Relay board's Inbox.
 
 The Home and session bottom status bars show the terminal host's local time as
 **HH:mm**, in 24-hour format without seconds. The clock updates on minute
@@ -59,7 +62,7 @@ unchanged for rollback rather than deleted or automatically replayed.
 npm ci --prefix packages/opencode-relay
 npm run test:v2
 npm run smoke:v2
-npm --prefix packages/opencode-relay run smoke -- --decision
+npm --prefix packages/opencode-relay run smoke:receivers -- --tui
 ```
 
 Fixtures create their own HOME/XDG directories, deterministic model and authenticated

@@ -208,7 +208,7 @@ test('verify and availability still reject changed session identity, archive/rev
       active: () => assert.fail('Unverified identity must not read activity') } }, identity);
     await assert.rejects(native.verify(), error => {
       assert.equal(error.code, 'native_identity_mismatch'); assert.equal(error.status, 409);
-      assert.match(error.message, /Do not automatically reattach/); assert.doesNotMatch(error.message, /\/relay-attach/);
+      assert.match(error.message, /Do not automatically reattach/); assert.doesNotMatch(error.message, /\/attach/);
       return true;
     });
     await assert.rejects(native.availability(), { code: 'native_identity_mismatch', status: 409 });

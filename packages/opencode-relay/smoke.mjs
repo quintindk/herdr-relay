@@ -1,9 +1,9 @@
 // Real OpenCode service, deterministic local model. No user credentials/config.
 import assert from 'node:assert/strict';
-import { createServer, request as httpRequest } from 'node:http';
+import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,6 @@ import { startNodeService } from '../../src/node-service.mjs';
 import { call } from '../../src/client.mjs';
 import { tickAutomation } from '../../src/node-automation.mjs';
 import { launchOwnedV2 } from './owned-runtime.mjs';
-import { HumanProposals } from './human-proposals.mjs';
 import { digest } from '../../src/protocol.mjs';
 import { provisionOwnedV2 } from './provision.mjs';
 
@@ -38,11 +37,7 @@ let owned;
 let nodeDaemon;
 let nodeLog = '';
 let provisioned;
-let humanTui;
 let initiatorRuntime, initiatorDaemon;
-let humanRuntime;
-let transportProxy;
-let humanProposalInput;
 let log = '';
 const sanitise = text => text.replace(/server password \S+/g, 'server password [redacted]');
 let requests = 0;
@@ -67,8 +62,7 @@ const model = createServer(async (req, res) => {
   const alreadyCalled = input.messages.slice(lastUser + 1).some(message => message.role === 'tool');
   const agentQuestion = String(input.messages[lastUser]?.content ?? '').includes('Relay agent question');
   const escalate = process.argv.includes('--escalate');
-  const humanPrompt = String(input.messages[lastUser]?.content ?? '').includes('human answer fixture');
-  const name = humanPrompt ? 'relay_answer' : agentQuestion ? (escalate ? 'relay_agent_forward' : 'relay_agent_answer') : workerToolMode === 'question' ? 'relay_work_ask' : workerToolMode === 'result' ? 'relay_work_submit' : 'relay_status';
+  const name = agentQuestion ? (escalate ? 'relay_agent_forward' : 'relay_agent_answer') : workerToolMode === 'question' ? 'relay_work_ask' : workerToolMode === 'result' ? 'relay_work_submit' : 'relay_status';
   const tool = input.tools?.find(item => item.function?.name.endsWith(name));
   const callTool = tool && !alreadyCalled;
   let agentQuestionInput;
@@ -77,7 +71,7 @@ const model = createServer(async (req, res) => {
     agentQuestionInput = { id: match?.[1], expectedRevision: Number(match?.[2]), key: 'agent-answer',
       ...(escalate ? { reason: 'Region requires the human decision' } : { body: 'South Africa North' }) };
   }
-  const argumentsText = humanPrompt ? JSON.stringify(humanProposalInput) : agentQuestion ? JSON.stringify(agentQuestionInput) : workerToolMode === 'question' ? JSON.stringify({ key: 'region', prompt: 'Which region?', humanRequired: !process.argv.includes('--mesh') }) :
+  const argumentsText = agentQuestion ? JSON.stringify(agentQuestionInput) : workerToolMode === 'question' ? JSON.stringify({ key: 'region', prompt: 'Which region?', humanRequired: !process.argv.includes('--mesh') }) :
     workerToolMode === 'result' ? JSON.stringify({ key: 'result', candidate: 'sha256:fixture', summary: 'Prepared for South Africa North' }) : '{}';
   if (callTool && workerToolMode) workerToolCalls++;
   if (callTool) toolCalls++;
@@ -95,7 +89,7 @@ try {
   await once(model, 'listening');
   writeFileSync(join(config, 'opencode.json'), JSON.stringify({
     $schema: 'https://opencode.ai/config.json', update: 'disable', share: 'disabled',
-    plugins: [{ package: packageDirectory, options: { humanProposals: process.argv.includes('--proposals') } }],
+    plugins: [{ package: packageDirectory, options: {} }],
     model: 'relay-fixture/fixture', compaction: { auto: false },
     providers: { 'relay-fixture': { package: '@ai-sdk/openai-compatible',
       settings: { baseURL: `http://127.0.0.1:${model.address().port}/v1`, apiKey: 'disposable-fixture' },
@@ -129,10 +123,7 @@ try {
   const status = await rpc.inspect({}, { location });
   assert.equal(status.directory, workspace);
   assert.ok(status.tools.includes('relay_status'));
-  if (process.argv.includes('--proposals')) {
-    assert.ok(status.tools.includes('relay_answer'));
-    assert.deepEqual(await client.rpc(HumanProposals).list({ sessionId: session.id }, { location }), { items: [] });
-  }
+  assert.ok(!status.tools.includes('relay_answer') && !status.tools.includes('relay_review'));
   await assert.rejects(rpc.inspect({ unexpected: true }, { location }));
   await assert.rejects(rpc.notify({ clientId: 'invalid', sessionId: session.id }, { location }));
   const native = new NativeOpenCodeV2(client, { sessionId: session.id, projectId: session.projectID,
@@ -350,105 +341,7 @@ try {
       }
       assert.equal((await ownerApi('GET', `/v1/questions/${question.id}`)).routing.length, 1);
     }
-    if (process.argv.includes('--human-inbox') || process.argv.includes('--chat-answer')) {
-      const ownerFile = join(root, 'human-owner.json');
-      writeFileSync(ownerFile, JSON.stringify({ url: backend.origin, token: ownerToken }), { mode: 0o600 });
-      const clientConfig = join(root, 'human-client/opencode');
-      mkdirSync(clientConfig, { recursive: true });
-      const evidenceFile = join(root, 'human-inbox.jsonl');
-      writeFileSync(join(clientConfig, 'cli.json'), JSON.stringify({ plugins: [{ package: packageDirectory,
-        options: { evidenceFile, ownerContextFile: ownerFile, notificationSessionId: session.id } }] }));
-      const switchConfirmation = process.argv.includes('--switch-confirmation');
-      const confirmationGate = join(root, 'confirmation-gate');
-      const switchTrigger = join(root, 'switch-trigger');
-      if (switchConfirmation) {
-        const other = await client.session.create({ location, title: 'Disposable switch target' });
-        writeFileSync(join(clientConfig, 'cli.json'), JSON.stringify({ plugins: [
-          { package: packageDirectory, options: { evidenceFile, ownerContextFile: ownerFile } },
-          { package: join(packageDirectory, 'smoke-switch-tui.mjs'), options: {
-            trigger: switchTrigger, gate: confirmationGate, originalSessionId: session.id, otherSessionId: other.id } },
-        ] }));
-      }
-      let humanOrigin = origin, humanSessionId = session.id, humanPassword = password;
-      if (process.argv.includes('--chat-answer')) {
-        const humanConfig = JSON.parse(readFileSync(join(config, 'opencode.json'), 'utf8'));
-        humanConfig.plugins = [{ package: packageDirectory, options: { humanProposals: true } }];
-        humanRuntime = await launchOwnedV2({ directory: join(root, 'human-runtime'), executable: binary, workspace, config: humanConfig });
-        const humanSession = await humanRuntime.client.session.create({ location, title: 'Human proposal source', model: { providerID: 'relay-fixture', id: 'fixture' } });
-        const currentQuestion = await ownerApi('GET', `/v1/questions/${question.id}`);
-        humanProposalInput = { id: question.id, expectedRevision: currentQuestion.revision, body: 'South Africa North' };
-        await humanRuntime.client.session.prompt({ sessionID: humanSession.id, id: 'msg_human_fixture', text: 'human answer fixture: Use South Africa North.' });
-        for (let i = 0; i < 100; i++) {
-          const proposals = await humanRuntime.client.rpc(HumanProposals).list({ sessionId: humanSession.id }, { location });
-          if (proposals.items.length) break;
-          await delay(100);
-        }
-        assert.equal((await humanRuntime.client.rpc(HumanProposals).list({ sessionId: humanSession.id }, { location })).items.length, 1);
-        humanOrigin = humanRuntime.descriptor.origin; humanSessionId = humanSession.id;
-        humanPassword = JSON.parse(readFileSync(join(root, 'human-runtime/auth.json'), 'utf8')).password;
-      }
-      humanTui = spawn('python3', [join(packageDirectory, 'pty-client.py')], { stdio: ['pipe', 'pipe', 'pipe'] });
-      let diagnostics = '';
-      humanTui.stdout.on('data', () => {}); humanTui.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-8000); });
-      const reloadConfirmation = process.argv.includes('--reload-confirmation');
-      const transportConfirmation = process.argv.includes('--transport-confirmation');
-      if (transportConfirmation) {
-        const upstream = humanOrigin;
-        transportProxy = createServer((req, res) => {
-          const forwarded = httpRequest(new URL(req.url, upstream), { method: req.method, headers: req.headers }, incoming => {
-            res.writeHead(incoming.statusCode, incoming.headers); incoming.pipe(res);
-            res.on('close', () => incoming.destroy());
-          });
-          forwarded.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
-          req.pipe(forwarded);
-          res.on('close', () => forwarded.destroy());
-        });
-        transportProxy.listen(0, '127.0.0.1');
-        await once(transportProxy, 'listening');
-        humanOrigin = `http://127.0.0.1:${transportProxy.address().port}`;
-      }
-      humanTui.stdin.end(JSON.stringify({ args: [binary, '--server', humanOrigin, '--session', humanSessionId, workspace], cwd: workspace,
-        env: { ...env, OPENCODE_PASSWORD: humanPassword, XDG_CONFIG_HOME: join(root, 'human-client') },
-        evidenceFile, inbox: !process.argv.includes('--chat-answer'), proposals: process.argv.includes('--chat-answer'),
-        ...(reloadConfirmation || transportConfirmation || switchConfirmation ? { confirmationGate, expectRefused: true } : {}), redact: [humanPassword, ownerToken] }));
-      if (reloadConfirmation || transportConfirmation || switchConfirmation) {
-        assert.ok(!process.argv.includes('--chat-answer'), 'Reload confirmation probe uses keyboard inbox');
-        for (let i = 0; i < 300; i++) {
-          if (existsSync(evidenceFile) && readFileSync(evidenceFile, 'utf8').includes('"type":"inbox_confirm"')) break;
-          await delay(100);
-        }
-        assert.ok(readFileSync(evidenceFile, 'utf8').includes('"type":"inbox_confirm"'));
-        if (reloadConfirmation) {
-          const previous = (await rpc.inspect({}, { location })).generation;
-          await client.location.reload({ location });
-          assert.notEqual((await rpc.inspect({}, { location })).generation, previous);
-        } else if (transportConfirmation) {
-          const count = readFileSync(evidenceFile, 'utf8').split('connection_context_invalidated').length;
-          transportProxy.closeAllConnections();
-          for (let i = 0; i < 200; i++) {
-            if (readFileSync(evidenceFile, 'utf8').split('connection_context_invalidated').length > count) break;
-            await delay(100);
-          }
-          assert.ok(readFileSync(evidenceFile, 'utf8').split('connection_context_invalidated').length > count,
-            'TUI must observe a new server connection after transport drop');
-        }
-        if (switchConfirmation) writeFileSync(switchTrigger, 'switch');
-        else writeFileSync(confirmationGate, 'ready');
-      }
-      const [code] = await once(humanTui, 'exit');
-      assert.equal(code, 0, diagnostics);
-      const events = readFileSync(evidenceFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      if (!process.argv.includes('--chat-answer') && !switchConfirmation) assert.ok(events.some(event =>
-        event.type === 'human_inbox_notification' && event.questions > 0), 'Human TUI must receive its pending-question notification');
-      assert.ok(events.some(event => event.type === (reloadConfirmation || transportConfirmation || switchConfirmation ? 'human_decision_refused' : 'human_decision')),
-        `Human inbox did not resolve: ${JSON.stringify(events)} ${diagnostics}`);
-      if (reloadConfirmation || transportConfirmation || switchConfirmation) {
-        const current = await ownerApi('GET', `/v1/questions/${question.id}`);
-        assert.equal(current.status, 'open', 'Stale confirmation must not answer');
-        await command(ownerApi, 'answer-after-refused-probe', 'question.answer', { id: current.id, expectedRevision: current.revision, body: 'South Africa North' });
-      }
-      assert.equal((await ownerApi('GET', `/v1/questions/${question.id}`)).answer.body, 'South Africa North');
-    } else if (!meshProbe) await command(ownerApi, 'answer', 'question.answer', { id: question.id, expectedRevision: question.revision, body: 'South Africa North' });
+    if (!meshProbe) await command(ownerApi, 'answer', 'question.answer', { id: question.id, expectedRevision: question.revision, body: 'South Africa North' });
     for (let i = 0; i < 150; i++) {
       await step();
       work = journal.work('execution');
@@ -466,27 +359,8 @@ try {
       await delay(100);
     }
     assert.equal(reviewed.state, 'in_review');
-    if (process.argv.includes('--review-tui')) {
-      const ownerFile = join(root, 'review-owner.json');
-      writeFileSync(ownerFile, JSON.stringify({ url: backend.origin, token: ownerToken }), { mode: 0o600 });
-      const clientConfig = join(root, 'review-client/opencode'); mkdirSync(clientConfig, { recursive: true });
-      const evidenceFile = join(root, 'review-inbox.jsonl');
-      writeFileSync(join(clientConfig, 'cli.json'), JSON.stringify({ plugins: [{ package: packageDirectory,
-        options: { evidenceFile, ownerContextFile: ownerFile, notificationSessionId: session.id } }] }));
-      humanTui = spawn('python3', [join(packageDirectory, 'pty-client.py')], { stdio: ['pipe', 'pipe', 'pipe'] });
-      let diagnostics = '';
-      humanTui.stdout.on('data', () => {}); humanTui.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-8000); });
-      humanTui.stdin.end(JSON.stringify({ args: [binary, '--server', origin, '--session', session.id, workspace], cwd: workspace,
-        env: { ...env, OPENCODE_PASSWORD: password, XDG_CONFIG_HOME: join(root, 'review-client') }, evidenceFile,
-        review: true, redact: [password, ownerToken] }));
-      const [code] = await once(humanTui, 'exit'); assert.equal(code, 0, diagnostics);
-      assert.ok(readFileSync(evidenceFile, 'utf8').includes('"type":"human_decision"'), diagnostics);
-      assert.ok(readFileSync(evidenceFile, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
-        .some(event => event.type === 'human_inbox_notification' && event.reviews > 0), 'Human TUI must receive its pending-review notification');
-    }
-    const accepted = process.argv.includes('--review-tui') ? await ownerApi('GET', '/v1/executions/execution') :
-      await command(ownerApi, 'accept', 'execution.review', { id: reviewed.id, expectedRevision: reviewed.revision,
-        candidate: reviewed.result.candidate, decision: 'accept', reason: 'Deterministic smoke verified' });
+    const accepted = await command(ownerApi, 'accept', 'execution.review', { id: reviewed.id, expectedRevision: reviewed.revision,
+      candidate: reviewed.result.candidate, decision: 'accept', reason: 'Deterministic smoke verified' });
     assert.equal(accepted.state, 'completed');
     if (process.argv.includes('--retire')) {
       assert.ok(process.argv.includes('--owned-node'), 'Retirement smoke requires owned node binding');
@@ -506,7 +380,7 @@ try {
       assert.equal(advertisedNode.machine?.platform, process.platform);
     }
     backendWorkflow = true;
-    if (workerDriven) assert.equal(workerToolCalls, (meshProbe ? 3 : 2) + (process.argv.includes('--chat-answer') ? 1 : 0), 'Expected question, answer and submission calls');
+    if (workerDriven) assert.equal(workerToolCalls, meshProbe ? 3 : 2, 'Expected question, answer and submission calls');
     if (process.argv.includes('--scheduled-ask')) {
       assert.ok(workerDriven && daemonProbe, 'Scheduled clarification smoke requires daemon/worker tools');
       workerToolMode = 'question';
@@ -607,16 +481,8 @@ try {
     }
   }
   let tuiVerified = false;
-  const decisionProbe = process.argv.includes('--decision');
-  if (process.argv.includes('--tui') || decisionProbe) {
+  if (process.argv.includes('--tui')) {
     const sessionB = await client.session.create({ location, title: 'Second Relay pane', model: { providerID: 'relay-fixture', id: 'fixture' } });
-    if (decisionProbe) {
-      await client.session.prompt({ sessionID: sessionB.id, id: 'msg_relay_v2_second', text: 'Disposable confirmation source.' });
-      for (let i = 0; i < 150; i++) {
-        if ((await client.message.list({ sessionID: sessionB.id, order: 'desc', limit: 10 })).data.some(message => message.type === 'idle')) break;
-        await delay(200);
-      }
-    }
     const runTui = async (sessionID, index) => {
       const evidenceFile = join(root, `tui-${index}.jsonl`);
       // Each terminal has isolated CLI configuration, but shares the same server.
@@ -629,7 +495,8 @@ try {
       tui.stderr.on('data', chunk => { diagnostics += chunk; });
       tui.stdin.end(JSON.stringify({ args: [binary, '--server', origin, '--session', sessionID, workspace],
         cwd: workspace, env: { ...env, OPENCODE_PASSWORD: password, XDG_CONFIG_HOME: join(root, `client-${index}`) },
-        evidenceFile, columns: 180, decision: decisionProbe, redact: [password] }));
+        evidenceFile, columns: 180, passiveEvent: { type: 'attachment_sidebar', sessionId: sessionID, state: 'not_attached' },
+        screenIncludes: 'Use /attach', redact: [password] }));
       const [code] = await once(tui, 'exit');
       assert.equal(code, 0, diagnostics);
       let events;
@@ -639,13 +506,6 @@ try {
         `Sidebar attachment status missing: ${JSON.stringify(events)} ${diagnostics}`);
       assert.ok(events.some(event => event.type === 'attachment_sidebar_rendered' && event.sessionId === sessionID),
         `Sidebar was not mounted: ${JSON.stringify(events)} ${diagnostics}`);
-      if (decisionProbe) {
-        assert.ok(events.some(event => event.type === 'decision' && event.sessionId === sessionID && event.decision === 'confirmed' &&
-          event.authority === 'unverified_client_local'), `Diagnostic confirmation missing: ${JSON.stringify(events)} ${diagnostics}`);
-      } else {
-        assert.ok(events.some(event => event.type === 'rpc' && event.sessionId === sessionID), `TUI RPC missing: ${JSON.stringify(events)} ${diagnostics}`);
-        assert.ok(events.some(event => event.type === 'notification' && event.sessionId === sessionID), `TUI notification missing: ${JSON.stringify(events)}`);
-      }
       return events;
     };
     const results = await Promise.allSettled([runTui(session.id, 1), runTui(sessionB.id, 2)]);
@@ -674,16 +534,12 @@ try {
   console.log(JSON.stringify({ runtime: version, plugin: '2.1.0', client: '2.1.0',
     serverPluginLoaded: true, readOnlyToolRegistered: true, readOnlyToolExecuted: true, typedRpc: true,
     exactPromptObserved: true, terminalOutcome: terminal.outcome, model: 'local deterministic fixture',
-    modelRequests: requests, realModel: false, tuiVerified, diagnosticConfirmation: decisionProbe,
-    humanAuthorityVerified: false, backendWorkflow, workerToolCalls, offlineAutomation, ownedRuntime,
+    modelRequests: requests, realModel: false, tuiVerified,
+    backendWorkflow, workerToolCalls, offlineAutomation, ownedRuntime,
     nodeDaemon: process.argv.includes('--daemon'), managedProvisioning,
-    humanInboxTui: process.argv.includes('--human-inbox'), twoNodeProcesses: process.argv.includes('--mesh'),
-    naturalChatProposalTui: process.argv.includes('--chat-answer'),
+    twoNodeProcesses: process.argv.includes('--mesh'),
     scheduledClarification: process.argv.includes('--scheduled-ask'), folderTargeting: process.argv.includes('--folder'),
     nodeRestart: process.argv.includes('--restart-node'), clientReconnect: process.argv.includes('--reconnect'), standingMonitoring: process.argv.includes('--monitor'),
-    staleConfirmationRefused: process.argv.includes('--reload-confirmation') || process.argv.includes('--transport-confirmation') || process.argv.includes('--switch-confirmation'),
-    paneSwitchRoundTrip: process.argv.includes('--switch-confirmation'),
-    transportReconnect: process.argv.includes('--transport-confirmation'),
     ownedNode: process.argv.includes('--owned-node'), acceptanceRetirement: process.argv.includes('--retire') }, null, 2));
 } catch (error) {
   console.error(sanitise(log));
@@ -691,12 +547,6 @@ try {
 } finally {
   if (initiatorDaemon && initiatorDaemon.exitCode === null) { const exited = once(initiatorDaemon, 'exit'); initiatorDaemon.kill('SIGTERM'); await exited; }
   await initiatorRuntime?.stop();
-  await humanRuntime?.stop();
-  if (humanTui && humanTui.exitCode === null) { const exited = once(humanTui, 'exit'); humanTui.kill('SIGTERM'); await exited; }
-  if (transportProxy) {
-    transportProxy.closeAllConnections();
-    await new Promise(resolve => transportProxy.close(resolve));
-  }
   if (nodeDaemon && nodeDaemon.exitCode === null) {
     const exited = once(nodeDaemon, 'exit'); nodeDaemon.kill('SIGTERM');
     const timer = setTimeout(() => nodeDaemon.kill('SIGKILL'), 20000);

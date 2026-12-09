@@ -122,10 +122,21 @@ operator can detach, using the attachment revision from the listing. See
 
 ## Enrolment and receiving chats
 
-Prefer human `/relay-enrol` and `/relay-attach` in the intended OpenCode chat.
+Use `/enrol` and `/attach`, the two Relay commands in the OpenCode TUI, in the intended chat.
 Equivalent explicit CLI operations use `native agent enrol|attach|enrolments`.
 `--here` requires the harness's actual session identity; otherwise supply the exact
 session/directory. Enrolment does not start work or restart OpenCode.
+
+Pass `--remote` to opt a new agent into Matrix remote access. Add
+`--matrix-username SLUG` to override the username derived from its name.
+For an existing agent, use `native agent remote enable|disable AGENT [--revision N] [--key KEY]`
+with its exact ID or unique active name. `enable` accepts `--username SLUG`.
+Omit `--revision` to use the current revision, or supply the original revision
+and key to replay an exact request after later agent changes. The backend must
+run the Matrix gateway to provision accounts and deliver DMs. Use
+`herdr-relay matrix init` to generate the appservice configuration and
+`herdr-relay matrix status` to inspect it without printing tokens. See the
+[Matrix gateway setup guide](matrix-gateway.md).
 
 See [receiving chats](native-receivers.md), [interactive provisioning](native-interactive-provisioning.md)
 and [headless setup](headless-authenticated-setup.md) for the distinct workflows.

@@ -10,13 +10,14 @@ import { renameHerdrWorkspace } from './herdr-session.mjs';
 import { enrolmentOutboxes, enrolmentOperationScope } from './enrolment-outbox.mjs';
 import { injectEnv, SPAN_KIND, telemetryEnabled, withSpan } from '../../src/telemetry.mjs';
 import { withPluginOperation } from './operation-telemetry.mjs';
+import { slugifyAgentUsername } from '../../src/matrix-identity.mjs';
 
 const execute = promisify(execFile);
 const launcher = fileURLToPath(new URL('../../scripts/plugin-launch.sh', import.meta.url));
 const enrolmentCommands = new Set(['agent', 'node']);
-const enrolmentActions = new Set(['enrol', 'attach', 'enrolments', 'relocate', 'ensure']);
+const enrolmentActions = new Set(['enrol', 'attach', 'enrolments', 'relocate', 'remote', 'ensure']);
 const definitiveRefusals = new Set(['attachment_refused', 'attachment_superseded', 'stale_binding', 'native_session_reserved', 'agent_deleted',
-  'enrolment_scope_mismatch', 'workspace_relocation_required', 'enrolment_exists', 'invalid_enrolment', 'invalid_attachment']);
+  'enrolment_scope_mismatch', 'workspace_relocation_required', 'enrolment_exists', 'invalid_enrolment', 'invalid_attachment', 'invalid_matrix_username', 'matrix_username_taken']);
 export const runEnrolmentCli = args => {
   if (!telemetryEnabled()) return executeEnrolmentCli(args);
   const attributes = { 'cli.command': args?.[0] == null ? 'unknown' : enrolmentCommands.has(args[0]) ? args[0] : 'other',
@@ -156,9 +157,20 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
       }
     }
     toast(result.sessionId === selectedSession() ?
-      `Attached to ${enrolment?.name ?? result.agentId}. Future work and cron firings route here. ${enrolment?.installedSchedules ?? 0} installed schedules, ${enrolment?.obligations.length ?? 0} outstanding obligations.${renameUnconfirmed ? ' Herdr workspace name is unconfirmed. Re-run /relay-attach to retry it.' : ''}` :
+      `Attached to ${enrolment?.name ?? result.agentId}. Future work and cron firings route here. ${enrolment?.installedSchedules ?? 0} installed schedules, ${enrolment?.obligations.length ?? 0} outstanding obligations.${renameUnconfirmed ? ' Herdr workspace name is unconfirmed. Re-run /attach to retry it.' : ''}` :
       `Confirmed the previous attachment to ${result.sessionId}. The current chat was not attached.`, 'success');
     record({ type: 'receiver_attached', sessionId: result.sessionId, agentId: result.agentId, generation: result.generation });
+    return enrolment;
+  };
+  const offerRemote = async (origin, enrolment) => {
+    if (!enrolment?.matrixAvailable || enrolment.remote === true || closed || origin.generation !== generation || origin.session !== selectedSession()) return;
+    try {
+      if (await confirm({ title: `Enable Matrix remote access for ${enrolment.name}?`,
+        message: `Create a Matrix account and send a DM so you can chat with ${enrolment.name} remotely?`, label: { confirm: 'Yes', cancel: 'No' } }) !== true) return;
+      check(origin);
+      await runCli(['agent', 'remote', 'enable', enrolment.id, '--context', ctx.options.ownerContextFile]);
+      toast(`Matrix remote access enabled for ${enrolment.name}.`, 'success');
+    } catch (error) { toast(`Attached, but Matrix remote access was not enabled: ${error.message}`, 'error'); }
   };
   const run = async (kind, automatic) => {
     if (closed || busy || automatic && !selectedSession()) return;
@@ -186,17 +198,19 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
         if (!await confirm({ title: 'Reconcile confirmed Relay attachment', message:
           `Agent: ${saved.name ?? saved.agentId}\nWorkspace: ${saved.directory}\nOriginal receiving chat: ${saved.sessionId}\n\nRetry the previously confirmed operation with its original key. This does not claim another chat.` })) return;
         check(origin);
-        await publish(pending, origin, scope); return;
+        const attached = await publish(pending, origin, scope);
+        if (kind === 'attach' && saved.sessionId === origin.session) await offerRemote(origin, attached);
+        return;
       }
       await refresh(); check(origin);
       const scoped = enrolments.filter(e => e.directory === origin.location.directory || e.receiver?.conversationId === origin.session);
-      if (kind === 'attach' && !scoped.length) { toast('No standing enrolment for this workspace. Use /relay-enrol first.'); return; }
+      if (kind === 'attach' && !scoped.length) { toast('No standing enrolment for this workspace. Use /enrol first.'); return; }
       const session = origin.session ? await ctx.client.session.get({ sessionID: origin.session }) : await openLandingSession(origin, scope);
       check(origin);
       if (session.parentID) throw new Error('Attach from a root chat, not a fork');
       if (session.location?.directory !== origin.location.directory) throw new Error('Workspace changed during attachment. Retry in the current workspace');
       let enrolment = automatic;
-      let name, relocationArgs, relocationPreview;
+      let name, relocationArgs, relocationPreview, remote = false;
       const moved = scoped.filter(e => e.receiver?.conversationId === session.id && e.directory !== session.location.directory);
       if (!automatic && moved.length) {
         if (moved.length !== 1) throw new Error('This chat has ambiguous enrolment ownership. Inspect before moving it');
@@ -211,7 +225,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
         const existing = scoped.find(e => e.directory === session.location.directory && e.name === name);
         if (existing) { enrolment = existing; kind = 'attach'; }
       } else if (!enrolment) {
-        if (!scoped.length) { toast('No standing enrolment for this workspace. Use /relay-enrol first.'); return; }
+        if (!scoped.length) { toast('No standing enrolment for this workspace. Use /enrol first.'); return; }
         const id = scoped.length === 1 ? scoped[0].id : await select({ title: 'Attach to Relay enrolment',
           options: scoped.map(e => ({ value: e.id, title: e.name, description: `Receiving chat: ${e.receiver?.conversationId ?? 'none'}` })) });
         check(origin);
@@ -233,6 +247,14 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
           message: `Agent: ${name ?? enrolment.name}\nMachine: ${hostname()}\n${kind === 'relocate' ? `Previous workspace: ${enrolment.directory}\nNew workspace: ` : 'Workspace: '}${session.location.directory}\nReceiving here: ${session.id}\nPrevious receiver: ${enrolment?.receiver?.conversationId ?? 'none'}\n\n${kind === 'relocate' ? 'Preserve this agent and chat. Agent-targeted schedules follow the new workspace without changing their definitions. Other workspace grants stay pinned. No work is moved, cancelled or replayed.' : 'Standing grant: attach replacement chats and manage this agent\'s persistent schedules. New admissions move here. Existing attempts remain pinned and review rights are not transferred.'}` });
         check(origin);
         if (!confirmed) return;
+        if (kind === 'enrol') {
+          let account = 'a Matrix account';
+          try { account = `@${slugifyAgentUsername(name)} on Matrix`; } catch { /* Local-only enrolment can still proceed. */ }
+          record({ type: 'enrolment_remote_prompt', sessionId: origin.session });
+          remote = await confirm({ title: 'Enable Matrix remote access?',
+            message: `Create ${account} and send a DM so you can chat with ${name} remotely?`, label: { confirm: 'Yes', cancel: 'No' } }) === true;
+          check(origin);
+        }
       }
       if (origin.runtime !== await runtimeGeneration(origin.location)) throw new Error('Relay reloaded during attachment confirmation');
       check(origin);
@@ -241,14 +263,15 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
       const key = randomUUID();
       const args = kind === 'relocate' ? [...relocationArgs, '--apply', '--preview-hash', relocationPreview.previewHash, '--key', key] : ['agent', kind, ...common, '--session', session.id, '--directory', session.location.directory, '--key', key,
         ...(ctx.options.nativeServiceRegistration ? ['--service-registration', ctx.options.nativeServiceRegistration] : []),
-        ...(kind === 'enrol' ? ['--reserved', '--name', name, '--transport', 'tools'] : ['--agent', enrolment.id, '--generation', String(enrolment.receiver?.generation ?? 0)])];
+        ...(kind === 'enrol' ? ['--reserved', '--name', name, '--transport', 'tools', ...(remote ? ['--remote'] : [])] : ['--agent', enrolment.id, '--generation', String(enrolment.receiver?.generation ?? 0)])];
       const pending = { key, args };
       operationKey = key;
       await updateOutbox(draft => {
         if (draft.pending) throw new Error('Another confirmed Relay attachment is already saved for this workspace');
         draft.pending = pending;
       });
-      await publish(pending, origin, scope);
+      const attached = await publish(pending, origin, scope);
+      if (!automatic && kind !== 'enrol') await offerRemote(origin, attached);
     } catch (error) {
       fail?.();
       const deleted = error.code === 'agent_deleted' && (error.status === 410 || error.status === undefined);
@@ -294,14 +317,16 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
       if (!scoped.length) return;
       const attached = scoped.find(e => e.receiver?.conversationId === selected);
       toast(attached?.directory !== session.location?.directory && attached ?
-        `${attached.name}: workspace moved. Use /relay-attach to review moving the existing enrolment.` :
+        `${attached.name}: workspace moved. Use /attach to review moving the existing enrolment.` :
         attached ? `${attached.name}: receiving here. ${attached.installedSchedules} installed schedules.` :
-          'This chat is not a designated Relay receiver. Use /relay-attach.');
+          'This chat is not a designated Relay receiver. Use /attach.');
     });
   }).catch(() => {});
-  ctx.keymap.layer(() => ({ mode: 'global', commands: [
-    { id: 'herdr.relay.enrol', title: 'Relay: enrol durable agent', palette: true, slash: { name: 'relay-enrol' }, run: () => run('enrol') },
-    { id: 'herdr.relay.attach', title: 'Relay: attach this chat', palette: true, slash: { name: 'relay-attach' }, run: () => run('attach') },
-  ] }));
+  const commands = [
+    { id: 'herdr.relay.enrol', title: 'Relay: enrol durable agent', palette: true, slash: { name: 'enrol' }, run: () => run('enrol') },
+    { id: 'herdr.relay.attach', title: 'Relay: attach this chat', palette: true, slash: { name: 'attach' }, run: () => run('attach') },
+  ];
+  ctx.keymap.layer(() => ({ mode: 'global', commands }));
+  record({ type: 'enrolment_commands_registered', commands: commands.map(command => command.slash.name) });
   return () => { closed = true; generation++; clear(timer); stopCreated(); stopConnection(); stopSelection(); };
 }

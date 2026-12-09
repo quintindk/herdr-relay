@@ -1,8 +1,6 @@
 import { RelayRuntime } from './rpc.mjs';
 import { workerConnection } from './worker-context.mjs';
 import { call } from '../../src/client.mjs';
-import { registerHumanProposals } from './human-proposals.mjs';
-import { registerOperatorTools } from './operator-tools.mjs';
 import { randomUUID } from 'node:crypto';
 import { HeadlessAccess, checkHeadlessAccess, inspectHeadlessConnections, nativeMcpTools } from './headless-access.mjs';
 import { registerMcpTools } from './headless-mcp.mjs';
@@ -42,10 +40,8 @@ const plugin = {
       await initTelemetry({ serviceName: 'herdr-relay-server-plugin', serviceVersion: releaseVersion });
     }
     const generation = randomUUID();
-    const closeProposals = ctx.options.humanProposals === true ? await registerHumanProposals(ctx) : null;
-    let closeOperator, transform, briefingHook, compactionHook, connectorHook, headlessAccess;
+    let transform, briefingHook, compactionHook, connectorHook, headlessAccess;
     try {
-    closeOperator = ctx.options.humanProposals === true ? await registerOperatorTools(ctx) : null;
     transform = await ctx.tool.transform(editor => {
       editor.add({
         name: 'relay_status',
@@ -357,7 +353,6 @@ const plugin = {
       await connectorHook?.dispose();
       await compactionHook?.dispose();
       await briefingHook?.dispose();
-      try { await closeOperator?.(); } finally { await closeProposals?.(); }
       throw error;
     }
     let rpc;
@@ -388,8 +383,6 @@ const plugin = {
       await compactionHook?.dispose();
       await briefingHook?.dispose();
       await transform.dispose();
-      await closeProposals?.();
-      await closeOperator?.();
       throw error;
     }
     let closed = false;
@@ -400,9 +393,7 @@ const plugin = {
       await connectorHook?.dispose();
       await compactionHook?.dispose();
       await briefingHook?.dispose();
-      try { await rpc.dispose(); } finally { try { await transform.dispose(); } finally {
-        try { await closeProposals?.(); } finally { await closeOperator?.(); }
-      } }
+      try { await rpc.dispose(); } finally { await transform.dispose(); }
     };
   },
 };

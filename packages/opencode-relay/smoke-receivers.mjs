@@ -327,14 +327,17 @@ try {
       const tui = spawn('python3', [join(here, 'pty-client.py')], { stdio: ['pipe', 'pipe', 'pipe'] });
       let diagnostics = '';
       tui.stdout.on('data', () => {}); tui.stderr.on('data', chunk => { diagnostics += chunk; });
+      const matrixRemote = kind === 'enrol' && process.argv.includes('--matrix-remote');
       tui.stdin.end(JSON.stringify({ args: [binary, '--server', runtime.descriptor.origin, ...(!landing ? ['--session', session.id] : []), workspace],
         cwd: workspace, env: { PATH: process.env.PATH, HOME: directory, TERM: 'xterm-256color',
           XDG_CONFIG_HOME: join(directory, 'config'), XDG_DATA_HOME: join(directory, 'data'), XDG_STATE_HOME: join(directory, 'state'),
           OPENCODE_PASSWORD: password }, evidenceFile, [kind]: true, autoNewChat: kind === 'attach', newChatTrigger,
-        columns: 180, requireAttachmentSidebar: true, timeoutSeconds: 45, redact: [password, ownerToken, tuiToken] }));
-      await once(tui, 'exit');
+        columns: 180, matrixRemote, requireAttachmentSidebar: true, timeoutSeconds: 45, redact: [password, ownerToken, tuiToken] }));
+      const [code] = await once(tui, 'exit');
+      assert.equal(code, 0, diagnostics);
       assert.ok(existsSync(evidenceFile), diagnostics);
       const events = readFileSync(evidenceFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(events.find(e => e.type === 'enrolment_commands_registered')?.commands, ['enrol', 'attach']);
       const receipt = events.find(e => e.type === 'receiver_attached');
       assert.ok(receipt, diagnostics);
       const latestReceipt = events.filter(event => event.type === 'receiver_attached').at(-1);
@@ -366,8 +369,14 @@ try {
         assert.equal((await owner('GET', '/v1/schedules/persistent-cron')).revision, 4);
         console.error('PASS: new-chat Home/creation/selection automatically attached and received subsequent scheduled work.');
       }
-      else assert.notEqual(receipt.agentId, first.agentId);
-      console.error(`PASS: /relay-${kind} published from an actual TUI keyboard confirmation.`);
+      else {
+        assert.notEqual(receipt.agentId, first.agentId);
+        assert.ok(events.some(event => event.type === 'enrolment_remote_prompt'));
+        const agent = await owner('GET', `/v1/agents/${receipt.agentId}`);
+        assert.equal(agent.remote, matrixRemote);
+        assert.equal(agent.matrixUsername, matrixRemote ? 'tui-fixture-agent' : null);
+      }
+      console.error(`PASS: /${kind} published from an actual TUI keyboard confirmation.`);
     }
     assert.equal((await owner('GET', '/v1/nodes')).items.length, 1);
     assert.equal((await owner('GET', '/v1/agents')).items.length, 2);

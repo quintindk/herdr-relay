@@ -22,6 +22,7 @@ import { applyAgentLifecycle, deleteStaleAgents, isHeadlessWorker, requireDeleta
 import { applyOwnerMessage } from './owner-messages.mjs';
 import { applyTaskAttachment, authoriseBlobUpload, FilesystemBlobStore, MemoryBlobStore } from './task-attachments.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
+import { slugifyAgentUsername, validateMatrixUsername } from './matrix-identity.mjs';
 
 export const backendProtocol = 'relay/0.2';
 export const taskStatuses = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
@@ -40,7 +41,10 @@ const string = (value, name, max = 16000) => requireValue(typeof value === 'stri
 // Native shared store. Commands other than presence updates record actor-bound
 // receipts and events in the same transaction. Never share this file over NFS.
 export class BackendStore {
-  constructor(path, { userId = 'owner', blobDirectory } = {}) {
+  #eventListeners = new Set();
+
+  constructor(path, { userId = 'owner', blobDirectory, onEvent } = {}) {
+    if (onEvent) this.addEventListener(onEvent);
     this.runResultMessages = new OnlineRunResultMessages();
     this.nodePresence = new Map();
     this.agentPresence = new Map();
@@ -83,6 +87,10 @@ export class BackendStore {
     } catch (error) { this.close(); throw error; }
   }
   close() { try { this.blobs?.close?.(); } finally { this.db.close(); } }
+  addEventListener(listener) {
+    this.#eventListeners.add(listener);
+    return () => this.#eventListeners.delete(listener);
+  }
   transaction(fn) {
     if (this.inTransaction) return fn();
     return withSpanSync('store.transaction', {}, () => {
@@ -229,8 +237,24 @@ export class BackendStore {
   event(type, entity, actor, requestKey) {
     const event = { id: randomUUID(), type, entityId: entity.id, revision: entity.revision, at: now(),
       actor: { type: actor.type, id: actor.id }, causation: requestKey, data: entity };
-    this.db.prepare('INSERT INTO changes(id,at,data) VALUES (?,?,?)').run(event.id, event.at, JSON.stringify(event));
+    const data = JSON.stringify(event);
+    this.db.prepare('INSERT INTO changes(id,at,data) VALUES (?,?,?)').run(event.id, event.at, data);
     if (['schedule.install', 'schedule.transfer_activate', 'schedule.pause', 'schedule.resume'].includes(type)) this.indexScheduleRevision(entity);
+    if (!this.#eventListeners.size) return;
+    const notify = () => {
+      for (const listener of [...this.#eventListeners]) {
+        try { Promise.resolve(listener(JSON.parse(data))).catch(() => {}); }
+        catch { /* A listener cannot undo a committed event or prevent other listeners. */ }
+      }
+    };
+    if (this.afterCommit) this.afterCommit.push(notify);
+    else notify();
+  }
+  #matrixUsername(id, name, requested) {
+    const username = requested === undefined ? slugifyAgentUsername(name) : validateMatrixUsername(requested);
+    requireValue(!this.durableEntities('agent').some(agent => agent.id !== id && !agent.deletedAt && agent.remote === true && agent.matrixUsername === username),
+      'matrix_username_taken', 'Another remote agent already uses this Matrix username', 409);
+    return username;
   }
   issueCredential(actor) {
     const token = randomBytes(32).toString('hex');
@@ -475,11 +499,13 @@ export class BackendStore {
     }
     if (action === 'agent.enrol') {
       if (!authority.interactiveRequest) this.ownerOnly(actor);
-      fields(p, ['id', 'nodeId', 'name', 'directory', 'ephemeral', 'pinned'], ['id', 'nodeId', 'name', 'directory']);
+      fields(p, ['id', 'nodeId', 'name', 'directory', 'ephemeral', 'pinned', 'remote', 'matrixUsername'], ['id', 'nodeId', 'name', 'directory']);
       this.get('node', p.nodeId);
       string(p.name, 'name', 256);
       requireValue((p.ephemeral === undefined || typeof p.ephemeral === 'boolean') &&
         (p.pinned === undefined || typeof p.pinned === 'boolean'), 'invalid_request', 'ephemeral and pinned must be boolean');
+      requireValue(p.remote === undefined || typeof p.remote === 'boolean', 'invalid_request', 'remote must be boolean');
+      requireValue(p.remote === true || p.matrixUsername === undefined, 'invalid_request', 'matrixUsername requires remote access');
       requireValue(typeof p.directory === 'string' && isAbsolute(p.directory) && normalize(p.directory) === p.directory && p.directory.length <= 4096,
         'invalid_directory', 'Canonical absolute enrolled directory required');
       requireValue(!this.all('agent').some(a => a.nodeId === p.nodeId && a.directory === p.directory && a.name === p.name && a.standingGrant && !a.archivedAt),
@@ -490,9 +516,24 @@ export class BackendStore {
       const pinned = Boolean(p.pinned);
       const ephemeral = pinned ? false : Boolean(p.ephemeral);
       return created('agent', { ...p, mode: 'interactive', capabilities: [], ownerId: this.owner, bindingRevision: 0,
-        pinned, ephemeral, archivedAt: null, lastActivityAt: now(),
+        pinned, ephemeral, remote: p.remote === true, matrixUsername: p.remote ? this.#matrixUsername(p.id, p.name, p.matrixUsername) : null,
+        archivedAt: null, lastActivityAt: now(),
         standingGrant: { autoAttach: true, scheduleManagement: true, userId: this.owner, at: now(),
           ...(authority.interactiveRequest ? { provisioningRequestId: authority.interactiveRequest.id } : {}) } });
+    }
+    if (action === 'agent.remote') {
+      this.ownerOnly(actor);
+      fields(p, ['id', 'expectedRevision', 'enabled', 'username'], ['id', 'enabled']);
+      requireValue(validId(p.id) && typeof p.enabled === 'boolean' && (p.enabled || p.username === undefined),
+        'invalid_request', 'An exact agent ID and boolean enabled flag are required. Username is only valid when enabling');
+      const agent = this.get('agent', p.id);
+      if (p.expectedRevision !== undefined) {
+        requireValue(Number.isSafeInteger(p.expectedRevision) && p.expectedRevision > 0 && p.expectedRevision === agent.revision,
+          'stale_revision', 'Inspect the current revision', 409);
+      }
+      const requested = p.username === undefined ? agent.matrixUsername ?? undefined : p.username;
+      const matrixUsername = p.enabled ? this.#matrixUsername(agent.id, agent.name, requested) : agent.matrixUsername ?? null;
+      return changed('agent', agent, { remote: p.enabled, matrixUsername });
     }
     if (action === 'agent.lifecycle') return applyAgentLifecycle(this, actor, p, { changed });
     if (action === 'agent.age_out') {

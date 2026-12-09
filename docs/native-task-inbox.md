@@ -72,15 +72,6 @@ grant unrelated work or messaging authority.
 
 `plugin install` configures the native Relay server/TUI plugins using the joined
 node's operator context. It may be installed before an agent session exists.
-Optional `native inbox install --here --context OPERATOR_JSON` selects a human
-session for Inbox toasts; outside that chat supply its exact session ID.
-
-- `/relay-questions` exposes human-addressed questions.
-- `/relay-reviews` exposes eligible exact candidate reviews.
-- `/relay-decisions` exposes keyboard-confirmed native proposals when configured.
-- `/relay-status` inspects runtime status; it is not an authority grant.
-
-Toasts are read-only and do not answer or review anything automatically. Pending
-dialogs bind the selected session and backend identity. Session changes, reloads,
-reconnects and disposal fence stale decisions. Configuration reload does not require
-an OpenCode restart. See [plugin implementation](../packages/opencode-relay/README.md).
+OpenCode exposes only `/enrol` and `/attach` for agent and receiver setup. Use
+the Relay board's Inbox for human questions and candidate reviews. See the
+[OpenCode plugin](../packages/opencode-relay/README.md).

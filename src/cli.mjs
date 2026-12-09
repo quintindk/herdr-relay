@@ -1,20 +1,26 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
 import { existsSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 import { RelayError, requireValue } from './protocol.mjs';
 import { maintenanceCli, upgradeHelp } from './upgrade-cli.mjs';
 import { releaseVersion } from './release-info.mjs';
 import { nativeAdministrationGroups, nativeCliCollections } from './native-cli-surface.mjs';
 import { main as native, nativeHelp } from './native-cli.mjs';
-import { adminHelp } from './native-admin-cli.mjs';
+import { adminHelp, defaultBackendState } from './native-admin-cli.mjs';
 import { extractEnvContext, initTelemetry, recordOperationMetric, shutdownTelemetry, telemetryEnabled, withSpan } from './telemetry.mjs';
 
 const cliLoadStart = performance.now();
 // Arguments after an unrecognised command may be arbitrary input, not operation labels.
-const roots = new Set([...nativeAdministrationGroups, 'native', 'tui', 'upgrade', 'release', 'help', '--help', '-h', '--version']);
+const roots = new Set([...nativeAdministrationGroups, 'native', 'tui', 'matrix', 'upgrade', 'release', 'help', '--help', '-h', '--version']);
 const actions = new Set([...nativeAdministrationGroups, ...Object.keys(nativeCliCollections), 'inbox', 'board', 'work', 'command',
   'status', 'install', 'run', 'init', 'backup', 'compact', 'inventory', 'bootstrap', 'join', 'ensure', 'recover',
   'configure-interactive', 'upgrade', 'shortcut', 'uninstall', 'plan', 'apply', 'rollback']);
+
+const matrixHelp = `  matrix init --homeserver-url URL --server-name SERVER --owner-mxid MXID [--state-dir DIR]
+    [--appservice-bind HOST] [--appservice-port PORT] [--appservice-url URL] [--force]
+  matrix status [--state-dir DIR | --matrix-config FILE]  [local configuration only, never prints tokens]`;
 
 export const help = `herdr-relay ${releaseVersion}
 Native tasks, agent collaboration and node services for Herdr and OpenCode.
@@ -24,6 +30,7 @@ ${nativeHelp}
 
 ${adminHelp}
 
+${matrixHelp}
   tui [--context OPERATOR_JSON] [--json]  [Tasks, Agents, Inbox, Grants and Schedule]
 Use native task/agent/execution commands with the native prefix.
 Service maintenance preserves existing identities, credentials, journals and work.`;
@@ -40,10 +47,41 @@ async function runCommand(args) {
   if (args.length === 1 && args[0] === '--version') { console.log(releaseVersion); return; }
   if (!args.length || args.length === 1 && ['--help', '-h', 'help'].includes(args[0])) { console.log(help); return; }
   if (await maintenanceCli(args)) return;
+  if (args[0] === 'matrix') return matrixCommand(args.slice(1));
   if (args[0] === 'native') return native(args.slice(1));
   if (args[0] === 'tui') return native(['board', ...args.slice(1)]);
   if (nativeAdministrationGroups.includes(args[0])) return native(args);
   requireValue(false, 'unsupported_command', 'Unsupported command. Use herdr-relay --help for the native CLI. No operation was attempted.');
+}
+
+async function matrixCommand(args) {
+  if (!args.length || args.includes('--help')) { console.log(matrixHelp); return; }
+  requireValue(process.env.RELAY_CLI_READ_ONLY !== '1' && !process.env.RELAY_CLI_EXECUTION_ID,
+    'execution_cli_scope', 'Matrix configuration requires a local operator', 403);
+  const [action, ...flags] = args;
+  requireValue(['init', 'status'].includes(action), 'invalid_request', 'Use matrix init or matrix status');
+  const allowed = action === 'init' ? ['state-dir', 'homeserver-url', 'server-name', 'owner-mxid', 'appservice-bind', 'appservice-port', 'appservice-url']
+    : ['state-dir', 'matrix-config'];
+  const { values } = parseArgs({ args: flags, options: { ...Object.fromEntries(allowed.map(key => [key, { type: 'string' }])),
+    ...(action === 'init' ? { force: { type: 'boolean' } } : {}) } });
+  const stateDir = values['state-dir'] ?? defaultBackendState();
+  const { initMatrixConfig, loadMatrixConfig } = await import('./matrix-config.mjs');
+  let status;
+  if (action === 'init') {
+    const port = values['appservice-port'];
+    requireValue(port === undefined || /^[0-9]+$/.test(port), 'invalid_request', 'Invalid --appservice-port');
+    status = initMatrixConfig({ stateDir, homeserverUrl: values['homeserver-url'], serverName: values['server-name'], ownerMxid: values['owner-mxid'],
+      appserviceBind: values['appservice-bind'], appservicePort: port === undefined ? undefined : Number(port),
+      appserviceUrl: values['appservice-url'], force: values.force });
+  } else {
+    requireValue(!values['state-dir'] || !values['matrix-config'], 'invalid_request', 'Choose --state-dir or --matrix-config');
+    const configPath = resolve(values['matrix-config'] ?? join(stateDir, 'matrix.json'));
+    const configured = existsSync(configPath);
+    const config = configured ? loadMatrixConfig(configPath) : { enabled: false };
+    status = { configPath, configured, enabled: config.enabled, ...(config.enabled ? { serverName: config.serverName, ownerMxid: config.ownerMxid,
+      homeserverUrl: config.homeserverUrl, appserviceUrl: config.appserviceUrl, appserviceBind: config.appserviceBind, appservicePort: config.appservicePort } : {}) };
+  }
+  console.log(JSON.stringify(status, null, 2));
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {

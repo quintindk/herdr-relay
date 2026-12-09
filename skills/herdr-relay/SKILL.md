@@ -82,7 +82,7 @@ reply. Headless workers must send during their accepted run, before submitting.
 Use installed `relay_cli_help` for the current native command syntax. Arguments
 are arrays, task verbs start with `native`, and `{payload}` supplies private JSON.
 For human-requested chat attachment, retain the exact agent, receiving chat, inspected
-generation and original operation key. Use `/relay-attach` when selection or
+generation and original operation key. Use `/attach` when selection or
 confirmation belongs to the human. Reuse enrolments rather than creating duplicates.
 
 In headless work, use `relay_mcp_call` when MCP is granted and `relay_shell_call`

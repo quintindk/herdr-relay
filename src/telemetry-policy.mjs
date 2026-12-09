@@ -139,7 +139,7 @@ export const safeErrorCode = value => value == null || value === '' ? undefined 
 // and delegated handlers; never accept whole namespaces or caller-provided labels.
 export const KNOWN_COMMAND_ACTIONS = new Set(`
   agent.adopt agent.advertise agent.attach agent.delete agent.enrol agent.enrol_folder agent.headless_grant agent.headless_revoke
-  agent.register agent.relocate agent.rename agent.schedule_cancel agent.schedule_install agent.schedule_pause
+  agent.register agent.relocate agent.remote agent.rename agent.schedule_cancel agent.schedule_install agent.schedule_pause
   agent.schedule_result_notifications agent.schedule_resume artifact.attach comment.create credential.revoke
   execution.admit execution.agent_review execution.cancel execution.check_children execution.check_time execution.collaboration_timeout
   execution.continue execution.delay execution.delegate execution.handback execution.monitor_end execution.monitor_result execution.monitor_review
@@ -217,7 +217,7 @@ export function normaliseBackendRoute(_method, pathname) {
     if (COLLECTION_ROUTES.has(collection)) return `${base}/:id`;
   }
   if (id && subroute && suffix === `${collection}/${id}/${subroute}` &&
-      ((collection === 'nodes' && subroute === 'provisioning-policy') || (collection === 'agents' && subroute === 'delete-preview') ||
+      ((collection === 'nodes' && ['provisioning-policy', 'stream'].includes(subroute)) || (collection === 'agents' && subroute === 'delete-preview') ||
        (['provision_requests', 'headless_setups'].includes(collection) && subroute === 'authority'))) return `${base}/:id/${subroute}`;
   if (collection === 'tasks' && id && subroute === 'attachments' && attachmentId && content === 'content' && !tail.length)
     return '/v1/tasks/:id/attachments/:attachmentId/content';

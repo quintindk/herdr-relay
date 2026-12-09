@@ -29,6 +29,8 @@ const [packed] = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-desti
 assert.ok(!packed.files.some(f => /(^|\/)(\.env|owner\.json|node_modules|\.firecrawl|\.git)(\/|$)/.test(f.path)), 'Package contains private or development files');
 assert.ok(!packed.files.some(f => /^packages\/opencode-relay\/smoke[^/]*\.mjs$/.test(f.path)), 'Checkout-only OpenCode smoke fixtures must not ship');
 assert.ok(!packed.files.some(f => f.path === 'scripts/benchmark-baseline.mjs'), 'Checkout-only benchmark fixtures must not ship');
+assert.ok(!packed.files.some(f => /^packages\/opencode-relay\/(?:human-inbox(?:-notifications)?|human-proposals|operator-tools|decision)\.mjs$/.test(f.path)),
+  'Retired OpenCode decision tools must not ship');
 for (const path of ['src/node-interactive.mjs', 'src/interactive-contract.mjs', 'scripts/install-native-backend.mjs',
   'scripts/install-native-node.mjs', 'src/native-admin-cli.mjs', 'src/native-onboarding.mjs',
   'src/agent-messages.mjs', 'src/node-messages.mjs', 'src/native-headless.mjs', 'src/native-agent-relocation.mjs', 'src/skill-install.mjs',
@@ -41,6 +43,9 @@ for (const path of ['src/node-interactive.mjs', 'src/interactive-contract.mjs', 
   'src/task-attachments.mjs', 'src/task-attachments-cli.mjs', 'src/attachment-transport.mjs', 'src/clipboard.mjs',
   'docs/task-attachments.md',
   'packages/opencode-relay/attachment-status.mjs', 'packages/opencode-relay/attachment-sidebar.mjs', 'packages/opencode-relay/attachment-sidebar.tsx',
+  'src/matrix-identity.mjs', 'src/matrix-protocol.mjs', 'src/matrix-bridge.mjs', 'src/matrix-v2-adapter.mjs',
+  'src/matrix-config.mjs', 'src/matrix-state.mjs', 'src/matrix-client.mjs', 'src/matrix-gateway.mjs',
+  'src/node-stream.mjs', 'src/node-stream-client.mjs', 'packages/opencode-relay/enrolment-commands.mjs',
   'src/service-upgrade.mjs', 'src/release-install.mjs', 'src/release-setup.mjs', 'src/upgrade-cli.mjs', 'src/herdr-install.mjs',
   'src/database-compact.mjs', 'src/compact-lock.mjs', 'packages/opencode-relay/evidence-log.mjs',
   'packages/opencode-relay/server.mjs', 'packages/opencode-relay/tui.mjs', 'packages/opencode-relay/tui-setup.mjs',
@@ -127,10 +132,10 @@ for (const [variable, version] of supportedHosts) {
     '--binary', process.env[variable]], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
   process.stdout.write(output);
   const { passed, runtime, productionPackageTuiLoaded, sidebarMounted, statusClockMounted, homeStatusClockMounted,
-    scopedStatusReceived, runtimeCommandAndNotification, pluginLoadErrors } = JSON.parse(output);
+    scopedStatusReceived, enrolmentCommandsRegistered, pluginLoadErrors } = JSON.parse(output);
   assert.equal(runtime, version, `Expected exact ${version} host for ${variable}`);
   installedTuiVerifications.push({ passed, runtime, productionPackageTuiLoaded, sidebarMounted, statusClockMounted, homeStatusClockMounted,
-    scopedStatusReceived, runtimeCommandAndNotification, pluginLoadErrors });
+    scopedStatusReceived, enrolmentCommandsRegistered, pluginLoadErrors });
   const ownerMessageOutput = execFileSync(process.execPath, ['packages/opencode-relay/smoke-messages.mjs'], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, RELAY_PACKAGE_DIRECTORY: installed, RELAY_V2_BINARY: process.env[variable] } });
   process.stdout.write(ownerMessageOutput);

@@ -1,0 +1,566 @@
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { MatrixClient } from './matrix-client.mjs';
+import { MatrixState } from './matrix-state.mjs';
+import { loadMatrixConfig } from './matrix-config.mjs';
+import { MatrixAgentBridge } from './matrix-bridge.mjs';
+import { MatrixV2Adapter } from './matrix-v2-adapter.mjs';
+import { buildEditContent, buildMessageContent } from './matrix-protocol.mjs';
+import { ROUTE_ACTIVATED, ROUTE_CANCELLED } from './node-stream.mjs';
+
+const capMessage = '[turn cap reached — @mention an agent to continue]';
+const text = value => typeof value === 'string' && value.length > 0;
+const hash = value => createHash('sha256').update(value).digest();
+const dmAlias = (id, sender) => `relay-dm-${hash(JSON.stringify([id, sender])).toString('hex')}`;
+const active = agent => agent?.remote === true && !agent.deletedAt && !agent.archivedAt;
+const threadRelation = root => root && { rel_type: 'm.thread', event_id: root, is_falling_back: true,
+  'm.in_reply_to': { event_id: root } };
+
+function messageBody(event) {
+  const body = event.content?.body;
+  if (!text(body)) return '';
+  // Matrix's plain-text reply fallback quotes the original sender and message.
+  return event.content['m.relates_to']?.['m.in_reply_to'] ? body.replace(/^(?:>[^\n]*\n)+\n/, '') : body;
+}
+
+function roomMentions(body, formatted, serverName, agents) {
+  const found = new Set();
+  const usernames = new Set(agents.map(agent => agent.matrixUsername));
+  const collect = (value, bare) => {
+    for (const match of value.matchAll(/(?:^|[^a-z0-9._=@/-])@([a-z0-9._=-]+)(?::(\[[a-f0-9:.]+\](?::\d+)?|[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d+)?))?/gi)) {
+      const [, username, domain] = match;
+      if (domain === serverName || !domain && bare) found.add(usernames.has(username) ? username : username.replace(/\.+$/, ''));
+    }
+  };
+  collect(body, true);
+  const unquoted = text(formatted) ? formatted.replace(/^\s*<mx-reply>[\s\S]*?<\/mx-reply>/i, '') : '';
+  if (unquoted) {
+    for (const link of unquoted.matchAll(/https:\/\/matrix\.to\/#\/([^\s"'<>?]+)/g)) {
+      try { collect(decodeURIComponent(link[1]), false); } catch { /* Bad URL escape. */ }
+    }
+  }
+  // A mention of somebody else (including a remote server) is not a general wake.
+  return { agents: agents.filter(agent => found.has(agent.matrixUsername)), explicit: found.size > 0 ||
+    /(?:^|[^a-z0-9._=/-])@[a-z0-9._=-]+/i.test(body) || /https:\/\/matrix\.to\/#\/(?:@|%40)/i.test(unquoted) };
+}
+
+function enqueue(queues, key, work) {
+  const result = (queues.get(key) ?? Promise.resolve()).then(work);
+  const tail = result.catch(() => {});
+  queues.set(key, tail);
+  void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
+  return result;
+}
+
+export async function startMatrixGateway({ config: input, store, streamHub, stateFile, client: providedClient }) {
+  const config = loadMatrixConfig(input);
+  if (!config.enabled) return null;
+  const controller = new AbortController();
+  const client = providedClient ?? new MatrixClient(config, { signal: controller.signal });
+  const state = new MatrixState(stateFile);
+  const { ownerMxid, serverName } = config;
+  const mxid = username => `@${username}:${serverName}`;
+  const inboxMxid = mxid(config.inboxLocalpart);
+  const senderMxid = mxid(config.senderLocalpart);
+  const tokenHash = hash(config.hsToken);
+  const agents = new Map(), provisioningEpochs = new Map(), routeEpochs = new Map(), roomGenerations = new Map();
+  const dispatchedChats = new Map();
+  const rooms = new Map(), outbound = new Map(), lifecycle = new Map();
+  const transactions = new Set(), retryAgents = new Set();
+  const inboxQueue = Symbol('inbox');
+  let closed = false, closing, inboxPending, retryInbox = false;
+  let pendingEvents = 0, pendingBytes = 0, pendingBatches = 0, pendingNotices = 0;
+
+  const current = id => store.get('agent', id, false);
+  const usable = agent => active(agent) && text(agent.matrixUsername) &&
+    ![ownerMxid, inboxMxid, senderMxid].includes(mxid(agent.matrixUsername));
+  const roomAgents = roomId => (state.data.rooms[roomId]?.agents ?? []).map(current).filter(usable);
+  const directAgent = roomId => Object.entries(state.data.agents).find(([id, info]) => info.dmRoomId === roomId && usable(current(id)))?.[0];
+  const send = (sender, roomId, body, { thread, notice = false, txnId } = {}) => client.sendMessage(sender, roomId, {
+    msgtype: notice ? 'm.notice' : 'm.text', body, ...(thread ? { 'm.relates_to': threadRelation(thread) } : {}),
+  }, { txnId });
+
+  function ensureInbox() {
+    if (state.data.inboxRoomId) return Promise.resolve(state.data.inboxRoomId);
+    if (closed) return Promise.resolve(null);
+    return inboxPending ??= (async () => {
+      try {
+        await client.ensureUser(config.inboxLocalpart, 'Relay Inbox');
+        if (closed) return null;
+        state.data.inboxRoomId = await client.createInboxRoom(inboxMxid, ownerMxid);
+        if (!closed) state.save();
+        retryInbox = false;
+        return state.data.inboxRoomId;
+      } catch { retryInbox = !closed; return null; }
+    })().finally(() => { inboxPending = null; });
+  }
+
+  function dispose(id) {
+    const pair = agents.get(id);
+    pair?.adapter.dispose();
+    pair?.bridge.dispose();
+    agents.delete(id);
+    for (const [chatId, chat] of dispatchedChats) if (chat.agentId === id) dispatchedChats.delete(chatId);
+  }
+
+  function ensureBridge(agent) {
+    const info = state.data.agents[agent.id];
+    if (closed || !usable(agent) || !info?.dmRoomId || info.username !== agent.matrixUsername) return null;
+    const existing = agents.get(agent.id);
+    if (existing?.mxid === info.mxid && existing.roomId === info.dmRoomId && existing.directory === agent.directory) return existing;
+    dispose(agent.id);
+    const sender = info.mxid;
+    const bridge = new MatrixAgentBridge({ agentId: agent.id, agentName: agent.name, defaultRoomId: info.dmRoomId,
+      transport: {
+        send: async (roomId, thread, body, frame) => (await client.sendMessage(sender, roomId, buildMessageContent(thread, body, frame))).event_id,
+        edit: (roomId, eventId, body, frame) => client.sendMessage(sender, roomId, buildEditContent(eventId, body, frame)),
+        openThread: (roomId, title) => client.openThread(sender, roomId, title),
+      },
+      threadStore: {
+        getThreadRoot: (id, _room, sessionId) => state.getThreadRoot(id, sessionId),
+        setThreadRoot: (id, _room, sessionId, root) => state.setThreadRoot(id, sessionId, root),
+      },
+      respond: async (permission, decision) => {
+        const latest = current(agent.id);
+        if (closed || !usable(latest)) throw Error('Node offline');
+        await streamHub.sendPermissionReply(latest.nodeId, { id: randomUUID(),
+          agentId: agent.id, sessionId: permission.sessionID, requestId: permission.id, decision });
+      },
+      onTurnComplete: completed => {
+        if (!closed && completed.final && completed.routeMetadata && pendingEvents < 2048) {
+          pendingEvents++;
+          // Do not wait on a room queue from inside the agent's outbound queue.
+          void enqueue(rooms, completed.roomId, () => completeHop(completed)).catch(() => {}).finally(() => { pendingEvents--; });
+        }
+      },
+    });
+    const adapter = new MatrixV2Adapter({ bridge, directory: agent.directory });
+    const pair = { bridge, adapter, mxid: sender, roomId: info.dmRoomId, directory: agent.directory, streamEpochs: new Map() };
+    agents.set(agent.id, pair);
+    return pair;
+  }
+
+  function reconcile(id) {
+    if (closed) return Promise.resolve();
+    return enqueue(lifecycle, id, async () => {
+      let agent = current(id);
+      if (closed || !usable(agent)) return;
+      const epoch = provisioningEpochs.get(id), username = agent.matrixUsername, sender = mxid(username);
+      const live = () => {
+        const latest = closed ? null : current(id);
+        return usable(latest) && latest.matrixUsername === username && provisioningEpochs.get(id) === epoch ? latest : null;
+      };
+      try {
+        let info = state.data.agents[id];
+        if (info?.mxid !== sender || !info.dmRoomId) {
+          await client.ensureUser(username, agent.name);
+          if (!live()) return;
+          const dmRoomId = await client.createDirectRoom(sender, ownerMxid, agent.name, { aliasLocalpart: dmAlias(id, sender) });
+          if (closed) return;
+          // Preserve the room if opted out during the request, but do not greet or route.
+          if (info && info.mxid !== sender) {
+            for (const [roomId, binding] of Object.entries(state.data.rooms)) {
+              binding.agents = binding.agents.filter(member => member !== id);
+              if (!binding.agents.length) { delete state.data.rooms[roomId]; roomGenerations.delete(roomId); }
+            }
+          }
+          const previous = info?.mxid === sender ? info : null;
+          info = state.data.agents[id] = { username, mxid: sender, dmRoomId, displayName: agent.name,
+            greeted: Boolean(previous?.greeted), threadRoots: previous?.threadRoots ?? Object.create(null) };
+          state.save();
+        }
+        agent = live();
+        if (!agent) return;
+        if (!info.greeted) {
+          const node = store.get('node', agent.nodeId, false);
+          const txnId = `relay-greeting-${hash(JSON.stringify([id, info.dmRoomId, sender])).toString('hex')}`;
+          await send(sender, info.dmRoomId, `Hey Quintin — ${agent.name} is online on ${node?.name ?? agent.nodeId} (${agent.directory}).`, { txnId });
+          if (closed) return;
+          info.greeted = true;
+          state.save();
+          agent = live();
+          if (!agent) return;
+        }
+        if (agent.name !== info.displayName) {
+          await client.setDisplayName(sender, agent.name);
+          const latest = live();
+          if (!latest) return;
+          info.displayName = agent.name;
+          state.save();
+          agent = latest;
+        }
+        ensureBridge(agent)?.bridge.setAgentName(agent.name);
+        retryAgents.delete(id);
+      } catch { if (live()) retryAgents.add(id); }
+    });
+  }
+
+  function stopAgent(agent, roomId) {
+    streamHub.sendToNode(agent.nodeId, { type: 'agent.stop', id: randomUUID(), agentId: agent.id, ...(roomId ? { roomId } : {}) });
+  }
+
+  function inboxNotice(publish) {
+    if (pendingNotices >= 256) return;
+    pendingNotices++;
+    void enqueue(rooms, inboxQueue, async () => {
+      if (closed) return;
+      const roomId = await ensureInbox();
+      if (!roomId || closed) return;
+      await publish(roomId);
+    }).catch(() => {}).finally(() => { pendingNotices--; });
+  }
+
+  function publishInboxQuestion(question) {
+    inboxNotice(async roomId => {
+      if (Object.values(state.data.inboxQuestions).includes(question.id)) return;
+      const result = await send(inboxMxid, roomId, question.prompt, { notice: state.data.inboxMuted });
+      if (!closed) state.setInboxQuestion(result.event_id, question.id);
+    });
+  }
+
+  const onStoreEvent = event => {
+    const { type, data } = event;
+    if (type === 'agent.attach' && usable(data)) {
+      if (agents.has(data.id)) resetRoutes(data.id);
+    } else if (type === 'agent.delete' || type === 'agent.remote' && data.remote === false ||
+      ['agent.lifecycle', 'agent.archive'].includes(type) && data.remote && data.archivedAt) {
+      if (type === 'agent.delete' || type === 'agent.remote') provisioningEpochs.set(data.id, Symbol());
+      routeEpochs.set(data.id, Symbol());
+      retryAgents.delete(data.id);
+      dispose(data.id);
+      stopAgent(data);
+    } else if (['agent.enrol', 'agent.remote', 'agent.rename', 'agent.lifecycle'].includes(type) && usable(data)) {
+      if (type === 'agent.rename') agents.get(data.id)?.bridge.setAgentName(data.name);
+      return reconcile(data.id);
+    } else if (type === 'question.ask' && (!data.addressedTo || data.addressedTo.type === 'user') ||
+      type === 'question.forward' && data.addressedTo?.type === 'user') {
+      publishInboxQuestion(data);
+    } else if (type === 'owner_message.send' || type === 'execution.failed' ||
+      ['execution.settle', 'execution.scheduled_failure'].includes(type) && data.state === 'failed') {
+      const body = type === 'owner_message.send' ? `${data.subject}${data.sender?.name ? ` · ${data.sender.name}` : ''}\n\n${data.body}` :
+        `Execution failed: ${data.id}${data.taskId ? ` (task ${data.taskId})` : ''}`;
+      inboxNotice(roomId => send(inboxMxid, roomId, body, { notice: state.data.inboxMuted }));
+    }
+  };
+
+  function resetRoutes(id) {
+    // Fence batches already queued behind an in-flight homeserver request.
+    routeEpochs.set(id, Symbol());
+    const pair = agents.get(id);
+    pair?.streamEpochs.clear();
+    pair?.adapter.resetVolatileRoutes();
+    for (const [chatId, chat] of dispatchedChats) if (chat.agentId === id) dispatchedChats.delete(chatId);
+  }
+
+  function dispatch(agent, { roomId, body, sender, thread, context, generation }) {
+    if (closed || !usable(agent) || !streamHub.isNodeConnected(agent.nodeId)) return false;
+    if (!ensureBridge(agent)) return false;
+    const id = randomUUID();
+    // This is validation metadata, not an active route. The node may discard
+    // the action before submitting a native prompt. Bound such unused IDs.
+    dispatchedChats.set(id, { agentId: agent.id, roomId, thread: thread ?? null, generation });
+    if (dispatchedChats.size > 4096) dispatchedChats.delete(dispatchedChats.keys().next().value);
+    let delivered = false;
+    try {
+      ({ delivered } = streamHub.sendToNode(agent.nodeId, { type: 'agent.chat', id, agentId: agent.id,
+        roomId, sender, body: body.slice(0, 10000), ...(thread ? { threadRootId: thread } : {}), ...(context ? { context } : {}) }));
+    } finally { if (!delivered) dispatchedChats.delete(id); }
+    return delivered;
+  }
+
+  const recent = async (sender, roomId) => (await client.getRecentMessages(sender, roomId, 20))
+    .map(item => ({ eventId: item.eventId, sender: item.sender, body: item.body.slice(0, 1200) }));
+
+  async function completeHop({ roomId, routeMetadata: generation, agentId, threadRoot: thread, finalText }) {
+    const live = () => !closed && roomGenerations.get(roomId) === generation && usable(current(agentId));
+    if (!live()) return;
+    const senderAgent = current(agentId), members = roomAgents(roomId);
+    if (members.length < 2 || !members.some(agent => agent.id === agentId)) return;
+    const targets = roomMentions(finalText, null, serverName, members.filter(agent => agent.id !== agentId)).agents;
+    if (!targets.length) return;
+    const sender = mxid(senderAgent.matrixUsername);
+    const reportCap = async () => {
+      if (!generation.reported && live()) {
+        generation.reported = true;
+        await send(sender, roomId, capMessage, { thread, notice: true });
+      }
+    };
+    if (generation.hops >= config.maxHops) return reportCap();
+    const context = await recent(sender, roomId);
+    for (const target of targets) {
+      if (!live()) break;
+      if (generation.hops >= config.maxHops) { await reportCap(); break; }
+      if (dispatch(current(target.id), { roomId, body: finalText, sender, thread, context, generation }) === true) generation.hops++;
+    }
+  }
+
+  async function inboxMessage(event, body) {
+    const { room_id: roomId, content } = event;
+    if (body === '/mute' || body === '/unmute') {
+      const mute = body === '/mute';
+      state.data.inboxMuted = mute;
+      state.save();
+      await send(inboxMxid, roomId, mute ? '[inbox muted]' : '[inbox unmuted]', { notice: mute });
+      return;
+    }
+    const relation = content['m.relates_to'];
+    const candidates = [relation?.rel_type === 'm.thread' && relation.event_id, relation?.['m.in_reply_to']?.event_id];
+    for (const root of candidates.filter(text)) {
+      const id = state.getInboxQuestion(root);
+      if (!id) continue;
+      const question = store.get('question', id, false);
+      let reply = 'Question already answered or closed.';
+      if (question?.status === 'open') {
+        try {
+          const eventKey = `matrix-question-answer:${event.event_id}`;
+          store.command({ type: 'user', id: store.owner }, { key: eventKey.length <= 256 && !/\s/.test(eventKey) ? eventKey :
+            `matrix-question-answer:${hash(event.event_id).toString('hex')}`, action: 'question.answer',
+          payload: { id, expectedRevision: question.revision, body } });
+          reply = '✓ Answered';
+        } catch (error) {
+          if (error.code !== 'question_closed') reply = 'Could not answer the question. Reply again with a message of 1–4,000 characters.';
+        }
+      }
+      await send(inboxMxid, roomId, reply, { thread: root, notice: state.data.inboxMuted });
+      return;
+    }
+  }
+
+  async function membership(event) {
+    const { room_id: roomId, state_key: target, sender, content } = event;
+    if (!text(target) || roomId === state.data.inboxRoomId) return;
+    const binding = state.data.rooms[roomId];
+    if (['leave', 'ban'].includes(content?.membership)) {
+      if (!binding) return;
+      const kept = binding.agents.filter(id => state.data.agents[id]?.mxid !== target);
+      if (kept.length === binding.agents.length) return;
+      if (!kept.length) { delete state.data.rooms[roomId]; roomGenerations.delete(roomId); }
+      else binding.agents = kept;
+      state.save();
+      return;
+    }
+    if (content?.membership !== 'invite' || sender !== ownerMxid) return;
+    const agent = store.all('agent').find(agent => usable(agent) && mxid(agent.matrixUsername) === target);
+    if (!agent || binding?.agents.includes(agent.id) || Object.values(state.data.agents).some(info => info.dmRoomId === roomId)) return;
+    if (!state.data.agents[agent.id]?.dmRoomId) await reconcile(agent.id);
+    if (closed || !usable(current(agent.id))) return;
+    await client.joinRoom(target, roomId);
+    if (closed || !usable(current(agent.id))) return;
+    (state.data.rooms[roomId] ??= { agents: [] }).agents.push(agent.id);
+    state.save();
+  }
+
+  const isStop = event => event.type === 'm.room.message' && event.sender === ownerMxid &&
+    ['m.text', 'm.notice'].includes(event.content?.msgtype) && event.content?.['m.relates_to']?.rel_type !== 'm.replace' &&
+    messageBody(event).trim() === '/stop';
+
+  function stopRoom(roomId) {
+    const id = directAgent(roomId);
+    if (id) { const agent = current(id); stopAgent(agent, roomId); return { body: '[stopped queued messages]', sender: mxid(agent.matrixUsername) }; }
+    const members = roomAgents(roomId);
+    if (!members.length) return null;
+    for (const agent of members) stopAgent(agent, roomId);
+    return { body: '[stopped]', sender: mxid(members[0].matrixUsername) };
+  }
+
+  async function handleEvent(event, preempted) {
+    if (closed) return;
+    const { sender, content, room_id: roomId } = event;
+    if (event.type === 'm.room.member') return membership(event);
+    if (sender !== ownerMxid) return;
+    if (event.type === 'm.reaction') {
+      const relation = content?.['m.relates_to'];
+      if (relation?.rel_type !== 'm.annotation' || !text(relation.event_id)) return;
+      const ids = [directAgent(roomId), ...roomAgents(roomId).map(agent => agent.id)].filter(Boolean);
+      const match = () => ids.map(id => agents.get(id)?.bridge).find(bridge => bridge?.hasPendingApproval(relation.event_id, roomId));
+      let bridge = match();
+      // A homeserver can deliver the reaction before its send response.
+      if (!bridge) {
+        await Promise.all(ids.map(id => outbound.get(id)));
+        bridge = match();
+      }
+      return bridge?.handleReaction(relation.event_id, relation.key, sender);
+    }
+    const relation = content?.['m.relates_to'];
+    if (event.type !== 'm.room.message' || relation?.rel_type === 'm.replace' || !['m.text', 'm.notice'].includes(content?.msgtype)) return;
+    const body = messageBody(event).trim();
+    if (!body) return;
+    if (roomId === state.data.inboxRoomId) return inboxMessage(event, body);
+    const thread = relation?.rel_type === 'm.thread' && text(relation.event_id) ? relation.event_id : undefined;
+    if (body === '/stop') {
+      const stopped = preempted ?? stopRoom(roomId);
+      if (stopped) await send(stopped.sender, roomId, stopped.body, { thread, notice: true });
+      return;
+    }
+    const id = directAgent(roomId);
+    if (id) {
+      const agent = current(id);
+      const result = dispatch(agent, { roomId, body, sender, thread });
+      if (result !== true) await send(mxid(agent.matrixUsername), roomId, `${agent.name} is currently offline (node disconnected).`, { thread });
+      return;
+    }
+    const members = roomAgents(roomId);
+    if (members.length < 2) return;
+    const generation = { hops: 0, reported: false };
+    roomGenerations.set(roomId, generation);
+    const mentions = roomMentions(body, content.formatted_body, serverName, members);
+    const targets = mentions.explicit ? mentions.agents : members.filter(agent => agent.matrixUsername === 'smithers');
+    if (!targets.length) return;
+    const context = await recent(mxid(targets[0].matrixUsername), roomId);
+    if (closed || roomGenerations.get(roomId) !== generation) return;
+    for (const target of targets) dispatch(current(target.id), { roomId, body, sender, thread, context, generation });
+  }
+
+  // A /stop is applied before asynchronous context reads can dispatch old work.
+  // Earlier owner messages in the same room queue also carry this stop fence.
+  const stopFences = new Map();
+  function routeEvent(event) {
+    const roomId = event.room_id;
+    let stopped;
+    const entry = stopFences.get(roomId) ?? { token: null, pending: 0 };
+    if (isStop(event) && roomId !== state.data.inboxRoomId) {
+      entry.token = Symbol();
+      roomGenerations.delete(roomId);
+      stopped = stopRoom(roomId);
+    }
+    const fence = entry.token;
+    entry.pending++;
+    stopFences.set(roomId, entry);
+    pendingEvents++;
+    return enqueue(rooms, roomId === state.data.inboxRoomId ? inboxQueue : roomId, () => {
+      if (event.type !== 'm.room.message' || fence === entry.token || isStop(event)) return handleEvent(event, stopped);
+    }).catch(() => {}).finally(() => {
+      if (!--entry.pending) stopFences.delete(roomId);
+      pendingEvents--;
+    });
+  }
+
+  const reply = (res, status, data = {}) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(data));
+  };
+  async function request(req, res) {
+    const url = new URL(req.url, 'http://matrix-appservice');
+    const token = req.headers.authorization ? /^Bearer (\S+)$/i.exec(req.headers.authorization)?.[1] : url.searchParams.get('access_token');
+    if (!token) return reply(res, 401, { errcode: 'M_UNAUTHORIZED', error: 'Missing appservice token' });
+    if (!timingSafeEqual(hash(token), tokenHash)) return reply(res, 403, { errcode: 'M_FORBIDDEN', error: 'Invalid appservice token' });
+    const match = /^(?:\/_matrix\/app\/v1)?\/(transactions|users|rooms)\/([^/]+)$/.exec(url.pathname);
+    if (!match) return reply(res, 404, { errcode: 'M_NOT_FOUND' });
+    let id;
+    try { id = decodeURIComponent(match[2]); }
+    catch { return reply(res, 400, { errcode: 'M_INVALID_PARAM' }); }
+    if (id.length > 512) return reply(res, 400, { errcode: 'M_INVALID_PARAM' });
+    if (req.method === 'GET' && match[1] === 'users') {
+      const known = id === inboxMxid || id === senderMxid || store.all('agent').some(agent => usable(agent) && mxid(agent.matrixUsername) === id);
+      return known ? reply(res, 200) : reply(res, 404, { errcode: 'M_NOT_FOUND' });
+    }
+    if (req.method === 'GET' && match[1] === 'rooms') {
+      const known = state.data.inboxRoomId && id === `#${config.inboxLocalpart}:${serverName}` ||
+        id.startsWith('#relay-dm-') && Object.entries(state.data.agents).some(([agentId, info]) => info.dmRoomId &&
+          id === `#${dmAlias(agentId, info.mxid)}:${serverName}`);
+      return known ? reply(res, 200) : reply(res, 404, { errcode: 'M_NOT_FOUND' });
+    }
+    if (req.method !== 'PUT' || match[1] !== 'transactions') return reply(res, 405, { errcode: 'M_UNRECOGNIZED' });
+    if (transactions.has(id)) { req.resume(); return reply(res, 200); }
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      bytes += chunk.length;
+      if (bytes > 4 * 1024 * 1024) {
+        res.setHeader('Connection', 'close');
+        return reply(res, 413, { errcode: 'M_TOO_LARGE' });
+      }
+      chunks.push(chunk);
+    }
+    let data;
+    try { data = JSON.parse(Buffer.concat(chunks)); } catch { return reply(res, 400, { errcode: 'M_BAD_JSON' }); }
+    if (!Array.isArray(data?.events)) return reply(res, 400, { errcode: 'M_BAD_JSON' });
+    if (transactions.has(id)) return reply(res, 200);
+    const events = data.events.filter(event => text(event?.room_id) && text(event.event_id) &&
+      (event.type === 'm.room.member' || event.sender === ownerMxid && ['m.room.message', 'm.reaction'].includes(event.type)));
+    if (closed || pendingEvents + events.length > 2048 || pendingBytes + bytes > 16 * 1024 * 1024) {
+      return reply(res, 503, { errcode: 'M_LIMIT_EXCEEDED' });
+    }
+    transactions.add(id);
+    if (transactions.size > 1000) transactions.delete(transactions.values().next().value);
+    reply(res, 200);
+    if (events.length) {
+      pendingBytes += bytes;
+      void Promise.allSettled(events.map(async event => routeEvent(event))).then(() => { pendingBytes -= bytes; });
+    }
+  }
+
+  const server = createServer((req, res) => {
+    void request(req, res).catch(() => { if (!res.headersSent && !res.destroyed) reply(res, 500, { errcode: 'M_UNKNOWN' }); });
+  });
+  server.requestTimeout = 15000;
+  server.headersTimeout = 10000;
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(config.appservicePort, config.appserviceBind, () => { server.off('error', reject); resolve(); });
+  });
+  const removeStoreListener = store.addEventListener(onStoreEvent);
+  const removeDisconnect = streamHub.onNodeDisconnect(nodeId => {
+    for (const id of agents.keys()) if (current(id)?.nodeId === nodeId) resetRoutes(id);
+  });
+  const removeOutbound = streamHub.onOutbound(({ nodeId, agentId, sessionId, streamEpoch, events }) => {
+    if (closed || pendingBatches >= 256) return;
+    const epoch = routeEpochs.get(agentId);
+    pendingBatches++;
+    return enqueue(outbound, agentId, async () => {
+      const live = () => {
+        if (closed || routeEpochs.get(agentId) !== epoch) return false;
+        const agent = current(agentId);
+        return usable(agent) && agent.nodeId === nodeId;
+      };
+      if (!live()) return;
+      await lifecycle.get(agentId);
+      if (!live()) return;
+      const pair = ensureBridge(current(agentId));
+      if (!pair) return;
+      if (Number.isInteger(streamEpoch)) {
+        const lastStreamEpoch = pair.streamEpochs.get(sessionId);
+        if (lastStreamEpoch !== undefined && streamEpoch !== lastStreamEpoch) pair.adapter.resetVolatileRoutes(sessionId);
+        pair.streamEpochs.set(sessionId, streamEpoch);
+      }
+      for (const event of events) {
+        if (closed || routeEpochs.get(agentId) !== epoch) break;
+        try {
+          if (event.type === ROUTE_ACTIVATED) {
+            const { chatId, roomId, threadRoot } = event.data;
+            const chat = dispatchedChats.get(chatId);
+            if (chat?.agentId !== agentId || chat.roomId !== roomId || chat.thread !== threadRoot) continue;
+            dispatchedChats.delete(chatId);
+            await pair.adapter.onEvent({ ...event, routeMetadata: chat.generation });
+          } else {
+            if (event.type === ROUTE_CANCELLED && dispatchedChats.get(event.data.chatId)?.agentId === agentId) dispatchedChats.delete(event.data.chatId);
+            await pair.adapter.onEvent(event);
+          }
+        } catch { /* Never log homeserver bodies or V2 frames. */ }
+      }
+    }).finally(() => { pendingBatches--; });
+  });
+  const startup = store.all('agent').filter(usable).map(agent => agent.id);
+  const ready = (async () => {
+    await ensureInbox();
+    for (const id of startup) if (!closed) await reconcile(id);
+  })();
+  const retryTimer = setInterval(() => {
+    if (retryInbox && !inboxPending) void ensureInbox();
+    for (const id of retryAgents) if (!lifecycle.has(id)) { void reconcile(id); break; }
+  }, 5000).unref();
+  const address = server.address();
+  const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  return { address, url: `http://${host}:${address.port}`, ready, close: () => closing ??= (async () => {
+    closed = true;
+    removeStoreListener();
+    removeDisconnect();
+    removeOutbound();
+    clearInterval(retryTimer);
+    controller.abort();
+    for (const id of agents.keys()) dispose(id);
+    dispatchedChats.clear();
+    await Promise.allSettled([new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }), ready, inboxPending,
+      ...rooms.values(), ...outbound.values(), ...lifecycle.values()]);
+  })() };
+}

@@ -8,7 +8,7 @@ node configuration or re-enrolment.
 
 ## Human controls
 
-Install the native server/TUI plugins with `native inbox install` as documented
+Install the native server/TUI plugins with `plugin install` as documented
 in [the CLI guide](native-cli.md). The local TUI holds the owner-context path.
 The server and model get only exact-session worker credentials.
 
@@ -21,12 +21,14 @@ sessions. If attachment has no enrolment to select, it reports that prerequisite
 without creating an unused chat. Dismissing confirmation leaves the empty chat
 open but does not attach it, including through a delayed automatic-attachment event.
 
-- `/relay-enrol` asks for a durable agent name, displays the workspace and standing
+- `/enrol` asks for a durable agent name, displays the workspace and standing
   grant, then enrols and attaches the current root chat after keyboard confirmation.
-  Repeat calls reuse the same workspace/name enrolment.
-- `/relay-attach` selects an existing enrolment in this canonical workspace,
+  New enrolments offer optional Matrix remote access. Repeat calls reuse the same workspace/name enrolment.
+- `/attach` selects an existing enrolment in this canonical workspace,
   previews its current receiver and confirms replacement. Multiple roles require
-  selection. Repeating attachment in the current chat is a no-op.
+  selection. If the backend advertises Matrix support, an explicit attachment
+  offers to enable remote access for an agent that has not opted in. Automatic
+  attachment never shows this prompt.
 - Confirmed operations are stored in the local TUI outbox before publication.
   Retry slots are scoped to the node configuration and canonical workspace, not
   shared between unrelated terminals. Legacy saved intent moves to its scoped
@@ -77,7 +79,7 @@ explicit launch repeat-safe. `--json` prepares the session without opening a TUI
 or installing a node service. A replaced launch receipt never reclaims its chat.
 
 The launcher does not override model, permissions or plugins. Independently
-opened chats use `/relay-attach`. They are warned when they are not the designated
+opened chats use `/attach`. They are warned when they are not the designated
 receiver. Never select a replacement using newest-session order, display name,
 folder discovery or an idle observation.
 
@@ -116,7 +118,7 @@ does not infer permission to move the agent's enrolled workspace from that event
 The old binding fails its exact-directory check until the move is explicitly
 confirmed. Re-enrolling must not create another agent for that same moved chat.
 
-In the moved chat, `/relay-attach` or `/relay-enrol` recognises its existing
+In the moved chat, `/attach` or `/enrol` recognises its existing
 enrolment and offers **Move existing Relay enrolment**. The preview shows the old
 and new workspaces and retains the agent and chat. It uses the chat's current
 native location, not the TUI's original launch directory. Forks are not eligible.

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { startBackend } from '../src/backend-service.mjs';
 import { nativeBackendClient } from '../src/backend-client.mjs';
@@ -23,7 +26,17 @@ async function fixture(t) {
 
 test('native enrolment writes private scoped config and retries without changing native policy or duplicating records', async t => {
   const f = await fixture(t);
-  const result = await enrolInteractive(f.input, f.dependencies);
+  let checked = false;
+  const api = (method, path, body, ...rest) => {
+    if (body?.action === 'agent.enrol') {
+      checked = true;
+      assert.equal(Object.hasOwn(body.payload, 'remote'), false);
+      assert.equal(Object.hasOwn(body.payload, 'matrixUsername'), false);
+    }
+    return f.api(method, path, body, ...rest);
+  };
+  const result = await enrolInteractive({ ...f.input, api }, f.dependencies);
+  assert.equal(checked, true);
   assert.equal(result.state, 'enrolled'); assert.equal(result.nativeServiceRestarted, false); assert.equal(result.permissionsChanged, false);
   const before = readFileSync(f.input.configFile, 'utf8');
   const config = JSON.parse(before);
@@ -50,6 +63,58 @@ test('native enrolment checks explicit reservation and exact identity before bac
   await assert.rejects(enrolInteractive(f.input, f.dependencies), { code: 'native_identity_mismatch' });
   assert.equal((await f.api('GET', '/v1/nodes')).items.length, 0);
   await assert.rejects(enrolInteractive(f.input, { ...f.dependencies, discover: async () => ({ url: 'https://remote.invalid', auth: { type: 'basic', username: 'opencode', password: 'secret' } }) }), { code: 'invalid_binding' });
+});
+
+test('native enrolment records Matrix opt-in and exposes current backend settings via enrolments', async t => {
+  const f = await fixture(t);
+  const input = { ...f.input, remote: true, matrixUsername: 'test.agent' };
+  const { agentId, nodeId } = await enrolInteractive(input, f.dependencies);
+  const journal = new NodeJournal(join(f.root, 'node.sqlite'), { nodeId, instanceId: f.backend.store.instance });
+  try {
+    const local = new NativeReceivers(journal).get(`enrolment:${agentId}`);
+    assert.equal(local.remote, true);
+    assert.equal(local.matrixUsername, 'test.agent');
+  } finally { journal.close(); }
+  const [initial] = await listEnrolments(f.input);
+  assert.equal(initial.remote, true);
+  assert.equal(initial.matrixUsername, 'test.agent');
+  assert.equal(initial.matrixAvailable, false);
+
+  const contextFile = join(f.root, 'operator.json');
+  writeFileSync(contextFile, JSON.stringify({ url: f.backend.origin, token: f.token }), { mode: 0o600 });
+  const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
+  const run = async (...args) => JSON.parse((await promisify(execFile)(process.execPath,
+    [cli, 'native', 'agent', 'remote', ...args, '--context', contextFile])).stdout);
+  const disabled = await run('disable', agentId, '--key', 'disable-fixture');
+  assert.equal(disabled.remote, false);
+  assert.equal(disabled.matrixUsername, 'test.agent');
+  const mockFeature = async (method, path, payload) => {
+    const result = await f.api(method, path, payload);
+    return path === '/v1/info' ? { ...result, features: { ...result.features, matrixGateway: true } } : result;
+  };
+  const [current] = await listEnrolments({ ...f.input, api: mockFeature });
+  assert.equal(current.remote, false);
+  assert.equal(current.matrixAvailable, true);
+  const enabled = await run('enable', initial.name, '--username', 'new.slug');
+  assert.equal(enabled.id, agentId);
+  assert.equal(enabled.remote, true);
+  assert.equal(enabled.matrixUsername, 'new.slug');
+  // A repeat enrolment must not replay the original opt-in after an explicit change.
+  await enrolInteractive(input, f.dependencies);
+  assert.equal((await listEnrolments(f.input))[0].matrixUsername, 'new.slug');
+});
+
+test('a Matrix username refusal leaves the same name available for local-only enrolment', async t => {
+  const f = await fixture(t);
+  const first = await enrolInteractive({ ...f.input, name: 'First', remote: true, matrixUsername: 'taken' }, f.dependencies);
+  f.session.id = 'ses_new'; f.session.time.created++;
+  const second = { ...f.input, name: 'Second', sessionId: f.session.id };
+  await assert.rejects(enrolInteractive({ ...second, remote: true, matrixUsername: 'taken' }, f.dependencies), { code: 'matrix_username_taken' });
+  assert.deepEqual((await listEnrolments(f.input)).map(e => e.id), [first.agentId]);
+  const retry = await enrolInteractive(second, f.dependencies);
+  const enrolments = await listEnrolments(f.input);
+  assert.equal(enrolments.length, 2);
+  assert.equal(enrolments.find(e => e.id === retry.agentId).remote, false);
 });
 
 async function deleteAgent(api, id) {

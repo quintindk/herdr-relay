@@ -69,6 +69,11 @@ export function humanInput(message) {
     !message.metadata?.synthetic && !message.metadata?.notification && !message.metadata?.source;
 }
 
+export function humanSource(message) {
+  if (!humanInput(message)) throw new Error('Current human-source message required');
+  return { id: message.id, text: message.text, createdAt: message.time.created };
+}
+
 export function agentReference(value) {
   return typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 256 && !/[\x00-\x1f]/.test(value) ? value : null;
 }

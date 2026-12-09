@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { assertNotRunResultNotice } from '../run-result-notice.mjs';
 import { interactiveCliSource } from '../cli-bridge.mjs';
-import { humanSource } from '../human-proposals.mjs';
+import { humanSource } from '../native-input.mjs';
 import { humanInput } from '../native-input.mjs';
 import server from '../server.mjs';
 

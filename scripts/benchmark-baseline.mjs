@@ -778,7 +778,8 @@ async function run(options) {
         const store = stores.get(name);
         return [store, async update => update(store)];
       } },
-      ui: { toast: { show() {} }, dialog: { prompt: async () => enrolName, select: async () => attachAgent, confirm: async () => true } },
+      ui: { toast: { show() {} }, dialog: { prompt: async () => enrolName, select: async () => attachAgent,
+        confirm: async ({ title }) => title !== 'Enable Matrix remote access?' } },
     };
     const stopTui = registerEnrolmentCommands(tui, {
       selectedSession: () => selection, record: entry => records.push(entry), interval: () => ({}), clear: () => {}, observeSelection: () => () => {},
@@ -793,7 +794,7 @@ async function run(options) {
     const cliAgents = [];
     const slash = async kind => {
       records = [];
-      await commands.get(`relay-${kind}`).run();
+      await commands.get(kind).run();
       const attached = records.find(entry => entry.type === 'receiver_attached');
       assert.ok(attached, `Slash command did not attach: ${records.map(entry => entry.reason ?? entry.type).join(', ')}`);
       assert.ok(records.some(entry => entry.type === 'workspace_name_synced'));

@@ -77,5 +77,5 @@ export function attachmentView(status, sessionId) {
   return { title: 'Relay', label, identity: [name, node].filter(Boolean).join(' · '),
     icon: status.state === 'attached' ? '●' : status.state === 'unavailable' ? '!' : status.state === 'pending' ? '◷' : '○',
     tone: status.state === 'attached' ? 'success' : status.state === 'unavailable' ? 'error' : status.state === 'pending' ? 'warning' : 'info',
-    detail: status.state === 'attached' ? `${status.obligations ?? 0} outstanding` : status.state === 'not_attached' ? 'Use /relay-attach' : '' };
+    detail: status.state === 'attached' ? `${status.obligations ?? 0} outstanding` : status.state === 'not_attached' ? 'Use /attach' : '' };
 }

@@ -5,7 +5,7 @@ import { attachmentRequest } from './attachment-transport.mjs';
 import { validateAttachmentSize, validateSha256 } from './task-attachments.mjs';
 import { httpSpanName, injectHeaders, normaliseBackendRoute, withHttpClientSpan } from './telemetry.mjs';
 
-export function nativeBackendClient({ url, token, ingressKey, cloudflareAccess, trustedHttpProxyOrigin, fetch: request = fetch }) {
+function backendConnection({ url, token, ingressKey, cloudflareAccess, trustedHttpProxyOrigin }) {
   const origin = new URL(url);
   requireValue(origin.pathname === '/' && !origin.search && !origin.hash, 'invalid_backend', 'Backend URL must be an origin');
   if (trustedHttpProxyOrigin !== undefined) {
@@ -21,19 +21,36 @@ export function nativeBackendClient({ url, token, ingressKey, cloudflareAccess, 
   requireValue(typeof token === 'string' && token.length > 0 && (!cloudflareAccess ||
     typeof cloudflareAccess.clientId === 'string' && cloudflareAccess.clientId &&
     typeof cloudflareAccess.clientSecret === 'string' && cloudflareAccess.clientSecret), 'invalid_credentials', 'Explicit actor and optional complete Access credentials required');
-  const client = async (method, path, body, { signal } = {}) => {
+  const headers = { Authorization: `Bearer ${token}`, ...(ingressKey ? { 'X-API-Key': ingressKey } : {}),
+    ...(cloudflareAccess ? { 'CF-Access-Client-Id': cloudflareAccess.clientId, 'CF-Access-Client-Secret': cloudflareAccess.clientSecret } : {}) };
+  const resolvePath = path => {
     requireValue(typeof path === 'string' && path.startsWith('/v1/') && !path.includes('\\'), 'invalid_request', 'Native backend route required');
     const target = new URL(path, origin);
     requireValue(target.origin === origin.origin && target.pathname.startsWith('/v1/') && !target.hash,
       'invalid_request', 'Native backend route must remain inside the configured origin');
+    return target;
+  };
+  return { origin, headers, resolvePath };
+}
+
+export function buildBackendStreamRequest(connection, nodeId, signal) {
+  const { headers, resolvePath } = backendConnection(connection);
+  return [resolvePath(`/v1/nodes/${encodeURIComponent(nodeId)}/stream`), {
+    method: 'GET', redirect: 'error', signal, headers: injectHeaders({ ...headers, Accept: 'text/event-stream' }),
+  }];
+}
+
+export function nativeBackendClient({ url, token, ingressKey, cloudflareAccess, trustedHttpProxyOrigin, fetch: request = fetch }) {
+  const { origin, headers, resolvePath } = backendConnection({ url, token, ingressKey, cloudflareAccess, trustedHttpProxyOrigin });
+  const client = async (method, path, body, { signal } = {}) => {
+    const target = resolvePath(path);
     const route = normaliseBackendRoute(method, target.pathname);
     const commandAction = method === 'POST' && route === '/v1/commands' && typeof body?.action === 'string' ? body.action : undefined;
     return withHttpClientSpan(httpSpanName(method, route, 'client'),
       { target: 'backend', method, route, commandAction }, async observation => {
         const timeout = AbortSignal.timeout(10000);
         const response = await request(target, { method, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-          headers: injectHeaders({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(ingressKey ? { 'X-API-Key': ingressKey } : {}),
-            ...(cloudflareAccess ? { 'CF-Access-Client-Id': cloudflareAccess.clientId, 'CF-Access-Client-Secret': cloudflareAccess.clientSecret } : {}) }),
+           headers: injectHeaders({ ...headers, 'Content-Type': 'application/json' }),
           body: body === undefined ? undefined : JSON.stringify(body) });
         if (observation) {
           observation.status = response.status;
@@ -60,12 +77,11 @@ export function nativeBackendClient({ url, token, ingressKey, cloudflareAccess, 
         return result;
       });
   };
-  const binaryRequest = (method, path, headers, options) => withHttpClientSpan(method === 'PUT' ? 'attachment.upload_blob' : 'attachment.download_blob',
+  const binaryRequest = (method, path, contentHeaders, options) => withHttpClientSpan(method === 'PUT' ? 'attachment.upload_blob' : 'attachment.download_blob',
     { target: 'backend', method, route: normaliseBackendRoute(method, path), streamDownload: method === 'GET' }, observation =>
       attachmentRequest(origin.protocol === 'https:' ? httpsRequest : httpRequest, {
         protocol: origin.protocol, hostname: origin.hostname.replace(/^\[|\]$/g, ''), port: origin.port, agent: false, method, path,
-        headers: injectHeaders({ Authorization: `Bearer ${token}`, ...(ingressKey ? { 'X-API-Key': ingressKey } : {}),
-          ...(cloudflareAccess ? { 'CF-Access-Client-Id': cloudflareAccess.clientId, 'CF-Access-Client-Secret': cloudflareAccess.clientSecret } : {}), ...headers }),
+         headers: injectHeaders({ ...headers, ...contentHeaders }),
       }, { ...options, observation }));
   client.uploadBlob = async (sha256, readable, { size, signal, timeoutMs = 120000 } = {}) => {
     validateSha256(sha256);

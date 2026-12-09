@@ -10,7 +10,7 @@ function fixture(t) {
     sessionDirectory: '/workspace', outbox: { pending: null, sessionCreation: null }, legacyOutbox: { pending: null, sessionCreation: null },
     enrolments: [{ id: 'wright', name: 'Wright', directory: '/workspace', autoAttach: true,
       installedSchedules: 2, obligations: [], receiver: { state: 'active', conversationId: 'ses_old', generation: 1 } }] };
-  f.confirm = async () => true;
+  f.confirm = async ({ title }) => title !== 'Enable Matrix remote access?';
   f.stores = new Map([['enrolment-outbox', f.legacyOutbox], [enrolmentOutboxName('/private/node.json', '/workspace'), f.outbox]]);
   f.renames = [];
   f.renameWorkspace = async (_ctx, receipt, options) => { assert.equal(options.current(), true); f.renames.push(receipt); return { state: 'renamed' }; };
@@ -20,6 +20,7 @@ function fixture(t) {
     if (args[1] === 'relocate' && !args.includes('--apply')) return { state: 'relocation_preview', previewHash: 'a'.repeat(64) };
     if (args[0] === 'node') return { state: 'installed' };
     if (f.failure) throw Error('lost child-process reply');
+    if (args[1] === 'remote') { f.enrolments[0].remote = true; return f.enrolments[0]; }
     const sessionId = args[args.indexOf('--session') + 1];
     if (args[1] === 'relocate') f.enrolments[0].directory = args[args.indexOf('--directory') + 1];
     f.enrolments[0].receiver = { state: 'active', conversationId: sessionId, generation: 2 };
@@ -60,11 +61,43 @@ function fixture(t) {
   return f;
 }
 
+for (const answer of [true, false, undefined]) test(`enrol preserves the explicit Matrix choice (${answer})`, async t => {
+  const f = fixture(t);
+  f.enrolments[0].name = 'Different agent';
+  const confirmations = [];
+  f.confirm = async options => {
+    confirmations.push(options.title);
+    if (options.title !== 'Enable Matrix remote access?') return true;
+    assert.match(options.message, /@wright on Matrix.*Wright remotely/);
+    assert.equal(f.outbox.pending, null);
+    return answer;
+  };
+  await f.run('enrol');
+  assert.deepEqual(confirmations, ['Enrol and attach Relay agent', 'Enable Matrix remote access?']);
+  assert.equal(f.calls.find(args => args[1] === 'enrol').includes('--remote'), answer === true);
+});
+
+for (const { matrixAvailable, remote, confirmRemote, expected } of [
+  { matrixAvailable: true, remote: false, confirmRemote: true, expected: true },
+  { matrixAvailable: true, remote: false, confirmRemote: false, expected: false },
+  { matrixAvailable: true, remote: true, confirmRemote: true, expected: false },
+  { matrixAvailable: false, confirmRemote: true, expected: false },
+]) test(`attach Matrix offer: ${JSON.stringify({ matrixAvailable, remote, confirmRemote })}`, async t => {
+  const f = fixture(t), titles = [];
+  Object.assign(f.enrolments[0], { matrixAvailable, remote });
+  f.confirm = async ({ title }) => { titles.push(title); return title.startsWith('Enable Matrix') ? confirmRemote : true; };
+  await f.run('attach');
+  assert.deepEqual(titles, ['Replace receiving conversation', ...(matrixAvailable && !remote ? ['Enable Matrix remote access for Wright?'] : [])]);
+  const remoteCall = f.calls.find(args => args[1] === 'remote');
+  assert.deepEqual(remoteCall, expected ? ['agent', 'remote', 'enable', 'wright', '--context', '/private/owner.json'] : undefined);
+  assert.ok(f.records.some(event => event.type === 'receiver_attached'));
+});
+
 test('human-only attach command confirms exact receiver, persists immutable intent and starts only its Relay node', async t => {
   const f = fixture(t);
   let preview;
   f.confirm = async options => { preview = options.message; return true; };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.match(preview, /ses_current/); assert.match(preview, /ses_old/);
   const call = f.calls.find(args => args[1] === 'attach');
   assert.ok(call.includes('--generation')); assert.equal(call[call.indexOf('--generation') + 1], '1');
@@ -74,7 +107,7 @@ test('human-only attach command confirms exact receiver, persists immutable inte
   assert.equal(f.renames[0].agentName, 'Wright'); assert.equal(f.renames[0].sessionId, 'ses_current');
 });
 
-for (const command of ['relay-enrol', 'relay-attach']) test(`${command} offers an explicit move for its own chat instead of duplicating an enrolment`, async t => {
+for (const command of ['enrol', 'attach']) test(`${command} offers an explicit move for its own chat instead of duplicating an enrolment`, async t => {
   const f = fixture(t); f.sessionDirectory = '/new-workspace';
   f.enrolments[0].receiver.conversationId = f.session;
   let confirmation;
@@ -93,7 +126,7 @@ test('declined relocation and another same-chat workspace move during confirmati
   for (const change of ['decline', 'move']) {
     const f = fixture(t); f.sessionDirectory = '/new-workspace'; f.enrolments[0].receiver.conversationId = f.session;
     f.confirm = async () => { if (change === 'move') f.sessionDirectory = '/third-workspace'; return change !== 'decline'; };
-    await f.run('relay-attach');
+    await f.run('attach');
     assert.equal(f.calls.some(args => args[1] === 'relocate' && args.includes('--apply')), false);
     assert.equal(f.outbox.pending, null);
   }
@@ -101,13 +134,13 @@ test('declined relocation and another same-chat workspace move during confirmati
 
 test('same-name enrolments in another workspace are not selected by a new enrol command', async t => {
   const f = fixture(t); f.enrolments[0].directory = '/another-workspace';
-  await f.run('relay-enrol');
+  await f.run('enrol');
   assert.ok(f.calls.some(args => args[1] === 'enrol')); assert.equal(f.calls.some(args => args[1] === 'attach'), false);
 });
 
 test('workspace rename failure never replays or rolls back a confirmed attachment', async t => {
   const f = fixture(t); f.renameWorkspace = async () => { throw Error('Herdr unavailable'); };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.outbox.pending, null); assert.equal(f.records.at(-1).type, 'receiver_attached');
   assert.match(f.toasts.at(-1).message, /workspace name is unconfirmed/);
   assert.equal(f.calls.filter(args => args[1] === 'attach').length, 1);
@@ -117,7 +150,7 @@ test('enrolment synchronises the new durable agent name after its attachment is 
   const f = fixture(t), run = f.runCli;
   f.enrolments[0].name = 'Existing role';
   f.runCli = async args => { if (args[1] === 'enrol') f.enrolments[0].name = 'Wright'; return run(args); };
-  await f.run('relay-enrol');
+  await f.run('enrol');
   assert.ok(f.calls.some(args => args[1] === 'enrol' && args.includes('--name')));
   assert.equal(f.renames[0].agentName, 'Wright');
   assert.equal(f.outbox.pending, null);
@@ -126,7 +159,7 @@ test('enrolment synchronises the new durable agent name after its attachment is 
 test('a chat switch while confirmed attachment is publishing never renames the newly selected workspace', async t => {
   const f = fixture(t), run = f.runCli;
   f.runCli = async args => { const result = await run(args); if (args[1] === 'attach') { f.session = 'ses_elsewhere'; f.track(f.session); } return result; };
-  await f.run('relay-attach'); assert.deepEqual(f.renames, []);
+  await f.run('attach'); assert.deepEqual(f.renames, []);
   assert.equal(f.outbox.pending, null); assert.equal(f.records.at(-1).type, 'receiver_attached');
 });
 
@@ -140,7 +173,7 @@ for (const invalidation of ['decline', 'switch', 'roundtrip', 'reconnect', 'relo
     if (invalidation === 'dispose') f.stop();
     return invalidation !== 'decline';
   };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.calls.filter(args => args[1] === 'attach').length, 0);
   assert.equal(f.outbox.pending, null);
 });
@@ -148,11 +181,11 @@ for (const invalidation of ['decline', 'switch', 'roundtrip', 'reconnect', 'relo
 test('confirmed lost reply is reconciled with its original key and original chat after a session change', async t => {
   const f = fixture(t);
   f.failure = true;
-  await f.run('relay-attach');
+  await f.run('attach');
   const pending = structuredClone(f.outbox.pending);
   assert.ok(pending);
   f.failure = false; f.session = 'ses_another';
-  await f.run('relay-attach');
+  await f.run('attach');
   const calls = f.calls.filter(args => args[1] === 'attach');
   assert.deepEqual(calls[0], calls[1]);
   assert.equal(calls[1][calls[1].indexOf('--session') + 1], 'ses_current');
@@ -168,12 +201,12 @@ test('a deleted agent clears the confirmed attachment and a fresh enrolment does
     if (args[1] === 'enrol') f.enrolments = [{ id: 'wright', name: 'Wright', directory: '/workspace', installedSchedules: 0, obligations: [] }];
     return run(args);
   };
-  await f.run('relay-enrol');
+  await f.run('enrol');
   assert.equal(f.outbox.pending, null);
   assert.deepEqual(f.toasts.at(-1), { message: deleted.message, variant: 'error', sessionID: f.session });
   assert.equal(f.calls.at(-1)[1], 'enrolments');
-  await f.run('relay-enrol');
-  assert.deepEqual(confirmations, ['Replace receiving conversation', 'Enrol and attach Relay agent']);
+  await f.run('enrol');
+  assert.deepEqual(confirmations, ['Replace receiving conversation', 'Enrol and attach Relay agent', 'Enable Matrix remote access?']);
   assert.deepEqual(f.calls.filter(args => ['attach', 'enrol'].includes(args[1])).map(args => args[1]), ['attach', 'enrol']);
   assert.equal(f.outbox.pending, null);
   assert.equal(f.toasts.at(-1).variant, 'success');
@@ -191,7 +224,7 @@ for (const status of [410, 503, 409]) test(`agent_deleted with HTTP ${status} ${
     assert.ok(f.outbox.pending);
     throw Object.assign(Error('Cannot attach'), { code: 'agent_deleted', status });
   };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.outbox.pending === null, status === 410);
   assert.match(f.toasts.at(-1).message, status === 410 ? /Cannot attach/ : /needs reconciliation/);
 });
@@ -204,7 +237,7 @@ for (const [code, terminal] of [['enrolment_scope_mismatch', true], ['workspace_
       if (args[1] === 'attach') throw Object.assign(Error(code), { code });
       return run(args);
     };
-    await f.run('relay-attach');
+    await f.run('attach');
     assert.equal(f.outbox.pending === null, terminal);
   });
 }
@@ -234,6 +267,9 @@ test('broadcast creation does not attach until this TUI selects it, and disposal
 
 test('new-chat continuity survives Home and native creation arriving after route selection', async t => {
   const f = fixture(t);
+  let confirmations = 0;
+  f.enrolments[0].matrixAvailable = true;
+  f.confirm = async () => { confirmations++; return true; };
   f.session = 'ses_old'; await setImmediate();
   f.session = null; f.track(null);
   f.session = 'ses_new'; f.track('ses_new');
@@ -242,6 +278,8 @@ test('new-chat continuity survives Home and native creation arriving after route
   f.tick();
   for (let i = 0; i < 10 && !f.records.some(e => e.type === 'receiver_attached'); i++) await setImmediate();
   assert.equal(f.calls.filter(args => args[1] === 'attach').length, 1);
+  assert.equal(confirmations, 0);
+  assert.equal(f.calls.some(args => args[1] === 'remote'), false);
 });
 
 test('a definitively refused attachment clears only its TUI retry slot so a fresh human claim can be made', async t => {
@@ -251,12 +289,12 @@ test('a definitively refused attachment clears only its TUI retry slot so a fres
     if (args[1] === 'attach') throw Object.assign(Error('Backend definitively refused claim'), { code: 'attachment_refused' });
     return original(args);
   };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.outbox.pending, null);
   assert.equal(f.records.at(-1).type, 'attachment_refused');
 });
 
-for (const command of ['relay-enrol', 'relay-attach']) test(`${command} creates and opens an empty root session from Home before explicit confirmation`, async t => {
+for (const command of ['enrol', 'attach']) test(`${command} creates and opens an empty root session from Home before explicit confirmation`, async t => {
   const f = fixture(t);
   f.session = null;
   let confirmedSession;
@@ -277,9 +315,9 @@ for (const command of ['relay-enrol', 'relay-attach']) test(`${command} creates 
 test('Home attach without an enrolment reports the prerequisite without creating an unused chat', async t => {
   const f = fixture(t);
   f.session = null; f.enrolments = [];
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.creates.length, 0);
-  assert.match(f.toasts.at(-1).message, /relay-enrol/);
+  assert.match(f.toasts.at(-1).message, /enrol/);
 });
 
 test('a lost Home session-create reply reuses its saved native ID and original model instead of creating another chat', async t => {
@@ -287,12 +325,12 @@ test('a lost Home session-create reply reuses its saved native ID and original m
   f.session = null;
   const create = f.createSession;
   f.createSession = async input => { await create(input); throw Error('Lost session reply'); };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.creates.length, 1);
   const original = structuredClone(f.outbox.sessionCreation);
   assert.ok(original);
   f.model = { providerID: 'other', modelID: 'changed' };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.creates.length, 1);
   assert.equal(f.navigations.at(-1).sessionID, original.id);
   assert.equal(f.outbox.sessionCreation, null);
@@ -304,11 +342,11 @@ test('retrying an undelivered Home create unwraps reactive storage and retains i
   f.session = null;
   const create = f.createSession;
   f.createSession = async () => { throw Error('Create was not delivered'); };
-  await f.run('relay-attach');
+  await f.run('attach');
   const id = f.outbox.sessionCreation.id;
   f.outbox.sessionCreation = new Proxy(f.outbox.sessionCreation, {});
   f.createSession = create;
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.creates.length, 1);
   assert.equal(f.creates[0].id, id);
   assert.equal(f.records.at(-1).type, 'receiver_attached');
@@ -318,7 +356,7 @@ test('a dismissed Home attachment cannot be bypassed by its delayed session-crea
   const f = fixture(t);
   f.session = 'ses_old'; await setImmediate();
   f.session = null; f.track(null); f.confirm = async () => false;
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.creates.length, 1);
   f.events.get('session.created')({ created: Date.now(), data: { sessionID: f.session, location: { directory: '/workspace' } } });
   f.tick(); await setImmediate();
@@ -337,7 +375,7 @@ for (const change of ['switch', 'reconnect', 'reload', 'dispose']) test(`Home se
     if (change === 'dispose') f.stop();
     return session;
   };
-  await f.run('relay-enrol');
+  await f.run('enrol');
   assert.equal(f.navigations.length, 0);
   assert.equal(f.calls.filter(args => ['attach', 'enrol'].includes(args[1])).length, 0);
   assert.ok(f.outbox.sessionCreation);
@@ -345,10 +383,10 @@ for (const change of ['switch', 'reconnect', 'reload', 'dispose']) test(`Home se
 
 test('Home reconciles an already confirmed attachment without creating a new chat', async t => {
   const f = fixture(t);
-  f.failure = true; await f.run('relay-attach');
+  f.failure = true; await f.run('attach');
   const pending = structuredClone(f.outbox.pending);
   f.session = null; f.failure = false;
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(f.creates.length, 0);
   assert.deepEqual(f.calls.filter(args => args[1] === 'attach').at(-1), pending.args);
   assert.equal(f.outbox.pending, null);
@@ -361,7 +399,7 @@ test('a legacy retry in another workspace does not intercept or modify the curre
   f.legacyOutbox.pending = structuredClone(original);
   let confirmation;
   f.confirm = async options => { confirmation = options; return true; };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(confirmation.title, 'Replace receiving conversation');
   assert.deepEqual(f.legacyOutbox.pending, original); assert.equal(f.outbox.pending, null);
   assert.equal(f.calls.filter(args => args[1] === 'attach').length, 1);
@@ -369,13 +407,13 @@ test('a legacy retry in another workspace does not intercept or modify the curre
 });
 
 test('legacy reconciliation migrates only its own workspace and previews the original receiving chat', async t => {
-  const f = fixture(t); f.failure = true; await f.run('relay-attach');
+  const f = fixture(t); f.failure = true; await f.run('attach');
   const pending = structuredClone(f.outbox.pending);
   f.legacyOutbox.pending = structuredClone(pending); f.outbox.pending = null;
   f.failure = false; f.session = 'ses_another';
   let preview;
   f.confirm = async options => { preview = options; return true; };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.equal(preview.title, 'Reconcile confirmed Relay attachment');
   assert.match(preview.message, /Workspace: \/workspace/); assert.match(preview.message, /Original receiving chat: ses_current/);
   assert.deepEqual(f.calls.filter(args => args[1] === 'attach').at(-1), pending.args);
@@ -388,10 +426,10 @@ test('a saved node-readiness failure remains in its workspace while another work
     if (args[0] === 'node' && f.sessionDirectory === '/workspace') throw Object.assign(Error('Saved, but node not ready'), { code: 'node_not_ready' });
     return run(args);
   };
-  await f.run('relay-attach'); const pending = structuredClone(f.outbox.pending);
+  await f.run('attach'); const pending = structuredClone(f.outbox.pending);
   assert.ok(pending);
   f.sessionDirectory = '/other-workspace'; f.enrolments[0].directory = '/other-workspace';
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.deepEqual(f.outbox.pending, pending);
   assert.equal(f.stores.get(enrolmentOutboxName('/private/node.json', '/other-workspace')).pending, null);
   assert.equal(f.calls.filter(args => args[1] === 'attach').at(-1).includes('/other-workspace'), true);
@@ -405,12 +443,12 @@ test('a refused publication cannot clear a different confirmed operation in the 
     if (args[1] === 'attach') { f.outbox.pending = structuredClone(other); throw Object.assign(Error('Definitive refusal'), { code: 'attachment_refused' }); }
     return original(args);
   };
-  await f.run('relay-attach'); assert.deepEqual(f.outbox.pending, other);
+  await f.run('attach'); assert.deepEqual(f.outbox.pending, other);
 });
 
 test('a competing confirmed operation cannot be overwritten after this TUI confirmation', async t => {
   const f = fixture(t), other = { key: 'other', args: ['saved-other'] };
   f.confirm = async () => { f.outbox.pending = structuredClone(other); return true; };
-  await f.run('relay-attach');
+  await f.run('attach');
   assert.deepEqual(f.outbox.pending, other); assert.equal(f.calls.filter(args => args[1] === 'attach').length, 0);
 });

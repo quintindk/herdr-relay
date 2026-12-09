@@ -173,7 +173,8 @@ test('open-work helpers select indexed obligations, native reservations exclude 
   for (const [id, targetAgentId] of [['one', 'agent'], ['two', 'agent'], ['three', 'other']]) {
     prepare('INSERT INTO schedules VALUES (?,?)').run(id, JSON.stringify({ id, definition: { targetAgentId } }));
   }
-  const results = await listEnrolments({ configFile, api: async () => ({ instanceId: identity.instanceId }) });
+  const results = await listEnrolments({ configFile, api: async (_method, path) => path === '/v1/info' ? { instanceId: identity.instanceId }
+    : { items: [{ id: 'agent' }, { id: 'other' }] } });
   assert.deepEqual(results.map(e => [e.id, e.installedSchedules, ids(e.obligations)]), [['agent', 2, ['review']], ['other', 1, []]]);
   assert.equal(prepare('PRAGMA user_version').get().user_version, 1);
 });

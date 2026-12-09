@@ -58,7 +58,7 @@ function evidenceFixture(t) {
       retryIdempotent: true, conflictRefused: true, allCandidateAuditsVerified: true, candidateAuditChecks: 6,
       legacyProductionActivationAllowed: false, syntheticFutureRelease: true, userServicesTouched: false, credentialsCopied: false },
     installedTuiVerifications: versions.map(runtime => ({ runtime, passed: true, productionPackageTuiLoaded: true,
-      sidebarMounted: true, statusClockMounted: true, homeStatusClockMounted: true, scopedStatusReceived: true, runtimeCommandAndNotification: true, pluginLoadErrors: 0 })),
+      sidebarMounted: true, statusClockMounted: true, homeStatusClockMounted: true, scopedStatusReceived: true, enrolmentCommandsRegistered: true, pluginLoadErrors: 0 })),
     installedCliBridgeVerifications: versions.map(runtime => ({ runtime, passed: true, realModelToolTurn: true,
       pluginInvokedActualCli: true, humanTaskCreated: true, existingPeerExecutionRequested: true, activeParentRequired: false })),
     installedAgentGrantVerifications: versions.map(runtime => ({ runtime, passed: true, grantIssuedByCoordinatorWithoutOwner: true,
