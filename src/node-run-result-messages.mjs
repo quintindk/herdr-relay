@@ -58,6 +58,7 @@ export class NodeRunResultMessages {
         if (!snapshot.idle || snapshot.inbox?.length) { await waiting('native_busy'); continue; }
         journal.assertReceiver(binding);
         const invocation = record.invocation ?? { messageId: `msg_${digest(id)}`, runResultNotice: report.occurrenceId, priorMessageIds: snapshot.messages.map(message => message.id),
+          ...(snapshot.passiveShellIds?.length ? { priorShellIds: snapshot.passiveShellIds } : {}),
           ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: new Date().toISOString(), prompt:
             `Relay run result for ${report.scheduleId} (${report.outcome}):\n` +
             JSON.stringify({ scheduleId: report.scheduleId, occurrenceId: report.occurrenceId, outcome: report.outcome,
