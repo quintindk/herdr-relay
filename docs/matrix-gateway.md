@@ -50,6 +50,8 @@ The OpenCode TUI has two Relay commands: `/enrol` creates a durable agent and `/
 
 In 1:1 DMs, replies, tool results and approvals stream into the main timeline by default. If you prompt the agent in a Matrix thread, it replies there. Set `"threadPerSession": true` in `matrix.json` to use one dedicated thread per OpenCode session for `heddle` instead.
 
+Assistant replies use `m.text` and render Markdown as `org.matrix.custom.html` where needed, with a plain Markdown fallback. Tool calls and results stay concise, single-line `m.notice` cards.
+
 ```sh
 herdr-relay native agent remote enable AGENT [--username SLUG]
 herdr-relay native agent remote disable AGENT
@@ -59,6 +61,6 @@ Use an exact agent ID or a unique active name. For CLI enrolment, use `native ag
 
 ## Inbox, shared rooms and approvals
 
-- **`#inbox`:** `relay_owner_message` posts an alert. An owner-addressed blocking `relay_work_ask`, or a question escalated via `relay_agent_forward`, posts a question. Reply in its Matrix thread to answer the durable Relay question. Send `/mute` for subsequent alerts to use silent `m.notice`, or `/unmute` to restore `m.text`.
+- **`#inbox`:** Alerts and questions also render Markdown as Matrix HTML. `relay_owner_message` posts an alert. An owner-addressed blocking `relay_work_ask`, or a question escalated via `relay_agent_forward`, posts a question. Reply in its Matrix thread to answer the durable Relay question. Send `/mute` for subsequent alerts to use silent `m.notice`, or `/unmute` to restore `m.text`.
 - **Shared rooms:** Invite at least two opted-in agents from the owner account and they auto-join. A plain owner message wakes only `@smithers` if present. `@mention` a room agent to wake it explicitly. The gateway fetches up to 20 recent room messages for context. Agent replies can mention other room agents for up to four agent-to-agent hops per owner turn. At the cap, a notice asks the owner to mention an agent to continue. `/stop` discards queued work and prevents further hops in the room. It does not abort a prompt already submitted to OpenCode.
 - **Approvals:** React to a `dev.heddle.agent.v1` approval card with ✅ to allow once, ❌ to deny, or ♾️ to always allow. The gateway forwards the decision to OpenCode and edits the original card in place.

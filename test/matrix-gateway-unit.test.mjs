@@ -312,8 +312,12 @@ test('remote enrol, enable, rename, disconnect, stop and deletion keep DM routin
   f.transport.delivered = true;
   await f.txn([f.message(lisaRoom, 'Delivered')]);
   await until(() => f.actions.some(action => action.body === 'Delivered'));
-  f.turn('lisa', 'Final private output');
+  f.turn('lisa', '**Final private output**');
   const output = await until(() => f.flag('Final private output', lisaRoom));
+  assert.equal(output.content.msgtype, 'm.text');
+  assert.equal(output.content.format, 'org.matrix.custom.html');
+  assert.equal(output.content.formatted_body, '<p><strong>Final private output</strong></p>');
+  assert.equal(output.content[CONTENT_KEY].kind, 'message.delta');
   assert.equal(output.content[CONTENT_KEY].agent.name, 'Lisa Simpson');
   assert.ok(!('m.relates_to' in output.content));
   assert.equal(new MatrixState(f.stateFile).getThreadRoot('lisa', 'ses_lisa'), undefined);
@@ -342,8 +346,25 @@ test('inbox alerts, mute and question replies work across gateway restart', asyn
   assert.equal((await until(() => f.flag('Normal notification', room))).content.msgtype, 'm.text');
   await f.txn([f.message(room, '/mute')]);
   assert.equal((await until(() => f.flag('[inbox muted]', room))).content.msgtype, 'm.notice');
-  notify('notice2', 'Muted notification');
-  assert.equal((await until(() => f.flag('Muted notification', room))).content.msgtype, 'm.notice');
+  notify('notice2', '**Muted notification**');
+  const mutedAlert = await until(() => f.flag('Muted notification', room));
+  assert.equal(mutedAlert.content.msgtype, 'm.notice');
+  assert.equal(mutedAlert.content.format, 'org.matrix.custom.html');
+  assert.match(mutedAlert.content.formatted_body, /<strong>Muted notification<\/strong>/);
+  for (const [id, prefix, payload, clipped] of [
+    ['rich-oversize', 'Excess HTML', '&🚀'.repeat(5000), false],
+    ['plain-oversize', 'Excess JSON escapes', '\u0001\u0001🚀'.repeat(3900), true],
+  ]) {
+    const body = `# ${prefix}\n${payload}`;
+    notify(id, body);
+    const { content } = await until(() => f.flag(prefix, room));
+    assert.equal(content.msgtype, 'm.notice');
+    assert.ok(!('format' in content) && !('formatted_body' in content));
+    assert.ok(Buffer.byteLength(JSON.stringify(content), 'utf8') <= 56_000);
+    assert.ok(content.body.isWellFormed());
+    if (clipped) assert.ok(content.body.endsWith('…'));
+    else assert.ok(content.body.endsWith(body));
+  }
   const task = f.command('task.create', { id: 'task', title: 'Fixture task' });
   const execution = f.command('execution.request', { id: 'execution', taskId: task.id, taskRevision: task.revision, targetAgentId: agent.id, instructions: 'Work' });
   const admitted = f.command('execution.admit', { id: execution.id, expectedRevision: execution.revision, bindingId: 'binding', runId: 'run' }, node);

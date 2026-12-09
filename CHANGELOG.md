@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.2 — 9 December 2026
+
+- Render Matrix replies, commentary, notices and `#inbox` alerts as safe HTML
+  when they contain Markdown formatting. Retain plain-text fallback.
+- Send assistant replies as `m.text` for full contrast and mobile direct-message
+  notifications in Element and Element X. Keep tool calls and results as short
+  single-line notices with their structured event data intact.
+- Run tests and package verification in parallel on pull requests and `main`.
+  Avoid duplicate branch and tag runs while retaining three-host package
+  verification and release provenance checks.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.0.1 — 9 December 2026
 
 - Stop completed OpenCode `!` shell output from blocking Relay in idle chats
