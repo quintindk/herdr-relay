@@ -111,6 +111,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     dispose(agent.id);
     const sender = info.mxid;
     const bridge = new MatrixAgentBridge({ agentId: agent.id, agentName: agent.name, defaultRoomId: info.dmRoomId,
+      emitUsage: config.emitUsage, emitTurnStop: config.emitTurnStop, threadPerSession: config.threadPerSession,
       transport: {
         send: async (roomId, thread, body, frame) => (await client.sendMessage(sender, roomId, buildMessageContent(thread, body, frame))).event_id,
         edit: (roomId, eventId, body, frame) => client.sendMessage(sender, roomId, buildEditContent(eventId, body, frame)),

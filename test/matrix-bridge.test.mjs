@@ -210,15 +210,12 @@ test('structured notices are clipped in both wire envelopes without mutating the
 test('V2 multi-step turn resolves edits without seq gaps, including a tool result received mid-send', async t => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
-  const { bridge, adapter, emit, frames, roots, completed } = harness(t, {}, { send: async event => {
+  const { bridge, emit, frames, roots, completed } = harness(t, {}, { send: async event => {
     if (event.kind === 'tool.call' && event.tool.name === 'edit') {
       entered.resolve();
       await release.promise;
     }
   } });
-  await emit('session.created', { title: 'Original' });
-  await adapter.onEvent({ type: 'session.renamed', location: { directory: '/other' }, data: { sessionID, title: 'Wrong directory' } });
-  await emit('session.renamed', { title: 'Renamed' });
   await emit('session.step.started', { model: { id: 'model-1' } });
   await emit('session.reasoning.started', { ordinal: 1 });
   await emit('session.reasoning.delta', { ordinal: 1, delta: 'Checking.' });
@@ -260,8 +257,9 @@ test('V2 multi-step turn resolves edits without seq gaps, including a tool resul
   await emit('session.text.delta', { ordinal: 0, delta: 'late duplicate' });
   await emit('session.idle');
 
-  assert.deepEqual(roots.map(r => r.title), ['Renamed']);
+  assert.deepEqual(roots, []);
   const sent = frames.filter(f => f.op === 'send');
+  assert.ok(sent.every(f => f.roomId === dm && !('m.relates_to' in f.content)));
   assert.deepEqual(sent.filter(f => f.event.seq === 1).map(f => f.event.agent), [
     { name: 'opencode', model: 'model-1', version: '0.1.0' }, { name: 'renamed', model: 'model-2', version: '0.1.0' },
   ]);
@@ -270,14 +268,10 @@ test('V2 multi-step turn resolves edits without seq gaps, including a tool resul
   for (const turnId of ['turn-1', 'turn-2']) {
     const events = resolved.filter(e => e.turn_id === turnId);
     assert.deepEqual(events.map(e => e.seq), events.map((_, i) => i + 1));
-    assert.deepEqual(events.slice(-2).map(e => e.kind), ['usage', 'message.stop']);
   }
   assert.deepEqual(resolved.filter(e => e.kind === 'commentary').map(e => e.text), ['Checking.', 'Checked.']);
   assert.deepEqual(resolved.filter(e => e.kind === 'message.delta').map(e => e.text), ['Starting now.\n\nMiddle.\n\nLast.', 'Done.']);
-  assert.deepEqual(resolved.filter(e => e.kind === 'message.stop').map(e => e.final), [false, true]);
-  const costs = resolved.filter(e => e.kind === 'usage').map(e => e.usage.cost_micro_usd);
-  assert.deepEqual(costs, [3146, 1]);
-  assert.ok(costs.every(Number.isInteger));
+  assert.deepEqual(frames.filter(f => ['usage', 'message.stop'].includes(f.event.kind)), []);
   const calls = sent.filter(f => f.event.kind === 'tool.call');
   assert.equal(calls.length, 5);
   const results = frames.filter(f => f.event.kind === 'tool.result');
@@ -308,6 +302,8 @@ test('approval reactions preserve identity, normalise variation selectors, retry
       metadata: { cwd: '/workspace' }, source: { messageID } });
     const request = frames.at(-1);
     assert.equal(request.event.kind, 'approval.request');
+    assert.equal(request.roomId, dm);
+    assert.ok(!('m.relates_to' in request.content));
     assert.deepEqual(request.event.approval, { id, kind: 'shell', command: 'pwd', cwd: '/workspace',
       reactions: { '✅': 'approve', '❌': 'deny', '♾️': 'always' } });
     assert.ok(bridge.hasPendingApproval(request.eventId));
@@ -423,24 +419,57 @@ test('a failed in-flight respond cannot restore an approval for a cleared sessio
   assert.equal(frames.length, 1);
 });
 
-test('DM thread persistence survives restart, coalesces concurrent opens and separates rebound sessions', async t => {
+test('default DM routing honours explicit threads without opening or storing a session thread', async t => {
+  const storeCalls = [];
+  const { bridge, emit, frames, roots, completed } = harness(t, { threadStore: {
+    getThreadRoot: () => { storeCalls.push('get'); return '$stored'; },
+    setThreadRoot: () => { storeCalls.push('set'); },
+  } });
+  await emit('session.text.ended', { ordinal: 0, text: 'Flat reply' });
+  await emit('session.step.ended', { finish: 'stop' });
+  assert.equal(frames[0].roomId, dm);
+  assert.ok(!('m.relates_to' in frames[0].content));
+  assert.equal(completed.at(-1).threadRoot, null);
+
+  const threadRoot = '$human-thread';
+  activate(bridge, dm, threadRoot);
+  await emit('session.step.started', { assistantMessageID: 'threaded' });
+  await emit('session.text.ended', { assistantMessageID: 'threaded', ordinal: 0, text: 'Threaded reply' });
+  await emit('session.step.ended', { assistantMessageID: 'threaded', finish: 'tool-calls' });
+  await emit('session.step.started', { assistantMessageID: 'empty' });
+  await emit('session.step.ended', { assistantMessageID: 'empty', finish: 'stop' });
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].roomId, dm);
+  assert.equal(frames[1].content['m.relates_to'].rel_type, 'm.thread');
+  assert.equal(frames[1].content['m.relates_to'].event_id, threadRoot);
+  assert.equal(completed.at(-1).threadRoot, threadRoot);
+  assert.equal(completed.at(-1).final, true);
+  assert.deepEqual(roots, []);
+  assert.deepEqual(storeCalls, []);
+});
+
+test('opt-in DM thread persistence survives restart, coalesces concurrent opens and separates rebound sessions', async t => {
   const state = new Map();
   const threadStore = {
     getThreadRoot: (...key) => state.get(JSON.stringify(key)) ?? null,
     setThreadRoot: (agentId, roomId, sessionId, root) => state.set(JSON.stringify([agentId, roomId, sessionId]), root),
   };
   const opened = Promise.withResolvers(), release = Promise.withResolvers();
-  const first = harness(t, { threadStore }, { openThread: () => { opened.resolve(); return release.promise; } });
+  const first = harness(t, { threadStore, threadPerSession: true }, { openThread: () => { opened.resolve(); return release.promise; } });
+  await first.emit('session.created', { title: 'Original' });
+  await first.emit('session.renamed', { title: 'Renamed' });
+  await first.adapter.onEvent({ type: 'session.renamed', location: { directory: '/other' }, data: { sessionID, title: 'Wrong directory' } });
   const one = first.emit('session.reasoning.ended', { ordinal: 0, text: 'one' });
   await opened.promise;
   const two = first.emit('session.reasoning.ended', { ordinal: 0, text: 'two', assistantMessageID: 'other' });
   release.resolve();
   await Promise.all([one, two]);
   assert.equal(first.roots.length, 1);
+  assert.equal(first.roots[0].title, 'Renamed');
   const canonical = first.roots[0].root;
   assert.equal(state.get(JSON.stringify(['agent-1', dm, sessionID])), canonical);
   first.bridge.dispose();
-  const restarted = harness(t, { threadStore });
+  const restarted = harness(t, { threadStore, threadPerSession: true });
   activate(restarted.bridge, dm, '$different-thread');
   await restarted.emit('session.reasoning.ended', { ordinal: 0, text: 'still in the same pane' });
   assert.equal(restarted.frames[0].content['m.relates_to'].event_id, canonical);
@@ -513,9 +542,9 @@ test('queued routes are FIFO across executions and cannot move a follow-up step 
     await emit('session.step.ended', { assistantMessageID, finish });
   }
   await step('two', 'Room A final text');
-  assert.ok(frames.every(frame => frame.roomId === group));
-  assert.equal(frames.at(-1).event.kind, 'message.stop');
-  assert.equal(frames.at(-1).event.final, true);
+  assert.deepEqual(frames.map(f => [f.roomId, f.event.kind, f.event.seq]), [
+    [group, 'message.delta', 1], [group, 'message.delta', 1],
+  ]);
   assert.deepEqual(completed.map(({ roomId, finalText, final }) => [roomId, finalText, final]), [
     [group, 'Room A step one', false], [group, 'Room A final text', true],
   ]);
@@ -523,19 +552,19 @@ test('queued routes are FIFO across executions and cannot move a follow-up step 
   await step('three', 'Room B execution');
   await step('four', 'Room C execution');
   await step('five', 'Desktop execution');
-  assert.equal(roots.length, 1);
+  assert.equal(roots.length, 0);
   assert.deepEqual(completed.slice(2).map(({ roomId, threadRoot }) => [roomId, threadRoot]), [
-    ['!room-b:example.org', '$b-thread'], ['!room-c:example.org', null], [dm, roots[0].root],
+    ['!room-b:example.org', '$b-thread'], ['!room-c:example.org', null], [dm, null],
   ]);
 });
 
-test('a second execution claims its queued route while the first final stop is still in flight', async t => {
-  const stopped = Promise.withResolvers();
+test('a second execution claims its queued route while the first final text is still in flight', async t => {
+  const sending = Promise.withResolvers();
   const release = Promise.withResolvers();
   const roomB = '!room-b:example.org';
   const { bridge, frames, completed } = harness(t, {}, { send: async event => {
-    if (event.turn_id === 'turn-1' && event.kind === 'message.stop' && event.final) {
-      stopped.resolve();
+    if (event.turn_id === 'turn-1' && event.kind === 'message.delta') {
+      sending.resolve();
       await release.promise;
     }
   } });
@@ -545,14 +574,14 @@ test('a second execution claims its queued route while the first final stop is s
   bridge.onStepStarted(sessionID, 'a');
   await text('a', 'Room A text');
   const first = bridge.onMessageComplete(sessionID, 'a', { cost: 0.001 });
-  await stopped.promise;
+  await sending.promise;
   try {
     activate(bridge, roomB, '$thread-b');
     bridge.onStepStarted(sessionID, 'b');
     await text('b', 'Room B text');
     await bridge.onMessageComplete(sessionID, 'b');
     assert.deepEqual(frames.filter(f => f.event.turn_id === 'turn-2').map(f => [f.roomId, f.event.kind]), [
-      [roomB, 'message.delta'], [roomB, 'message.stop'],
+      [roomB, 'message.delta'],
     ]);
     assert.deepEqual(completed.map(n => [n.roomId, n.threadRoot, n.finalText]), [[roomB, '$thread-b', 'Room B text']]);
   } finally {
@@ -560,27 +589,26 @@ test('a second execution claims its queued route while the first final stop is s
     await first;
   }
   assert.deepEqual(frames.filter(f => f.event.turn_id === 'turn-1').map(f => [f.roomId, f.event.kind]), [
-    [group, 'message.delta'], [group, 'usage'], [group, 'message.stop'],
+    [group, 'message.delta'],
   ]);
   assert.deepEqual(completed.map(n => [n.roomId, n.threadRoot, n.finalText, n.final]), [
     [roomB, '$thread-b', 'Room B text', true], [group, null, 'Room A text', true],
   ]);
 });
 
-test('empty final group step sends usage and final stop, and reports the preceding step text', async t => {
+test('empty final group step sends no frames and reports the preceding text, thread and route metadata', async t => {
   const { bridge, emit, frames, completed, roots } = harness(t);
-  activate(bridge, group);
+  const threadRoot = '$group-root', routeMetadata = { generation: 1 };
+  bridge.activateRoute(sessionID, { roomId: group, threadRoot, chatId: 'empty-final-step', metadata: routeMetadata });
   await emit('session.text.ended', { ordinal: 0, text: '@peer check this' });
-  await emit('session.step.ended', { finish: 'tool-calls' });
+  await emit('session.step.ended', { finish: 'tool-calls', cost: 0.001 });
   await emit('session.step.started', { assistantMessageID: 'empty' });
   await emit('session.step.ended', { assistantMessageID: 'empty', finish: 'stop', cost: 0.01 });
-  assert.deepEqual(frames.slice(-2).map(f => [f.roomId, f.event.kind, f.event.final]), [
-    [group, 'usage', undefined], [group, 'message.stop', true],
-  ]);
+  assert.deepEqual(frames.map(f => [f.roomId, f.event.kind, f.event.seq]), [[group, 'message.delta', 1]]);
   assert.equal(roots.length, 0);
-  assert.ok(frames.every(f => !('m.relates_to' in f.content)));
-  assert.deepEqual(completed.at(-1), { agentId: 'agent-1', roomId: group, threadRoot: null,
-    sessionId: sessionID, messageId: 'empty', finalText: '@peer check this', final: true });
+  assert.equal(frames[0].content['m.relates_to'].event_id, threadRoot);
+  assert.deepEqual(completed.at(-1), { agentId: 'agent-1', roomId: group, threadRoot,
+    sessionId: sessionID, messageId: 'empty', finalText: '@peer check this', final: true, routeMetadata });
 
   await emit('session.step.started', { assistantMessageID: 'unrelated' });
   await emit('session.step.ended', { assistantMessageID: 'unrelated', finish: 'stop' });
@@ -633,7 +661,7 @@ test('a pre-step terminal event discards only the delivered prompt route', async
         await emit('session.text.ended', { assistantMessageID, ordinal: 0, text });
         await emit('session.step.ended', { assistantMessageID, finish: 'stop' });
         assert.deepEqual(frames.slice(offset).map(frame => [frame.roomId, frame.event.kind]),
-          [[roomId, 'message.delta'], [roomId, 'message.stop']]);
+          [[roomId, 'message.delta']]);
       }
 
       await step('desktop', 'Private desktop turn', dm);
@@ -664,11 +692,11 @@ test('native route activation is scoped to the exact session and an un-emitted c
 });
 
 test('an overflowing cost is omitted instead of emitting an invalid Matrix integer', async t => {
-  const { emit, frames } = harness(t);
+  const { emit, frames } = harness(t, { emitUsage: true });
   await emit('session.text.ended', { ordinal: 0, text: 'Done' });
   await emit('session.step.ended', { finish: 'stop', cost: Number.MAX_VALUE, tokens: { output: 1 } });
-  const usage = frames.find(f => f.event.kind === 'usage');
-  assert.deepEqual(usage.event.usage, { output_tokens: 1 });
+  assert.deepEqual(frames.map(f => [f.event.seq, f.event.kind]), [[1, 'message.delta'], [2, 'usage']]);
+  assert.deepEqual(frames[1].event.usage, { output_tokens: 1 });
 });
 
 test('flush and completion wait for an in-flight text frame, and disposal drops queued work', async t => {
@@ -684,12 +712,12 @@ test('flush and completion wait for an in-flight text frame, and disposal drops 
   release.resolve();
   await Promise.all([flush, stop]);
   assert.deepEqual(frames.map(f => [f.op, f.event.seq, f.event.text]), [
-    ['send', 1, 'First'], ['edit', 1, 'First and last'], ['send', 2, undefined],
+    ['send', 1, 'First'], ['edit', 1, 'First and last'],
   ]);
   await emit('session.text.delta', { assistantMessageID: 'discard', ordinal: 0, delta: 'never sent' });
   bridge.dispose();
   await bridge.flushAll();
-  assert.equal(frames.length, 3);
+  assert.equal(frames.length, 2);
 });
 
 test('buffer threshold accelerates streaming, flush clears timers and failed sends do not consume seq', async t => {
@@ -760,7 +788,8 @@ test('all 14 envelope frames match the upstream heddle conformance fixtures byte
     'd3d7f726079cf39f928c9af52667c7c1df9872b1cf2b014510ca3dd6de1627ea',
     '3035910a80950663b45951a1dbd31d43c928cb3b0ffcf4ac30ca3a233c4e662e',
   ];
-  const { bridge, frames } = harness(t, { newTurnId: () => '01FIXTURETURN001', respond: async () => {} });
+  const { bridge, frames } = harness(t, { newTurnId: () => '01FIXTURETURN001', respond: async () => {},
+    emitUsage: true, emitTurnStop: true, threadPerSession: true });
   const scope = { sessionID: 'ses_fixture', messageID: 'msg_fixture' };
   const part = fields => bridge.onPart({ ...scope, ...fields });
   for (const text of ['The emitter', 'The emitter is live', 'The emitter is live and lossless.']) {

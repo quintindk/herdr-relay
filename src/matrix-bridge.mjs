@@ -27,9 +27,9 @@ export class MatrixAgentBridge {
 
   constructor({ agentId, agentName, defaultRoomId, transport, threadStore, respond,
     editIntervalMs = 1200, bufferChars = 60, commentary = true, newTurnId = newUlid,
-    log = () => {}, onTurnComplete }) {
+    log = () => {}, onTurnComplete, emitUsage = false, emitTurnStop = false, threadPerSession = false }) {
     Object.assign(this, { agentId, agentName, defaultRoomId, transport, threadStore, respond,
-      editIntervalMs, bufferChars, commentary, newTurnId, log, onTurnComplete });
+      editIntervalMs, bufferChars, commentary, newTurnId, log, onTurnComplete, emitUsage, emitTurnStop, threadPerSession });
   }
 
   setAgentName(name) {
@@ -107,7 +107,7 @@ export class MatrixAgentBridge {
   }
 
   async #thread(session, { roomId, threadRoot }) {
-    if (roomId !== this.defaultRoomId) return threadRoot;
+    if (!this.threadPerSession || roomId !== this.defaultRoomId) return threadRoot;
     // The DM uses the canonical pane for this OpenCode session, regardless of
     // whether the wake came from the DM timeline or an existing Matrix thread.
     if (!session.opening && !session.threadRoot) {
@@ -386,13 +386,13 @@ export class MatrixAgentBridge {
     }
     turn.model = modelID ?? turn.model;
     this.#cancelTimer(turn);
-    let stopped;
+    let completed;
     try {
-      stopped = await this.#enqueue(turn, async () => {
+      completed = await this.#enqueue(turn, async () => {
         await this.#flushText(session, turn);
         // An empty step still closes an execution that emitted earlier steps.
         if (!turn.emitted && !hadPriorOutput) return;
-        if (tokens || cost !== undefined) {
+        if (this.emitUsage && (tokens || cost !== undefined)) {
           const micros = Math.round(cost * 1_000_000);
           const usage = { input_tokens: tokens?.input, output_tokens: tokens?.output,
             cost_micro_usd: Number.isSafeInteger(micros) ? micros : undefined };
@@ -401,14 +401,20 @@ export class MatrixAgentBridge {
             cost === undefined ? null : `$${cost.toFixed(4)}`].filter(Boolean).join(' / ');
           await this.#send(session, turn, 'usage', body, { usage });
         }
-        return this.#send(session, turn, 'message.stop', '— end of turn —', { final });
+        if (this.emitTurnStop) await this.#send(session, turn, 'message.stop', '— end of turn —', { final });
+        return { roomId: route.roomId };
       });
     } finally {
       this.#finish(session, messageId);
     }
-    if (stopped && !session.cleared && !route.cancelled) await this.onTurnComplete?.({ agentId: this.agentId, roomId: stopped.roomId,
-      threadRoot: turn.threadRoot, sessionId, messageId, finalText: turn.text || priorText, final,
-      ...(route.metadata === undefined ? {} : { routeMetadata: route.metadata }) });
+    if (completed && !session.cleared && !route.cancelled) {
+      // A silent final step has no frame to record its thread, but still routes hops there.
+      const canonicalDmThread = this.threadPerSession && completed.roomId === this.defaultRoomId;
+      const threadRoot = turn.emitted ? turn.threadRoot : (canonicalDmThread ? session.threadRoot : route.threadRoot);
+      await this.onTurnComplete?.({ agentId: this.agentId, roomId: completed.roomId, threadRoot,
+        sessionId, messageId, finalText: turn.text || priorText, final,
+        ...(route.metadata === undefined ? {} : { routeMetadata: route.metadata }) });
+    }
   }
 
   #flushTurns(entries) {

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.1 — 9 December 2026
+
+- Hide per-step `usage` and `message.stop` messages in Matrix by default. Keep
+  multi-agent `@mention` completion routing, the four-hop cap and gapless
+  `dev.heddle.agent.v1` sequence numbers. Opt in to either message type with
+  `emitUsage` or `emitTurnStop` in `matrix.json`.
+- Stream replies, tool cards and approvals directly into the main 1:1 DM
+  timeline by default. Replies to explicit threads stay in those threads.
+  `/attach` rebinds keep streaming into the same DM with the new `session_id`.
+  Set `threadPerSession: true` in `matrix.json` to restore per-session threads
+  for `heddle` TUI panes.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 0.6.0 — 9 December 2026
 
 - Add a native Matrix Appservice gateway for opted-in agents. The pure Node.js
