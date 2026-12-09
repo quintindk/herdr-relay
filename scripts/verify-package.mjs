@@ -26,7 +26,7 @@ const artifactDirectory = resolve(values.output ?? join(root, 'artifacts'));
 mkdirSync(artifactDirectory, { recursive: true });
 const staging = join(root, 'staging'); mkdirSync(staging);
 const [packed] = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', staging], { encoding: 'utf8' }));
-assert.ok(!packed.files.some(f => /(^|\/)(\.env|owner\.json|node_modules|\.firecrawl|\.git)(\/|$)/.test(f.path)), 'Package contains private or development files');
+assert.ok(!packed.files.some(f => /(^|\/)(\.env|owner\.json|node_modules|\.firecrawl|\.git|\.relay-workspace-owner)(\/|$)/.test(f.path)), 'Package contains private or development files');
 assert.ok(!packed.files.some(f => /^packages\/opencode-relay\/smoke[^/]*\.mjs$/.test(f.path)), 'Checkout-only OpenCode smoke fixtures must not ship');
 assert.ok(!packed.files.some(f => f.path === 'scripts/benchmark-baseline.mjs'), 'Checkout-only benchmark fixtures must not ship');
 assert.ok(!packed.files.some(f => /^packages\/opencode-relay\/(?:human-inbox(?:-notifications)?|human-proposals|operator-tools|decision)\.mjs$/.test(f.path)),
@@ -34,6 +34,9 @@ assert.ok(!packed.files.some(f => /^packages\/opencode-relay\/(?:human-inbox(?:-
 for (const path of ['src/node-interactive.mjs', 'src/interactive-contract.mjs', 'scripts/install-native-backend.mjs',
   'scripts/install-native-node.mjs', 'src/native-admin-cli.mjs', 'src/native-onboarding.mjs',
   'src/agent-messages.mjs', 'src/node-messages.mjs', 'src/native-headless.mjs', 'src/native-agent-relocation.mjs', 'src/skill-install.mjs',
+  'src/web-server.mjs', 'src/web-api.mjs', 'src/web-hosts.mjs', 'src/web-agent-html.mjs', 'src/presence.mjs',
+  'src/web/index.html', 'src/web/styles.css', 'src/web/app.js', 'src/web/agent.css', 'src/web/agent.js', 'src/web/entity-path.js',
+  'src/web/ui-format.js', 'docs/web-console.md',
    'src/agent-name.mjs', 'src/agent-rename-panel.mjs', 'src/inbox-read.mjs', 'src/upgrade-backup.mjs', 'src/owner-messages.mjs',
   'skills/herdr-relay/SKILL.md', 'skills/relay-work/SKILL.md',
   'src/headless-setup-contract.mjs', 'src/node-headless-setup.mjs', 'src/headless-setup-wait.mjs', 'packages/opencode-relay/headless-access.mjs',

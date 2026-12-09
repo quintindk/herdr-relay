@@ -48,7 +48,7 @@ export function applyHeadlessTask(store, actor, scope, p, { probe = false } = {}
   }
   const status = p.operation === 'task.create' ? payload.status : payload.changes?.status;
   requireValue(status === undefined || ['backlog', 'todo', 'blocked', 'done'].includes(status), 'headless_operation_forbidden', 'Task capabilities cannot fabricate execution or cancel work', 403);
-  const result = store.apply(actor, p.operation, payload, { headlessTask: true });
+  const result = store.apply(actor, p.operation, payload, { headlessTask: true, headlessTaskAgentId: scope.agent?.id });
   store.event(p.operation === 'task.create' && result.id !== payload.id ? 'task.reference_reused' : p.operation, result, actor, `headless-task:${scope.execution.id}:${p.key}`);
   const task = p.operation === 'comment.create' ? store.get('task', result.taskId) : result;
   requireValue(task.responsibleUserId === store.owner, 'headless_task_forbidden', 'Human responsibility must remain unchanged');

@@ -61,7 +61,8 @@ export class NativeDecisionJournal {
           receipt.operation?.preparationId === p.preparationId && receipt.requestHash === p.previewHash :
         command.action === 'grant.revoke' ? receipt.state === 'revoked' && receipt.grantKind === p.kind :
         command.action === 'grant.create' ? receipt.state === 'active' && receipt.grantKind === 'interactive' && receipt.scopeHash === digest(p.scope) :
-         command.action === 'execution.request' ? receipt.taskId === p.taskId && receipt.taskRevision === p.taskRevision &&
+        command.action === 'execution.request' ? receipt.taskId === p.taskId && receipt.taskRevision === p.taskRevision &&
+          (receipt.reviewPolicy ?? 'none') === (p.reviewPolicy ?? 'none') &&
           receipt.targetAgentId === p.targetAgentId && receipt.instructions === p.instructions && receipt.state === 'requested' &&
           (receipt.allowDelegation ?? false) === (p.allowDelegation ?? false) && collaborationReceiptMatches(receipt.collaboration, p.collaboration, receipt.createdAt) :
         command.action === 'execution.handback' ? receipt.revision === p.expectedRevision + 1 && receipt.state === 'cancelled' &&

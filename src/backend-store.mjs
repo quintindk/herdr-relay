@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { applyInteractive, canonicalDirectory } from './interactive-contract.mjs';
 import { applyHeadlessSetup, headlessAuthority, headlessRequester } from './headless-setup-contract.mjs';
 import { authoriseOperator } from './node-bootstrap.mjs';
-import { applyMessage } from './agent-messages.mjs';
+import { applyMessage, messageVisibleTo } from './agent-messages.mjs';
 import { headlessTaskCommand, headlessTaskProbe } from './headless-tasks.mjs';
 import { applyGrantAction, nodeGrantPolicy } from './grants.mjs';
 import { nodeEnrolmentUsage } from './interactive-capacity.mjs';
@@ -23,6 +23,7 @@ import { applyOwnerMessage } from './owner-messages.mjs';
 import { applyTaskAttachment, authoriseBlobUpload, FilesystemBlobStore, MemoryBlobStore } from './task-attachments.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
 import { slugifyAgentUsername, validateMatrixUsername } from './matrix-identity.mjs';
+import { presenceFresh } from './presence.mjs';
 
 export const backendProtocol = 'relay/0.2';
 export const taskStatuses = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
@@ -30,6 +31,12 @@ const terminal = value => ['done', 'cancelled'].includes(value.status);
 const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\s\x00-\x1f]/.test(value);
 const same = (a, b) => canonical(a) === canonical(b);
 const forbidden = message => requireValue(false, 'forbidden', message, 403);
+const visibleEvents = (rows, actor) => rows.map(row => JSON.parse(row.data)).filter(event => {
+  if (event.type.startsWith('message.')) return messageVisibleTo(actor, event.data);
+  if (event.type.startsWith('owner_message.')) return !actor || actor.type === 'user' ||
+    actor.type === 'node' && event.data?.sender?.nodeId === actor.id;
+  return true;
+});
 const fields = (input, allowed, required = []) => {
   requireValue(input && typeof input === 'object' && !Array.isArray(input) &&
     Object.keys(input).every(key => allowed.includes(key)) && required.every(key => Object.hasOwn(input, key)),
@@ -42,6 +49,7 @@ const string = (value, name, max = 16000) => requireValue(typeof value === 'stri
 // receipts and events in the same transaction. Never share this file over NFS.
 export class BackendStore {
   #eventListeners = new Set();
+  #presenceListeners = new Set();
 
   constructor(path, { userId = 'owner', blobDirectory, onEvent } = {}) {
     if (onEvent) this.addEventListener(onEvent);
@@ -90,6 +98,20 @@ export class BackendStore {
   addEventListener(listener) {
     this.#eventListeners.add(listener);
     return () => this.#eventListeners.delete(listener);
+  }
+  addPresenceListener(listener) {
+    this.#presenceListeners.add(listener);
+    return () => this.#presenceListeners.delete(listener);
+  }
+  #notifyPresence(kind, entityId, at) {
+    if (!this.#presenceListeners.size) return;
+    const notify = () => {
+      for (const listener of this.#presenceListeners) {
+        try { listener({ kind, entityId, at }); } catch { /* A listener cannot fail a heartbeat. */ }
+      }
+    };
+    if (this.inTransaction) this.afterCommit.push(notify);
+    else notify();
   }
   transaction(fn) {
     if (this.inTransaction) return fn();
@@ -165,11 +187,12 @@ export class BackendStore {
     return Math.max(Number(this.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM changes').get().seq),
       Number(this.db.prepare("SELECT COALESCE(MAX(seq),0) AS seq FROM sqlite_sequence WHERE name='changes'").get()?.seq ?? 0));
   }
-  snapshot() {
+  snapshot(actor) {
     return withSpanSync('store.snapshot', {}, () => {
       return this.transaction(() => ({ instanceId: this.instance, protocol: backendProtocol,
         collections: Object.fromEntries(['task', 'task_attachment', 'comment', 'execution', 'question', 'agent', 'node', 'schedule', 'occurrence', 'notification', 'artifact']
-          .concat(['provision_grant', 'provision_request', 'headless_grant', 'headless_setup', 'task_reference_grant', 'review_grant', 'grant_request', 'grant_decision', 'message']).map(kind => [kind, this.durableEntities(kind)])),
+          .concat(['provision_grant', 'provision_request', 'headless_grant', 'headless_setup', 'task_reference_grant', 'review_grant', 'grant_request', 'grant_decision', 'message'])
+          .map(kind => [kind, this.durableEntities(kind).filter(entity => kind !== 'message' || messageVisibleTo(actor, entity))])),
         // Snapshot event IDs are revision-based. Keep their records byte-stable.
         presence: { nodes: Object.fromEntries([...this.nodePresence, ...this.pendingNodePresence]),
           agents: Object.fromEntries([...new Map([...this.agentPresence, ...this.pendingAgentPresence])].filter(([, seen]) => seen !== null)) },
@@ -335,7 +358,7 @@ export class BackendStore {
     const row = this.db.prepare('SELECT 1 FROM receipts WHERE actor=? AND key=?').get(`${actor.type}:${actor.id}`, key);
     return { state: row ? 'recorded' : 'absent' };
   }
-  mutate(actor, key, action, payload, fn) {
+  mutate(actor, key, action, payload, fn, { emitEvent = true, conflictCode = 'operation_conflict' } = {}) {
     const checkKey = ['task.attach', 'task.detach'].includes(action) ? validKey : validId;
     requireValue(checkKey(key), 'invalid_key', 'Bounded idempotency key required');
     return this.transaction(() => {
@@ -343,7 +366,7 @@ export class BackendStore {
       const hash = digest({ action, payload });
       const previous = this.db.prepare('SELECT hash,data FROM receipts WHERE actor=? AND key=?').get(identity, key);
       if (previous) {
-        requireValue(previous.hash === hash, 'operation_conflict', 'Idempotency key payload changed', 409);
+        requireValue(previous.hash === hash, conflictCode, 'Idempotency key payload changed', 409);
         const receipt = JSON.parse(previous.data);
         // Enrich historical task receipts without changing their hashes, fields or audit history.
         const claim = action === 'task.create' && !receipt.reference && this.db.prepare('SELECT reference FROM task_reference_claims WHERE task_id=?').get(receipt.id);
@@ -361,7 +384,7 @@ export class BackendStore {
         action === 'agent.age_out' ? 'agent_lifecycle.age_out' :
         ['task.attach', 'task.detach'].includes(action) ? `task_attachment.${action.slice('task.'.length)}` :
         reusedSource ? 'task.reference_reused' : action;
-      this.event(eventType, value, actor, key);
+      if (emitEvent) this.event(eventType, value, actor, key);
       this.db.prepare('INSERT INTO receipts VALUES (?,?,?,?)').run(identity, key, hash, JSON.stringify(value));
       return value;
     });
@@ -393,10 +416,12 @@ export class BackendStore {
       if (p.machine.platform !== undefined) string(p.machine.platform, 'machine.platform', 64);
     }
     const node = this.get('node', p.id), seen = now();
-    const result = p.machine !== undefined && !same(p.machine, node.machine ?? null)
+    const machineChanged = p.machine !== undefined && !same(p.machine, node.machine ?? null);
+    const result = machineChanged
       ? this.transaction(() => this.changed('node', node, { lastSeenAt: seen, machine: structuredClone(p.machine) }))
       : { ...node, lastSeenAt: seen };
     (this.pendingNodePresence ?? this.nodePresence).set(node.id, seen);
+    if (machineChanged || !presenceFresh(node.lastSeenAt, Date.parse(seen))) this.#notifyPresence('node', node.id, seen);
     return result;
   }
   advertise(actor, p) {
@@ -431,6 +456,7 @@ export class BackendStore {
       ...(p.inHerdr !== undefined ? { inHerdr: p.inHerdr } : {}),
     })) : { ...agent, lastSeenAt: seen };
     (this.pendingAgentPresence ?? this.agentPresence).set(agent.id, seen);
+    if (durableChanged || !presenceFresh(agent.lastSeenAt, Date.parse(seen))) this.#notifyPresence('agent', agent.id, seen);
     return result;
   }
   apply(actor, action, p, authority = {}) {
@@ -470,7 +496,7 @@ export class BackendStore {
       if (!taskId) return;
       const task = this.get('task', taskId);
       if (terminal(task)) return task;
-      const updated = changed('task', task, { status });
+      const updated = changed('task', task, { status, ...(task.blocked && status !== 'blocked' ? { blocked: null } : {}) });
       this.event('task.execution_disposition', updated, actor, causation);
       return updated;
     };
@@ -950,13 +976,20 @@ export class BackendStore {
     }
     if (action === 'task.update') {
       fields(p, ['id', 'expectedRevision', 'changes', 'comment'], ['id', 'expectedRevision', 'changes']);
-      fields(p.changes, ['title', 'description', 'status', 'priority', 'parentId', 'dependencies', 'labels']);
+      fields(p.changes, ['title', 'description', 'status', 'priority', 'parentId', 'dependencies', 'labels', 'blocked']);
       const task = this.get('task', p.id); this.revision(task, p.expectedRevision);
+      const execution = actor.type !== 'user' && !authority.headlessTask && this.all('execution').find(e => e.taskId === task.id && e.targetNodeId === actor.id &&
+        e.state === 'accepted' && !e.cancellationRequested);
       if (actor.type !== 'user' && !authority.headlessTask) {
-        requireValue(this.all('execution').some(e => e.taskId === task.id && e.targetNodeId === actor.id && e.state === 'accepted' && !e.cancellationRequested),
-          'forbidden', 'Node needs an accepted execution for task mutation', 403);
+        requireValue(execution, 'forbidden', 'Node needs an accepted execution for task mutation', 403);
       }
       const next = { ...task, ...p.changes };
+      if (p.changes.blocked !== undefined) {
+        requireValue(next.status === 'blocked', 'invalid_request', 'Blocker details require blocked status');
+        fields(p.changes.blocked, ['owner', 'action'], []);
+        if (p.changes.blocked.owner !== undefined) string(p.changes.blocked.owner, 'blocked.owner', 256);
+        if (p.changes.blocked.action !== undefined) string(p.changes.blocked.action, 'blocked.action', 2000);
+      }
       this.validateTask(next);
       if (next.status === 'done') {
         requireValue(next.dependencies.every(id => this.get('task', id).status === 'done') &&
@@ -970,7 +1003,7 @@ export class BackendStore {
         requireValue(!latest || latest.state === 'completed' && (latest.reviewPolicy === 'none' || latest.review?.decision === 'accept'),
           'acceptance_required', 'Latest submitted result must complete its recorded review policy', 409);
       }
-      const updated = changed('task', task, p.changes);
+      const updated = changed('task', task, { ...p.changes, ...(task.blocked && next.status !== 'blocked' ? { blocked: null } : {}) });
       if (updated.status === 'cancelled' && task.status !== 'cancelled') {
         for (const execution of this.all('execution').filter(e => e.taskId === task.id &&
           !['completed', 'cancelled', 'failed', 'rejected'].includes(e.state))) {
@@ -982,16 +1015,18 @@ export class BackendStore {
       if (p.comment !== undefined) {
         string(p.comment, 'comment', 16000);
         const comment = created('comment', { id: `comment_${randomUUID()}`, taskId: task.id, body: p.comment,
-          author: { type: actor.type, id: actor.id } });
+          author: { type: actor.type, id: actor.id, ...(execution ? { agentId: execution.targetAgentId } : {}) } });
         this.event('comment.create', comment, actor, task.id);
       }
       return updated;
     }
     if (action === 'comment.create') {
       fields(p, ['id', 'taskId', 'body'], ['id', 'taskId', 'body']); this.get('task', p.taskId); string(p.body, 'body');
-      if (actor.type !== 'user' && !authority.headlessTask) requireValue(this.all('execution').some(e => e.taskId === p.taskId && e.targetNodeId === actor.id &&
-        e.state === 'accepted' && !e.cancellationRequested), 'forbidden', 'Comments require current in-scope execution', 403);
-      return created('comment', { ...p, author: { type: actor.type, id: actor.id } });
+      const execution = actor.type !== 'user' && !authority.headlessTask && this.all('execution').find(e => e.taskId === p.taskId && e.targetNodeId === actor.id &&
+        e.state === 'accepted' && !e.cancellationRequested);
+      if (actor.type !== 'user' && !authority.headlessTask) requireValue(execution, 'forbidden', 'Comments require current in-scope execution', 403);
+      const agentId = authority.headlessTaskAgentId ?? (execution ? execution.targetAgentId : null);
+      return created('comment', { ...p, author: { type: actor.type, id: actor.id, ...(agentId ? { agentId } : {}) } });
     }
     if (action === 'reference.attach') {
       if (!authority.headlessTask) this.ownerOnly(actor);
@@ -1480,11 +1515,11 @@ export class BackendStore {
     return `reference_${digest([reference.namespace, reference.externalId])}`;
   }
 
-  activity({ from, to, taskId, cursor, limit = 100 }) {
-    return withSpanSync('store.activity', {}, () => this.#readActivity({ from, to, taskId, cursor, limit }));
+  activity({ from, to, taskId, cursor, limit = 100, actor }) {
+    return withSpanSync('store.activity', {}, () => this.#readActivity({ from, to, taskId, cursor, limit, actor }));
   }
 
-  #readActivity({ from, to, taskId, cursor, limit }) {
+  #readActivity({ from, to, taskId, cursor, limit, actor }) {
     requireValue(typeof from === 'string' && typeof to === 'string' && Number.isFinite(Date.parse(from)) &&
       Date.parse(from) < Date.parse(to) && Number.isInteger(limit) && limit > 0 && limit <= 500,
     'invalid_query', 'Explicit from/to interval and bounded limit required');
@@ -1502,10 +1537,10 @@ export class BackendStore {
       .all(after, new Date(from).toISOString(), new Date(to).toISOString(), ...(taskId ? [taskId, taskId] : []), limit + 1);
     const items = rows.slice(0, limit);
     const nextCursor = rows.length > limit ? Buffer.from(JSON.stringify({ instance: this.instance, scope, after: items.at(-1).seq })).toString('base64url') : null;
-    return { items: items.map(row => JSON.parse(row.data)), nextCursor, complete: !nextCursor, fetchedAt: now(), interval: '[from,to)' };
+    return { items: visibleEvents(items, actor), nextCursor, complete: !nextCursor, fetchedAt: now(), interval: '[from,to)' };
   }
 
-  events({ cursor, limit = 100 } = {}) {
+  events({ cursor, limit = 100, actor } = {}) {
     return withSpanSync('store.events', {}, () => {
       requireValue(Number.isSafeInteger(limit) && limit >= 1 && limit <= 500, 'invalid_request', 'Limit must be 1..500');
       let after = 0;
@@ -1519,7 +1554,8 @@ export class BackendStore {
       }
       const rows = this.db.prepare('SELECT seq,data FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(after, limit + 1);
       const page = rows.slice(0, limit);
-      return { items: page.map(row => JSON.parse(row.data)), cursor: Buffer.from(JSON.stringify({ instance: this.instance,
+      // Advance over the original page even if every event is private.
+      return { items: visibleEvents(page, actor), cursor: Buffer.from(JSON.stringify({ instance: this.instance,
         after: page.at(-1)?.seq ?? after })).toString('base64url'), hasMore: rows.length > limit,
       fetchedAt: now(), retention: 'all_events_since_backend_creation' };
     });

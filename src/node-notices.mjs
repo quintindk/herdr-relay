@@ -12,6 +12,7 @@ export async function tickAgentNotices(journal, api, resolveBinding, { observati
     (notice.state === 'pending' ? pending : active).push(notice);
   }
   // Release existing reservations before admitting queued notices, regardless of insertion order.
+  let firstFailure;
   for (const initial of [...active, ...pending]) {
     try {
     let notice = initial;
@@ -76,13 +77,20 @@ export async function tickAgentNotices(journal, api, resolveBinding, { observati
     else if (observation.state === 'observed') save({ observation, state: 'observing', error: null });
     else save({ observation });
     } catch (error) {
-      if (!['native_identity_mismatch', 'receiver_replaced', snapshotIncomplete].includes(error.code)) throw error;
       const { id } = initial;
-      const notice = JSON.parse(journal.db.prepare('SELECT data FROM notices WHERE id=?').get(id).data);
-      const state = error.code === snapshotIncomplete && notice.invocation ? 'conflict' : notice.state;
-      if (error.code === snapshotIncomplete && !notice.invocation) deferSnapshot(journal, `notice:${id}`, Date.now());
+      const known = ['native_identity_mismatch', 'receiver_replaced', snapshotIncomplete].includes(error?.code);
+      // Retain the latest durable invocation. A transient error must neither
+      // reset delivery nor prevent a different binding from making progress.
+      if (!known) firstFailure ??= error;
+      const row = journal.db.prepare('SELECT data FROM notices WHERE id=?').get(id);
+      if (!row) continue;
+      const notice = JSON.parse(row.data);
+      const state = error?.code === snapshotIncomplete && notice.invocation ? 'conflict' : notice.state;
+      if (error?.code === snapshotIncomplete && !notice.invocation) deferSnapshot(journal, `notice:${id}`, Date.now());
       journal.db.prepare('UPDATE notices SET state=?,data=? WHERE id=?').run(state, JSON.stringify({ ...notice, state,
-        recovery: { state: 'blocked', reason: error.code ?? 'native_or_backend_unavailable' } }), id);
+        recovery: { state: 'blocked', reason: known ? error.code : 'native_or_backend_unavailable' } }), id);
     }
   }
+  // Keep the caller's existing failure signal, but only after all notices ran.
+  if (firstFailure) throw firstFailure;
 }

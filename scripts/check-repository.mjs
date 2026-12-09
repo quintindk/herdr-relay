@@ -10,7 +10,7 @@ const walk = directory => existsSync(directory) ? readdirSync(directory, { withF
   return entry.isDirectory() ? walk(path) : entry.isFile() ? [path] : [];
 }) : [];
 const modules = ['src', 'scripts', 'packages/opencode-relay'].flatMap(name => walk(join(root, name)))
-  .filter(path => /\.(mjs|tsx)$/.test(path) && !path.includes('/test/'));
+  .filter(path => (/\.(mjs|tsx)$/.test(path) || path.startsWith(join(root, 'src/web/')) && path.endsWith('.js')) && !path.includes('/test/'));
 const failures = [];
 for (const path of modules) {
   const source = readFileSync(path, 'utf8');

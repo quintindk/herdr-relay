@@ -8,6 +8,29 @@ const text = (value, max) => requireValue(typeof value === 'string' && value.tri
 // Agent messages carry information, never execution, delegation or human authority.
 export function applyMessage(store, actor, action, p, { created, changed }) {
   if (action === 'message.send') {
+    if (actor.type === 'user') {
+      store.rootOwnerOnly(actor);
+      fields(p, ['id', 'recipientAgentId', 'kind', 'subject', 'body', 'replyPolicy', 'replyToMessageId'],
+        ['id', 'recipientAgentId', 'body']);
+      requireValue(typeof p.recipientAgentId === 'string' && p.recipientAgentId.length > 0 && p.recipientAgentId.length <= 256,
+        'invalid_recipient', 'An exact receiving agent ID is required');
+      const recipient = store.get('agent', p.recipientAgentId);
+      requireValue(recipient.ownerId === store.owner && !recipient.deletedAt && recipient.standingGrant &&
+        recipient.mode === 'interactive' && recipient.bindingId,
+      'invalid_recipient', 'Direct owner messages require an enrolled interactive agent');
+      const { kind = 'message', replyPolicy = 'none' } = p;
+      requireValue(['message', 'status'].includes(kind), 'invalid_request', 'Use message or status');
+      text(p.body, 16000);
+      if (p.subject !== undefined) text(p.subject, 256);
+      requireValue(['none', 'once'].includes(replyPolicy), 'invalid_request', 'Reply policy must be none or once');
+      requireValue(p.replyToMessageId === undefined, 'message_reply_not_authorised', 'Start a direct owner message instead of replying through a peer thread', 403);
+      requireValue(store.all('message').filter(m => m.recipient.agentId === recipient.id && ['queued', 'delivering', 'uncertain'].includes(m.state)).length < 100,
+        'message_queue_full', 'Recipient already has 100 outstanding messages', 409);
+      return created('message', { id: p.id, kind, subject: p.subject ?? '', body: p.body,
+        sender: { type: 'owner', userId: actor.id, name: 'Owner', agentId: null, nodeId: null },
+        recipient: { agentId: recipient.id, nodeId: recipient.nodeId, name: recipient.name }, state: 'queued', authority: 'context_only',
+        replyPolicy });
+    }
     fields(p, ['id', 'senderAgentId', 'sourceConversationId', 'sourceBindingRevision', 'recipientAgentId', 'kind', 'subject', 'body', 'replyPolicy', 'replyToMessageId'],
       ['id', 'senderAgentId', 'sourceConversationId', 'recipientAgentId', 'body']);
     const sender = store.get('agent', p.senderAgentId), recipient = store.get('agent', p.recipientAgentId);
@@ -69,10 +92,13 @@ export function applyMessage(store, actor, action, p, { created, changed }) {
 
 export function messageParticipant(store, actor, message) {
   if (actor.type === 'user') store.ownerOnly(actor);
-  else requireValue(actor.type === 'node' && [message.sender.nodeId, message.recipient.nodeId].includes(actor.id),
+  else requireValue(actor.type === 'node' && messageVisibleTo(actor, message),
     'forbidden', 'Only message participants may inspect it', 403);
   return message;
 }
+
+export const messageVisibleTo = (actor, message) => actor?.type !== 'node' ||
+  [message?.sender?.nodeId, message?.recipient?.nodeId].includes(actor.id);
 
 export function queryMessages(store, actor, { agentId, direction = 'inbox', limit = 100, cursor } = {}) {
   requireValue(typeof agentId === 'string' && agentId && ['inbox', 'sent'].includes(direction) &&

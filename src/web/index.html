@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Herdr Relay Web Console</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="monogram" aria-hidden="true">⤳</span> RELAY <span id="connection" class="pill" role="status">● CONNECTING</span></div>
+    <nav id="views" aria-label="Console views"></nav>
+    <div class="tools">
+      <input type="search" id="search" aria-label="Search tasks, agents and inbox" placeholder="/ Search tasks, agents, inbox…" autocomplete="off">
+      <button type="button" id="new-task">+ Task</button>
+      <a class="button accent" href="/agent">Agent UI</a>
+      <span id="user" class="pill" hidden></span>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="rail" aria-label="Fleet and attention">
+      <section><h2>Fleet <span id="fleet-count" class="side-count"></span></h2><div id="fleet"></div></section>
+      <section><h2>Needs attention <span id="attention-count" class="side-count"></span></h2><div id="attention"></div></section>
+    </aside>
+    <main class="centre" aria-label="Current view">
+      <div id="filters" class="filters"></div>
+      <div id="feedback" role="status" hidden></div>
+      <div id="rows"></div>
+    </main>
+    <aside id="inspector" class="inspector" tabindex="-1" aria-label="Inspector"><p class="empty">Loading Relay…</p></aside>
+  </div>
+  <footer><span><kbd>j/k</kbd> move <kbd>Enter</kbd> inspect <kbd>Space</kbd> fold <kbd>a</kbd> assign <kbd>s</kbd> status <kbd>m</kbd> mark read <kbd>h</kbd> show done <kbd>/</kbd> search <kbd>r</kbd> refresh <kbd>1–5</kbd> views</span><span id="host-version"></span></footer>
+  <noscript>This view needs JavaScript. <a href="/agent">Open the server-rendered Agent Console</a>.</noscript>
+</body>
+</html>
