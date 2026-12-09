@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { APPROVAL_REACTIONS, SCHEMA_VERSION, mimeFor, previewOf, truncate } from './matrix-protocol.mjs';
+import { APPROVAL_REACTIONS, SCHEMA_VERSION, clipText, mimeFor, previewOf, truncate } from './matrix-protocol.mjs';
 
 const BASE32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const COMPLETED_ID_LIMIT = 64;
 const PENDING_ROUTE_LIMIT = 32;
+const oneLine = text => String(text).replace(/[\s\u0085]+/g, ' ').trim();
 
 function newUlid() {
   let time = Date.now();
@@ -260,7 +261,8 @@ export class MatrixAgentBridge {
     }
     if (slot.done) return;
     const preview = title ?? previewOf(args);
-    const body = `🔧 ${name}${preview ? `: "${preview}"` : ''}`;
+    const visiblePreview = preview ? clipText(oneLine(preview), 120, '…') : '';
+    const body = `🔧 ${oneLine(name)}${visiblePreview ? `: "${visiblePreview}"` : ''}`;
     const info = { name, index: slot.index, args, preview };
     if (!slot.frame) {
       slot.frame = await this.#send(session, turn, 'tool.call', body, { tool: { ...info, status: 'running' } });

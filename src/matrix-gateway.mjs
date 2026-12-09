@@ -5,7 +5,7 @@ import { MatrixState } from './matrix-state.mjs';
 import { loadMatrixConfig } from './matrix-config.mjs';
 import { MatrixAgentBridge } from './matrix-bridge.mjs';
 import { MatrixV2Adapter } from './matrix-v2-adapter.mjs';
-import { buildEditContent, buildMessageContent } from './matrix-protocol.mjs';
+import { buildEditContent, buildInboxContent, buildMessageContent } from './matrix-protocol.mjs';
 import { ROUTE_ACTIVATED, ROUTE_CANCELLED } from './node-stream.mjs';
 
 const capMessage = '[turn cap reached — @mention an agent to continue]';
@@ -79,6 +79,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   const send = (sender, roomId, body, { thread, notice = false, txnId } = {}) => client.sendMessage(sender, roomId, {
     msgtype: notice ? 'm.notice' : 'm.text', body, ...(thread ? { 'm.relates_to': threadRelation(thread) } : {}),
   }, { txnId });
+  const sendInbox = (roomId, body) => client.sendMessage(inboxMxid, roomId, buildInboxContent(body, state.data.inboxMuted));
 
   function ensureInbox() {
     if (state.data.inboxRoomId) return Promise.resolve(state.data.inboxRoomId);
@@ -214,7 +215,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   function publishInboxQuestion(question) {
     inboxNotice(async roomId => {
       if (Object.values(state.data.inboxQuestions).includes(question.id)) return;
-      const result = await send(inboxMxid, roomId, question.prompt, { notice: state.data.inboxMuted });
+      const result = await sendInbox(roomId, question.prompt);
       if (!closed) state.setInboxQuestion(result.event_id, question.id);
     });
   }
@@ -240,7 +241,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       ['execution.settle', 'execution.scheduled_failure'].includes(type) && data.state === 'failed') {
       const body = type === 'owner_message.send' ? `${data.subject}${data.sender?.name ? ` · ${data.sender.name}` : ''}\n\n${data.body}` :
         `Execution failed: ${data.id}${data.taskId ? ` (task ${data.taskId})` : ''}`;
-      inboxNotice(roomId => send(inboxMxid, roomId, body, { notice: state.data.inboxMuted }));
+      inboxNotice(roomId => sendInbox(roomId, body));
     }
   };
 

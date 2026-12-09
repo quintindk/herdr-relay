@@ -1,3 +1,5 @@
+import { renderMatrixHtml } from './matrix-markdown.mjs';
+
 // Wire format shared with the heddle OpenCode plugin (dev.heddle.agent.v1).
 export const CONTENT_KEY = 'dev.heddle.agent.v1';
 export const SCHEMA_VERSION = 1;
@@ -27,10 +29,10 @@ export function previewOf(input) {
   }
   const json = JSON.stringify(input);
   if (!json || json === '{}') return undefined;
-  return prefix(json, 120, '…');
+  return clipText(json, 120, '…');
 }
 
-function prefix(text, units, marker = '') {
+export function clipText(text, units, marker = '') {
   if (units >= text.length) return text;
   const last = text.charCodeAt(units - 1);
   const next = text.charCodeAt(units);
@@ -43,6 +45,12 @@ const envelopeTextFields = [
   ['approval', ['command', 'cwd']],
   ['notice', ['text']],
 ];
+const markdownKinds = new Set(['message.delta', 'commentary', 'notice']);
+
+function markdownFormat(body) {
+  const formatted = renderMatrixHtml(body);
+  return formatted === null ? {} : { format: 'org.matrix.custom.html', formatted_body: formatted };
+}
 
 function clipFields(object, keys, units) {
   let clipped = object;
@@ -50,7 +58,7 @@ function clipFields(object, keys, units) {
     const text = object[key];
     if (typeof text !== 'string' || text.length <= units) continue;
     if (clipped === object) clipped = { ...object };
-    clipped[key] = prefix(text, units, '…');
+    clipped[key] = clipText(text, units, '…');
   }
   return clipped;
 }
@@ -61,6 +69,11 @@ function budgetContent(build, body, event, maxBytes) {
   const fits = content => Buffer.byteLength(JSON.stringify(content), 'utf8') <= maxBytes;
   let content = build(body, event);
   if (fits(content)) return content;
+  const plain = (body, event) => build(body, event, true);
+  if (content.format) {
+    content = plain(body, event);
+    if (fits(content)) return content;
+  }
 
   function fitPrefix(length, candidate) {
     let best = candidate(0);
@@ -79,15 +92,15 @@ function budgetContent(build, body, event, maxBytes) {
 
   const tool = event.tool;
   if (typeof tool?.body === 'string' && tool.body.length) {
-    content = fitPrefix(tool.body.length, units => build(body, {
-      ...event, tool: { ...tool, body: prefix(tool.body, units), truncated: true },
+    content = fitPrefix(tool.body.length, units => plain(body, {
+      ...event, tool: { ...tool, body: clipText(tool.body, units), truncated: true },
     }));
     if (fits(content)) return content;
     event = content[CONTENT_KEY];
   }
   if (event.tool?.args !== undefined) {
     event = { ...event, tool: { ...event.tool, args: { truncated: true } } };
-    content = build(body, event);
+    content = plain(body, event);
     if (fits(content)) return content;
   }
   // Spend the remaining budget on all visible strings together. A long command
@@ -100,33 +113,45 @@ function budgetContent(build, body, event, maxBytes) {
     for (const [key, fields] of envelopeTextFields) {
       if (event[key]) clipped[key] = clipFields(event[key], fields, units);
     }
-    return build(prefix(body, units, '…'), clipped);
+    return plain(clipText(body, units, '…'), clipped);
   });
   if (fits(content)) return content;
   // Never send an oversized event if even the non-display metadata does not fit.
   throw new RangeError('Matrix message content exceeds its byte budget after truncation');
 }
 
-export function buildMessageContent(threadRoot, body, event, maxBytes = DEFAULT_MAX_CONTENT_BYTES) {
-  return budgetContent((body, event) => ({
-    msgtype: 'm.notice',
+function agentContent(body, event, plainOnly) {
+  return {
+    msgtype: event.kind === 'message.delta' ? 'm.text' : 'm.notice',
     body,
+    ...(!plainOnly && markdownKinds.has(event.kind) ? markdownFormat(body) : {}),
+    [CONTENT_KEY]: event,
+  };
+}
+
+export function buildMessageContent(threadRoot, body, event, maxBytes = DEFAULT_MAX_CONTENT_BYTES) {
+  return budgetContent((body, event, plainOnly) => ({
+    ...agentContent(body, event, plainOnly),
     ...(threadRoot ? { 'm.relates_to': {
       rel_type: 'm.thread',
       event_id: threadRoot,
       is_falling_back: true,
       'm.in_reply_to': { event_id: threadRoot },
     } } : {}),
-    [CONTENT_KEY]: event,
   }), body, event, maxBytes);
 }
 
 export function buildEditContent(targetEventId, body, event, maxBytes = DEFAULT_MAX_CONTENT_BYTES) {
-  return budgetContent((body, event) => ({
-    msgtype: 'm.notice',
-    body: `* ${body}`,
-    'm.new_content': { msgtype: 'm.notice', body, [CONTENT_KEY]: event },
-    'm.relates_to': { rel_type: 'm.replace', event_id: targetEventId },
-    [CONTENT_KEY]: event,
-  }), body, event, maxBytes);
+  return budgetContent((body, event, plainOnly) => {
+    const replacement = agentContent(body, event, plainOnly);
+    return { ...replacement, body: `* ${body}`, 'm.new_content': replacement,
+      'm.relates_to': { rel_type: 'm.replace', event_id: targetEventId } };
+  }, body, event, maxBytes);
+}
+
+export function buildInboxContent(body, muted, maxBytes = DEFAULT_MAX_CONTENT_BYTES) {
+  return budgetContent((body, _event, plainOnly) => ({
+    msgtype: muted ? 'm.notice' : 'm.text', body,
+    ...(!plainOnly ? markdownFormat(body) : {}),
+  }), body, {}, maxBytes);
 }

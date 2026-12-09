@@ -59,12 +59,12 @@ test('protocol helpers use the heddle content key, exact Matrix relations and co
   assert.deepEqual(V2_EVENT_TYPES, V2_STREAM_EVENT_TYPES);
   assert.ok(Object.isFrozen(APPROVAL_REACTIONS));
   const event = { v: 1, session_id: 's', turn_id: 't', seq: 1, kind: 'message.delta', text: 'text' };
-  assert.deepEqual(buildMessageContent('$root', 'text', event), { msgtype: 'm.notice', body: 'text',
+  assert.deepEqual(buildMessageContent('$root', 'text', event), { msgtype: 'm.text', body: 'text',
     'm.relates_to': { rel_type: 'm.thread', event_id: '$root', is_falling_back: true, 'm.in_reply_to': { event_id: '$root' } },
     'dev.heddle.agent.v1': event });
-  assert.deepEqual(buildMessageContent(null, 'text', event), { msgtype: 'm.notice', body: 'text', [CONTENT_KEY]: event });
-  assert.deepEqual(buildEditContent('$target', 'text', event), { msgtype: 'm.notice', body: '* text',
-    'm.new_content': { msgtype: 'm.notice', body: 'text', [CONTENT_KEY]: event },
+  assert.deepEqual(buildMessageContent(null, 'text', event), { msgtype: 'm.text', body: 'text', [CONTENT_KEY]: event });
+  assert.deepEqual(buildEditContent('$target', 'text', event), { msgtype: 'm.text', body: '* text',
+    'm.new_content': { msgtype: 'm.text', body: 'text', [CONTENT_KEY]: event },
     'm.relates_to': { rel_type: 'm.replace', event_id: '$target' }, [CONTENT_KEY]: event });
   for (const [name, body, mime] of [
     ['edit', 'changed\n--- a', 'text/x-diff'], ['patch', '+++ b', 'text/x-diff'], ['multiedit', '@@ x', 'text/x-diff'],
@@ -88,6 +88,66 @@ test('protocol helpers use the heddle content key, exact Matrix relations and co
 });
 
 const wireBytes = content => Buffer.byteLength(JSON.stringify(content), 'utf8');
+
+test('only text, commentary and notices get Matrix HTML, mirrored exactly on edits', () => {
+  const body = 'Text\n```ts\n<&';
+  const formatted_body = '<p>Text</p><pre><code class="language-ts">&lt;&amp;</code></pre>';
+  for (const kind of ['message.delta', 'commentary', 'notice', 'approval.request', 'approval.resolved', 'usage', 'message.stop']) {
+    const event = { v: 1, session_id: 's', turn_id: 't', seq: 1, kind, text: body };
+    const rich = ['message.delta', 'commentary', 'notice'].includes(kind);
+    const expected = { msgtype: kind === 'message.delta' ? 'm.text' : 'm.notice', body,
+      ...(rich ? { format: 'org.matrix.custom.html', formatted_body } : {}), [CONTENT_KEY]: event };
+    assert.deepEqual(buildMessageContent(null, body, event), expected);
+    const edit = buildEditContent('$target', body, event);
+    assert.deepEqual(edit, { ...expected, body: `* ${body}`, 'm.new_content': expected,
+      'm.relates_to': { rel_type: 'm.replace', event_id: '$target' } });
+    assert.strictEqual(edit[CONTENT_KEY], edit['m.new_content'][CONTENT_KEY]);
+  }
+});
+
+test('Matrix sends and edits drop oversized HTML before trimming Markdown or envelope text', () => {
+  for (const [build, amount] of [[buildMessageContent, 4000], [buildEditContent, 2100]]) {
+    for (const [payload, clipsText] of [['&🚀'.repeat(amount), false], ['🚀'.repeat(7200), true]]) {
+      const text = `**${payload}**`;
+      const event = { v: 1, session_id: 's', turn_id: 't', seq: 1, kind: 'message.delta', text };
+      const rich = build('$target', text, event, 500_000);
+      assert.ok(rich.formatted_body && wireBytes(rich) > 56_000);
+      const content = build('$target', text, event);
+      const replacement = content['m.new_content'] ?? content;
+      assert.ok(wireBytes(content) <= 56_000);
+      for (const item of [content, replacement]) {
+        assert.ok(!('format' in item) && !('formatted_body' in item));
+        assert.ok(item.body.isWellFormed());
+        assert.strictEqual(item[CONTENT_KEY], content[CONTENT_KEY]);
+      }
+      assert.equal(replacement.body, content[CONTENT_KEY].text);
+      if (!clipsText) assert.strictEqual(content[CONTENT_KEY], event);
+      else assert.ok(replacement.body.endsWith('…') && text.startsWith(replacement.body.slice(0, -1)));
+    }
+  }
+});
+
+test('tool fallbacks stay single-line notices even for multiline inputs and results', async t => {
+  const { bridge, frames } = harness(t);
+  const visible = `echo ${'x'.repeat(114)}`;
+  const command = `\t echo  \r\n  ${'x'.repeat(114)}🚀\n`.padEnd(4000, 'y');
+  const part = { id: 'bash', type: 'tool', tool: 'bash', sessionID, messageID };
+  await bridge.onPart({ ...part, state: { status: 'running', input: { command } } });
+  await bridge.onPart({ ...part, state: { status: 'completed', input: { command }, output: 'hello\nworld' } });
+  assert.deepEqual(frames.map(({ event }) => event.kind), ['tool.call', 'tool.result']);
+  for (const { content, event } of frames) {
+    assert.equal(event.tool.preview, command);
+    assert.equal(event.tool.args.command, command);
+    const suffix = event.kind === 'tool.result' ? ' ✓' : '';
+    assert.equal((content['m.new_content'] ?? content).body, `🔧 bash: "${visible}…"${suffix}`);
+    for (const item of [content, content['m.new_content'] ?? content]) {
+      assert.equal(item.msgtype, 'm.notice');
+      assert.doesNotMatch(item.body, /[\r\n]|<details>/);
+      assert.ok(item.body.length <= 160 && item.body.isWellFormed());
+      assert.ok(!('format' in item) && !('formatted_body' in item));
+    }
+  }
+});
 
 test('Matrix sends and edits budget escaped and multi-byte tool results by UTF-8 bytes, not character count', () => {
   const diff = '--- a/file\n+++ b/file\n@@\n'.padEnd(64_000, 'x');
@@ -162,7 +222,8 @@ test('oversized tool commands, file paths and titles are clipped through bridge 
       const bounded = frame.event.tool.preview;
       assert.ok(bounded.length > 1 && bounded.endsWith('…') && bounded.isWellFormed());
       assert.ok(preview.startsWith(bounded.slice(0, -1)));
-      assert.ok(frame.content.body.endsWith('…') && frame.content.body.isWellFormed());
+      assert.match(frame.content.body, /…"(?: ✓)?$/);
+      assert.ok(frame.content.body.length <= 160 && frame.content.body.isWellFormed());
       if (frame.op === 'edit') assert.deepEqual(frame.content['m.new_content'][CONTENT_KEY], frame.event);
     }
     assert.equal(frames.at(-2).eventId, frames.at(-1).eventId);

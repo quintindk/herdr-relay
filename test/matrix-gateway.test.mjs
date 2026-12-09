@@ -305,13 +305,19 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
       [['ses_smithers', 'First private wake', 'queue', dm], ['ses_smithers', 'Second private wake', 'queue', dm]]);
 
     const emit = f.startTurn(first);
-    emit('session.text.delta', { ordinal: 0, delta: 'Streaming private text' });
-    const delta = await output(dm, 'Streaming private text');
+    emit('session.text.delta', { ordinal: 0, delta: '**Streaming private text**' });
+    const delta = await output(dm, '**Streaming private text**');
+    assert.equal(delta.content.msgtype, 'm.text');
+    assert.equal(delta.content.format, 'org.matrix.custom.html');
+    assert.equal(delta.content.formatted_body, '<p><strong>Streaming private text</strong></p>');
     assert.equal(relation(delta), undefined);
     assert.equal(delta.user, mxid('smithers'));
-    emit('session.text.delta', { ordinal: 0, delta: ' updated' });
-    const deltaEdit = await output(dm, '* Streaming private text updated');
+    emit('session.text.delta', { ordinal: 0, delta: '\n```ts\n<&' });
+    const deltaEdit = await output(dm, '* **Streaming private text**\n```ts\n<&');
     assert.equal(relation(deltaEdit).event_id, delta.eventId);
+    assert.equal(deltaEdit.content.msgtype, 'm.text');
+    assert.equal(deltaEdit.content.format, 'org.matrix.custom.html');
+    assert.equal(deltaEdit.content.formatted_body, '<p><strong>Streaming private text</strong></p><pre><code class="language-ts">&lt;&amp;</code></pre>');
     const diff = '--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new';
     const toolId = 'tool_edit';
     emit('session.tool.input.started', { id: toolId, name: 'edit' });
@@ -331,10 +337,17 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     assert.equal(relation(toolEdit).event_id, originals[1].eventId);
     assert.equal(frame(toolEdit).tool.mime, 'text/x-diff');
     assert.equal(frame(toolEdit).tool.body, diff);
+    for (const card of [originals[1].content, toolEdit.content, toolEdit.content['m.new_content']]) {
+      assert.equal(card.msgtype, 'm.notice');
+      assert.doesNotMatch(card.body, /[\r\n]|<details>/);
+      assert.ok(!('format' in card) && !('formatted_body' in card));
+    }
     for (const item of edits) {
       const original = originals.find(candidate => candidate.eventId === relation(item).event_id);
       assert.equal(frame(item).seq, frame(original).seq);
-      assert.deepEqual(item.content['m.new_content'], { msgtype: item.content.msgtype, body: item.content.body.slice(2), [contentKey]: frame(item) });
+      const { msgtype, body, format, formatted_body } = item.content;
+      assert.deepEqual(item.content['m.new_content'], { msgtype, body: body.slice(2), [contentKey]: frame(item),
+        ...(format ? { format, formatted_body } : {}) });
     }
     assert.equal(relation(reply), undefined);
     assert.deepEqual(f.routing().agents.smithers.threadRoots, {});
@@ -407,7 +420,10 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
         sourceConversationId: agent.conversationId, sourceBindingRevision: agent.bindingRevision }, node);
       return output(roomId, `Fixture alert · smithers\n\n${body}`);
     };
-    assert.equal((await notify('normal-alert', 'Normal')).content.msgtype, 'm.text');
+    const alert = await notify('normal-alert', '# Heading\n\n**bold**\n\n- first\n- second');
+    assert.equal(alert.content.msgtype, 'm.text');
+    assert.equal(alert.content.format, 'org.matrix.custom.html');
+    assert.equal(alert.content.formatted_body, '<p>Fixture alert · smithers</p><h1>Heading</h1><p><strong>bold</strong></p><ul><li>first</li><li>second</li></ul>');
     const ask = (id, text, originAgentId) => {
       const task = command('task.create', { id: `task-${id}`, title: 'Fixture task' });
       const run = command('execution.request', { id: `execution-${id}`, taskId: task.id, taskRevision: task.revision,
@@ -417,6 +433,8 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     };
     const answer = async (q, body) => {
       const card = await output(roomId, q.prompt);
+      assert.equal(card.content.format, 'org.matrix.custom.html');
+      assert.match(card.content.formatted_body, /<strong>/);
       await txn(message(roomId, body, thread(card.eventId)));
       const item = await until(() => matrix.messages.find(item => item.roomId === roomId && item.content.body === '✓ Answered' &&
         relation(item)?.event_id === card.eventId), `question ${q.id} acknowledged`);
@@ -426,10 +444,10 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
       assert.deepEqual([answered.answer.body, answered.answer.author], [body, owner]);
       assert.equal(store.get('execution', q.executionId).state, 'continuation_ready');
     };
-    const direct = ask('owner-question', 'Which region?');
+    const direct = ask('owner-question', 'Which **region**?');
     assert.deepEqual(direct.addressedTo, owner);
     await answer(direct, 'South Africa North');
-    const peer = ask('peer-question', 'Who owns the follow-up?', 'lisa');
+    const peer = ask('peer-question', 'Who owns the **follow-up**?', 'lisa');
     assert.deepEqual(peer.addressedTo, { type: 'agent', id: 'lisa' });
     await txn(message(roomId, '/mute'));
     assert.equal((await output(roomId, '[inbox muted]')).content.msgtype, 'm.notice');
