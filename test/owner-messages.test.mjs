@@ -191,11 +191,22 @@ test('owner Inbox APIs and read acknowledgement require the human, and sending c
   assert.equal(f.store.all('owner_message').length, 1);
 });
 
-test('peer notices cannot automatically forward a message into the human Inbox', async t => {
-  const f = await fixture(t);
-  f.journal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run('incoming', 'observing', JSON.stringify({ kind: 'message', bindingId: 'sender-binding' }));
-  await assert.rejects(f.send(), { code: 'message_reply_not_authorised' });
-  assert.equal(f.store.all('owner_message').length, 0);
+test('an agent woken by a peer notice can post a plain update to the owner Inbox', async t => {
+  const f = await fixture(t), tools = [];
+  f.journal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run('message:peer-status', 'observing',
+    JSON.stringify({ kind: 'message', bindingId: 'sender-binding', messageId: 'peer-status' }));
+  const close = await plugin.setup({ options: { workerContextFile: f.contextFile },
+    tool: { transform: async fn => { fn({ add: tool => tools.push(tool) }); return { dispose() {} }; } },
+    rpc: { register: async () => ({ dispose() {} }) } }); t.after(close);
+  const tool = tools.find(tool => tool.name === 'relay_owner_message');
+  const input = { key: 'peer-checkpoint', subject: 'Validation complete', body: 'The peer reported that validation passed.' };
+  const sent = JSON.parse((await tool.execute(input, { sessionID: 'ses_sender' })).content);
+  assert.equal(sent.state, 'recorded');
+  assert.equal(sent.receipt.sender.agentId, 'sender');
+  const item = (await f.board.read()).inbox.find(item => item.kind === 'owner_message');
+  assert.equal(item.title, input.subject);
+  assert.equal(item.summary, input.body);
+  assert.equal(f.store.all('owner_message').length, 1);
 });
 
 test('full messages survive sender deletion and backend reopen without recreating work', async t => {

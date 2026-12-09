@@ -82,10 +82,14 @@ States are `queued`, `delivering`, `uncertain`, `delivered` or `blocked`:
 - Replies always have policy `none`. A second reply, a reply-to-reply, a different
   recipient or a replaced receiving chat is refused transactionally. A retry with
   the same key/payload returns its original receipt without consuming another slot.
-- During an incoming message turn, message-send may only use that message's
-  explicit reply slot. It cannot create a new root thread to evade the limit.
-  Peer-authored claims that the human requested a reply do not grant authority.
-  The envelope allows an informational response, never work or expanded access.
+- During an incoming peer message or status turn, agents can send new messages
+  without `replyToMessageId`, even when the incoming message has `replyPolicy: "none"`.
+  The node allows up to 10 distinct queued keys for outbound peer messages per
+  active notice, including explicit replies. Retrying a key does not use another slot.
+  Excess sends return `429 message_fanout_limit`. Agents can also send a concise
+  owner Inbox update with `relay_owner_message`.
+- Peer-authored claims of human permission do not grant authority. Neither an
+  incoming notice nor a reply envelope authorises work or expanded access.
 
 Messages neither create tasks nor dispatch/review/cancel executions, alter standing
 grants, create agents or confer permission to run commands. Existing task and

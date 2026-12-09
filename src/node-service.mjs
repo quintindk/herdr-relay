@@ -30,6 +30,7 @@ const preparationRecovery = Object.freeze({
   native_identity_mismatch: 'The requester\'s saved OpenCode conversation identity no longer matches. Preparation stopped before a request was queued. Ask the human to inspect the exact chat, workspace and saved attachment first. Do not automatically reattach, retry provisioning, recreate the agent/worktree or use the backend-admin CLI. After explicit recovery, retain the original preparation ID, key and payload.',
   native_model_unavailable: 'The requester\'s native model cannot be resolved. Preparation stopped before a request was queued. Ask the human to select a valid model in this existing OpenCode chat and check its Relay attachment. After that is confirmed, retry the original preparation ID, key and payload. Do not create a replacement agent or copy provider credentials.',
 });
+const maxTrackedPeerMessageNotices = 256;
 
 async function preparationModel(worker, getNativeModel) {
   try { return await getNativeModel?.(worker); }
@@ -43,11 +44,13 @@ async function preparationModel(worker, getNativeModel) {
 
 // Worker credentials are exact agent scopes. They confer neither owner backend
 // access nor authority over a different node's execution.
-export async function startNodeService({ journal, socketPath, workers, api, tasks, resolveBinding, getNativeModel, getHeadlessConnections, getHeadlessAccess, getBackendFeatures, maintenance = () => false }) {
+export async function startNodeService({ journal, socketPath, workers, api, tasks, resolveBinding, getNativeModel, getHeadlessConnections, getHeadlessAccess, getBackendFeatures,
+  maxPeerMessagesPerNotice = 10, maintenance = () => false }) {
   const collect = telemetryEnabled();
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-node', serviceVersion: releaseVersion });
   tasks ??= api ? { ...nativeTasksProvider(api), type: 'native' } : null;
   requireValue(!existsSync(socketPath), 'socket_exists', 'Node socket already exists. Verify the old service before removing it');
+  const peerMessageKeysByNotice = new Map();
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
     let requestBytes = 0, responseBytes = 0, errorCode, failed = false;
     const endJson = value => {
@@ -176,9 +179,6 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       const ownerMessage = async (input, work) => {
         validateOwnerMessage(input);
         requireValue(api && (await getBackendFeatures?.())?.ownerInboxMessages, 'backend_upgrade_required', 'Backend must support plain owner Inbox messages');
-        const incoming = journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain')").all()
-          .some(row => { const notice = JSON.parse(row.data); return notice.kind === 'message' && notice.bindingId === worker.bindingId; });
-        requireValue(!incoming, 'message_reply_not_authorised', 'A peer message does not authorise forwarding messages to the owner', 403);
         const scope = [worker.agentId, ...(work ? [work.id, work.execution.runId] : []), input.key];
         const command = { key: `owner-message:${digest(scope)}`, action: 'owner_message.send', payload: {
           id: `owner_message_${digest(scope)}`, senderAgentId: worker.agentId, sourceConversationId: worker.sessionId,
@@ -517,10 +517,6 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(api && Object.keys(body).every(k => ['key', 'recipientAgentId', 'kind', 'subject', 'body', 'replyPolicy', 'replyToMessageId'].includes(k)) &&
           typeof body.key === 'string' && body.key.trim() && body.key.length <= 100 && typeof body.recipientAgentId === 'string' &&
           typeof body.body === 'string', 'invalid_request', 'Immutable key, exact recipient and message body required');
-        const incoming = journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain')").all()
-          .map(row => JSON.parse(row.data)).find(n => n.kind === 'message' && n.bindingId === worker.bindingId);
-        requireValue(!incoming || typeof body.replyToMessageId === 'string' && body.replyToMessageId === incoming.messageId,
-          'message_reply_not_authorised', 'An incoming informational message does not authorise automatic replies or message chains', 403);
         const supportsReplies = (await getBackendFeatures?.())?.agentMessageReplies === true;
         requireValue(supportsReplies || !body.replyToMessageId && body.replyPolicy !== 'once', 'backend_upgrade_required', 'Backend must be upgraded before reply envelopes can be used');
         const { key, replyPolicy, replyToMessageId, ...payload } = body;
@@ -529,7 +525,25 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           id: `message_${digest([worker.agentId, key])}`, senderAgentId: worker.agentId,
           sourceConversationId: worker.sessionId, ...(worker.headlessSetupId ? {} : { sourceBindingRevision: worker.bindingRevision }),
         } };
-        journal.queue(command); await journal.flush(api);
+        const incoming = worker.bindingId && journal.db.prepare(`SELECT id FROM notices WHERE state IN ('observing','uncertain')
+          AND json_extract(data, '$.kind')='message' AND json_extract(data, '$.bindingId')=? ORDER BY rowid LIMIT 1`).get(worker.bindingId);
+        let keys = incoming && peerMessageKeysByNotice.get(incoming.id);
+        const isNew = incoming && !keys?.has(command.key) && !journal.receipt(command.key);
+        if (isNew) requireValue((keys?.size ?? 0) < maxPeerMessagesPerNotice, 'message_fanout_limit',
+          'Too many outbound peer messages sent during a single incoming message notice', 429);
+        if (isNew && !keys && peerMessageKeysByNotice.size >= maxTrackedPeerMessageNotices) {
+          const active = new Set(journal.db.prepare("SELECT id FROM notices WHERE state IN ('observing','uncertain')").all().map(row => row.id));
+          for (const id of peerMessageKeysByNotice.keys()) if (!active.has(id)) peerMessageKeysByNotice.delete(id);
+          requireValue(peerMessageKeysByNotice.size < maxTrackedPeerMessageNotices, 'message_fanout_limit',
+            'Too many active message notices tracking outbound peer fan-out', 429);
+        }
+        // Count queued keys before flushing, including sends with an uncertain outcome.
+        journal.queue(command);
+        if (isNew) {
+          if (!keys) peerMessageKeysByNotice.set(incoming.id, keys = new Set());
+          keys.add(command.key);
+        }
+        await journal.flush(api);
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(command.key)); return;
       }
       if (path === '/agent/messages' || path === '/agent/message') {
