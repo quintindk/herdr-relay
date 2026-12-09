@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.1 — 9 December 2026
+
+- Stop completed OpenCode `!` shell output from blocking Relay in idle chats
+  when it matches a terminal shell entry. Busy chats, queued user prompts,
+  running shells and unmatched output still block admission.
+- Let Relay observe executions, messages, notices and scheduled runs when
+  OpenCode flushes that output before the prompt, even if the observation no
+  longer includes the verified shell entry. Concurrent input still conflicts.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.0.0 — 9 December 2026
 
 - Ship the first full release with a backend-hosted web console on
