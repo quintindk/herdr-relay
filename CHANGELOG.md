@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0 — 9 December 2026
+
+- Add a native Matrix Appservice gateway for opted-in agents. The pure Node.js
+  implementation uses Matrix Client-Server v3 and Appservice v1 without a Matrix
+  SDK, writes configuration, registration and minimal routing state with mode
+  `0600`, and stores no chat turns or stream events. Use `herdr-relay matrix
+  init|status` and `herdr-relay native backend run --matrix-config`.
+- Stream OpenCode V2 events from the node through the backend to Matrix over
+  `POST`/`GET /v1/nodes/:nodeId/stream` without storing events. Queue incoming
+  chat per agent in arrival order across rebinds, use a monotonic `streamEpoch`,
+  wait for OpenCode to acknowledge `permission.reply`, and safely truncate
+  oversized tool output. The stream is inert when Matrix is disabled.
+- Bridge `dev.heddle.agent.v1` losslessly against all 14 upstream `heddle`
+  fixtures with a 56 KB UTF-8 wire budget. Use ✅, ❌ and ♾️ for approvals.
+  `#inbox` carries `relay_owner_message` alerts and blocking or forwarded
+  questions with threaded answers and `/mute` or `/unmute` for alerts.
+- Route shared-room messages by `@mention`, default to `@smithers` only and
+  include up to 20 recent messages for context. Cap agent-to-agent routing at
+  four hops per owner turn. `/stop` clears queued work and prevents further hops.
+- Keep only `/enrol` and `/attach` in the OpenCode TUI, removing all six legacy
+  `/relay-*` commands and the legacy proposal and inbox modules. Both commands
+  offer Matrix opt-in. The CLI supports `native agent enrol --remote` and
+  `native agent remote enable|disable`.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 0.5.1 — 8 December 2026
 
 - Sync `SIMPSONS_POOL` with the pinned fleet roster. Remove pinned `lenny`,
