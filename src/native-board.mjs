@@ -10,16 +10,28 @@ import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 import { collaborationRequest } from './collaboration.mjs';
 import { nativeBoardLifecycle } from './native-board-lifecycle.mjs';
 import { canMarkInboxRead } from './inbox-read.mjs';
+import { presenceFresh } from './presence.mjs';
 
 export function boardLocalIdentity(context) {
   return context?.scope?.kind === 'node_operator' && context.nodeId === context.scope.nodeId && context.instanceId
     ? { localNodeId: context.nodeId, localInstanceId: context.instanceId } : {};
 }
 
-export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId } = {}) {
+export function boardExecutionCommand(task, key, payload, collaboration) {
+  requireValue(typeof payload.targetAgentId === 'string' && payload.targetAgentId && typeof payload.instructions === 'string' &&
+    payload.instructions.trim() && payload.instructions.length <= 4000, 'invalid_handover', 'Select an agent and provide a bounded handover');
+  requireValue(payload.reviewPolicy === undefined || ['none', 'human'].includes(payload.reviewPolicy), 'unsupported_policy', 'Use none or human review');
+  return { key, action: 'execution.request', payload: { id: `execution_${digest([task.id, key])}`, taskId: task.id, taskRevision: task.revision,
+    targetAgentId: payload.targetAgentId, reviewPolicy: payload.reviewPolicy ?? 'none',
+    ...(payload.allowDelegation !== undefined ? { allowDelegation: payload.allowDelegation } : {}), ...(collaboration ? { collaboration } : {}),
+    instructions: `Read task ${task.reference ?? task.id} (${task.id}), its description and comments before acting.\nHuman handover:\n${payload.instructions.trim()}` } };
+}
+
+export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId, ownerGrantApi } = {}) {
   const terminalId = `terminal:${randomUUID()}`;
   let approvalSession, approvalApi;
   const grantApi = async (method, path, body) => {
+    if (ownerGrantApi) return ownerGrantApi(method, path, body);
     if (!approvalSession || Date.parse(approvalSession.credential.scope.expiresAt) < Date.now() + 30000) {
       requireValue(api.withToken, 'human_grant_transport_required', 'Human Grants transport is unavailable');
       approvalSession = await api('POST', '/v1/grants/ui-session', { terminalId });
@@ -92,8 +104,7 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
   const localNode = (nodes, info) => localNodeId && localInstanceId === info.instanceId ? nodes.find(n => n.id === localNodeId) : null;
   const presentAgent = (agent, nodes, info) => {
     const node = nodes.find(node => node.id === agent.nodeId);
-    const nodeAge = Date.now() - Date.parse(node?.lastSeenAt), agentAge = Date.now() - Date.parse(agent.lastSeenAt);
-    const fresh = nodeAge >= 0 && nodeAge < 15000 && agentAge >= 0 && agentAge < 15000;
+    const at = Date.now(), fresh = presenceFresh(node?.lastSeenAt, at) && presenceFresh(agent.lastSeenAt, at);
     const reported = agent.availability ?? 'unknown';
     const local = localNode(nodes, info);
     return { ...agent, companyId: 'native', rawName: agent.name, displayName: nativeAgentLabel(agent),
@@ -232,6 +243,7 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
       requireValue(decisionJournal && key && payload?.targetAgentId && typeof payload.instructions === 'string' &&
         payload.instructions.trim() && payload.instructions.length <= 4000, 'invalid_handover', 'Select an agent and provide a bounded handover');
       requireValue(payload.allowDelegation === undefined || typeof payload.allowDelegation === 'boolean', 'invalid_handover', 'Collaboration must be an explicit handover choice');
+      requireValue(payload.reviewPolicy === undefined || ['none', 'human'].includes(payload.reviewPolicy), 'unsupported_policy', 'Use none or human review');
       const collaboration = payload.collaboration === undefined ? undefined : collaborationRequest(payload.collaboration);
       requireValue(!collaboration || payload.allowDelegation === true, 'invalid_handover', 'A collaborative handover must allow delegation');
       const previous = decisionJournal.inspect(key);
@@ -240,6 +252,7 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
         const marker = '\nHuman handover:\n';
         requireValue(command.action === 'execution.request' && command.payload.taskId === taskId && command.payload.taskRevision === expectedRevision &&
           command.payload.targetAgentId === payload.targetAgentId && command.payload.instructions.includes(marker) &&
+          command.payload.reviewPolicy === (payload.reviewPolicy ?? 'none') &&
           command.payload.instructions.slice(command.payload.instructions.indexOf(marker) + marker.length) === payload.instructions.trim() &&
           (command.payload.allowDelegation ?? false) === (payload.allowDelegation ?? false) &&
           digest(command.payload.collaboration ?? null) === digest(collaboration ?? null),
@@ -254,10 +267,7 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
       const info = await api('GET', '/v1/info');
       requireValue(!instanceId || info.instanceId === instanceId, 'backend_identity_changed', 'Backend identity changed since the task preview. No work was requested');
       requireValue(!collaboration || info.features?.boundedCollaboration, 'backend_upgrade_required', 'Upgrade the backend and owning nodes for bounded collaboration');
-      const command = { key, action: 'execution.request', payload: { id: `execution_${digest([taskId, key])}`, taskId, taskRevision: expectedRevision,
-        targetAgentId: payload.targetAgentId, reviewPolicy: 'none', ...(payload.allowDelegation !== undefined ? { allowDelegation: payload.allowDelegation } : {}),
-        ...(collaboration ? { collaboration } : {}), instructions:
-          `Read task ${task.reference ?? task.id} (${task.id}), its description and comments before acting.\nHuman handover:\n${payload.instructions.trim()}` } };
+      const command = boardExecutionCommand(task, key, payload, collaboration);
       const execution = await decisionJournal.submit(api, command, info.instanceId);
       return { state: 'recorded', execution, message: 'Execution requested. Delivery waits for the designated receiver and available capacity.' };
     },

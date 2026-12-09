@@ -13,9 +13,9 @@ import { installSkills, skillStatus } from './skill-install.mjs';
 import { compactBackendDatabase, compactNodeDatabase } from './database-compact.mjs';
 
 export const adminHelp = `Installed-release administration (no checkout scripts required):
-  backend install [--state-dir DIR] [--port PORT] [--dry-run]
+  backend install [--state-dir DIR] [--port PORT] [--web-port PORT | --no-web] [--web-allowed-host HOST ...] [--dry-run]
   backend init --state-dir DIR
-  backend run --state-dir DIR [--port PORT] [--matrix-config FILE]
+  backend run --state-dir DIR [--port PORT] [--web-port PORT | --no-web] [--web-allowed-host HOST ...] [--matrix-config FILE]
   backend backup --output NEW_FILE [--state-dir DIR]
   backend compact [--state-dir DIR] [--apply] [--keep-original]
   backend status|inventory --context ROOT_OWNER_JSON
@@ -31,6 +31,7 @@ export const adminHelp = `Installed-release administration (no checkout scripts 
   skills status [--config-dir DIR]
   skills install [--config-dir DIR] [--dry-run] [--replace-modified]
   doctor [--config NODE_JSON] [--context OPERATOR_JSON] [--backend-only]
+For a Cloudflare Tunnel, allow its hostname with --web-allowed-host or RELAY_WEB_ALLOWED_HOSTS (comma-separated).
 No command here clears backend state, upgrades OpenCode or imports tasks implicitly.
 Compaction is read-only by default. Stop the relevant service before using --apply.
 Join bundles contain separate scoped daemon/human credentials, never Evo's root owner token.`;
@@ -52,13 +53,14 @@ export async function nativeAdmin(args) {
   if (args.includes('--help')) { console.log(adminHelp); return true; }
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     ...Object.fromEntries(['context', 'state-dir', 'port', 'output', 'key', 'name', 'url', 'bundle', 'config', 'transport', 'max-agents', 'config-dir',
-      'session', 'evidence-file', 'access', 'herdr-config', 'matrix-config'].map(k => [k, { type: 'string' }])),
-    root: { type: 'string', multiple: true },
-    ...Object.fromEntries(['dry-run', 'local-user', 'here', 'replace-context', 'replace-modified', 'backend-only', 'apply', 'keep-original'].map(k => [k, { type: 'boolean' }])),
+      'session', 'evidence-file', 'access', 'herdr-config', 'matrix-config', 'web-port'].map(k => [k, { type: 'string' }])),
+    root: { type: 'string', multiple: true }, 'web-allowed-host': { type: 'string', multiple: true },
+    ...Object.fromEntries(['dry-run', 'local-user', 'here', 'replace-context', 'replace-modified', 'backend-only', 'apply', 'keep-original', 'no-web'].map(k => [k, { type: 'boolean' }])),
   } });
   requireValue(positionals.length === (group === 'doctor' ? 1 : 2), 'invalid_request', 'Unexpected administrative positional arguments');
   const permitted = group === 'doctor' ? ['config', 'context', 'backend-only'] : {
-    'backend:install': ['state-dir', 'port', 'dry-run'], 'backend:init': ['state-dir'], 'backend:run': ['state-dir', 'port', 'matrix-config'],
+    'backend:install': ['state-dir', 'port', 'web-port', 'web-allowed-host', 'no-web', 'dry-run'], 'backend:init': ['state-dir'],
+    'backend:run': ['state-dir', 'port', 'web-port', 'web-allowed-host', 'no-web', 'matrix-config'],
     'backend:backup': ['state-dir', 'output'], 'backend:status': ['context'], 'backend:inventory': ['context'],
     'backend:compact': ['state-dir', 'apply', 'keep-original'],
     'backend:ingress-check': ['url', 'context', 'access'],
@@ -71,9 +73,11 @@ export async function nativeAdmin(args) {
   }[`${group}:${action}`];
   requireValue(permitted, 'invalid_request', 'Unknown administrative command. Use native --help');
   for (const key of Object.keys(values)) requireValue(permitted.includes(key), 'invalid_request', `--${key} is not supported for this command`);
+  const flags = options => Object.entries(options).flatMap(([key, value]) => value === undefined ? [] : value === true ? [`--${key}`]
+    : (Array.isArray(value) ? value : [value]).flatMap(item => [`--${key}`, String(item)]));
   const output = value => console.log(JSON.stringify(value, null, 2));
   const script = (name, options = {}, more = []) => {
-    const parts = [...Object.entries(options).flatMap(([key, value]) => value === undefined ? [] : value === true ? [`--${key}`] : [`--${key}`, String(value)]), ...more];
+    const parts = [...flags(options), ...more];
     execFileSync(process.execPath, [fileURLToPath(new URL(name, import.meta.url)), ...parts], { stdio: 'inherit' });
   };
   const ownerApi = () => { requireValue(values.context, 'invalid_request', 'Explicit --context required'); return contextClient(readPrivateJson(values.context)); };
@@ -87,7 +91,7 @@ export async function nativeAdmin(args) {
     else if (action === 'init' || action === 'run') {
       requireValue(values['state-dir'], 'invalid_request', 'Explicit --state-dir required');
       execFileSync(process.execPath, [fileURLToPath(new URL('./backend-cli.mjs', import.meta.url)), action === 'run' ? 'serve' : 'init',
-        ...Object.entries(values).flatMap(([k, v]) => [`--${k}`, String(v)])], { stdio: 'inherit' });
+        ...flags(values)], { stdio: 'inherit' });
     } else if (action === 'backup') {
       requireValue(values.output, 'invalid_request', 'Explicit new --output backup path required');
       script('./backend-backup.mjs', { database: join(values['state-dir'] ?? defaultBackendState(), 'backend.sqlite'), output: values.output });

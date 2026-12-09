@@ -68,12 +68,15 @@ export async function deliverAgentMessage(journal, api, resolveBinding, initial,
     const snapshot = await binding.native.snapshot();
     if (!snapshot.idle || snapshot.inbox?.length) { save({ recovery: { state: 'waiting', reason: 'recipient_busy' } }); return; }
     requireValue(conversation && binding.receiverGeneration, 'standing_enrolment_required', 'Message delivery requires an exact enrolled chat');
+    const ownerMessage = message.sender?.type === 'owner';
+    const header = ownerMessage ? `Relay owner ${message.kind} ${message.id} from ${message.sender.name || 'Owner'}`
+      : `Relay peer ${message.kind} ${message.id} from ${message.sender.name} (${message.sender.agentId})`;
     const invocation = { messageId: `msg_${digest(['agent-message', message.id])}`, priorMessageIds: snapshot.messages.map(m => m.id),
       ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: new Date(clock()).toISOString(), noticeKind: 'message',
-      prompt: `Relay peer ${message.kind} ${message.id} from ${message.sender.name} (${message.sender.agentId}):\n` +
+      prompt: `${header}:\n` +
         `${message.subject ? `Subject: ${message.subject}\n` : ''}${message.body}\n` +
         (message.replyPolicy === 'once' && !message.replyToMessageId && !message.replyMessageId
-          ? `Reply once if needed with replyToMessageId=${JSON.stringify(message.id)}.\n`
+          ? ownerMessage ? 'Reply if needed with relay_owner_message.\n' : `Reply once if needed with replyToMessageId=${JSON.stringify(message.id)}.\n`
           : '') +
         (binding.agentInstructions?.() ?? '') };
     const command = { key: `message-admit:${digest([message.id, binding.id])}`, action: 'message.admit', payload: {

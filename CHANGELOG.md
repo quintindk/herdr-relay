@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.0 — 9 December 2026
+
+- Ship the first full release with a backend-hosted web console on
+  `127.0.0.1:4319` by default, separate from the native API ingress on port
+  `3210`. The human single-page app (`/`) has five views: Tasks, Agents, Inbox,
+  Grants and Schedule. The agent-first console (`/agent`) serves semantic HTML
+  for browser agents.
+- Support Cloudflare Tunnel with Microsoft Entra ID. Allow the console hostname
+  with `--web-allowed-host` or `RELAY_WEB_ALLOWED_HOSTS`. The console validates
+  request hosts and origins, uses relative URLs and redirects, and keeps SSE
+  connections alive. An optional `CF-Access-Authenticated-User-Email` header is
+  displayed without granting authority.
+- Let the root owner message enrolled interactive agents directly with
+  `message.send`. Delivery is durable at the node, and snapshots, events and
+  activity restrict message visibility to participants.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 0.6.2 — 9 December 2026
 
 - Allow agents woken by an incoming peer message or status to send follow-ups

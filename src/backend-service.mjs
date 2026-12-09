@@ -18,6 +18,7 @@ import { runResultDeliveryView, runResultDeliveryViews } from './run-result-noti
 import { authoriseAttachmentRead, authoriseBlobUpload, validateAttachmentSize } from './task-attachments.mjs';
 import { decodeAttachmentReceiptKey, pipeAttachmentDownload } from './attachment-transport.mjs';
 import { NodeStreamHub, NODE_STREAM_BODY_LIMIT, validateNodeStreamBatch } from './node-stream.mjs';
+import { startWebConsole } from './web-server.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseBackendRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan, withSpanSync } from './telemetry.mjs';
 
@@ -26,7 +27,7 @@ const equal = (a, b) => {
   return x.length > 0 && x.length === y.length && timingSafeEqual(x, y);
 };
 
-export async function startBackend({ database, userId = 'owner', port = 0, ingressKeys = [], maintenanceFile, blobDirectory,
+export async function startBackend({ database, userId = 'owner', port = 0, webPort = null, webAllowedHosts, ingressKeys = [], maintenanceFile, blobDirectory,
   ageOutIntervalMs = 5 * 60 * 1000, matrixConfig }) {
   const stateDir = database === ':memory:' ? null : dirname(resolve(database));
   const defaultMatrix = stateDir ? join(stateDir, 'matrix.json') : null;
@@ -36,7 +37,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   const store = new BackendStore(database, { userId, blobDirectory });
   const streamHub = new NodeStreamHub();
-  let matrixGateway;
+  let matrixGateway, webConsole;
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
     let requestBytes = 0, responseBytes = 0, commandAction, errorCode, failed = false;
     const endJson = value => {
@@ -121,7 +122,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
         result = interactiveAuthority(store, actor, decodeURIComponent(url.pathname.split('/')[3]), { driverProtocol: Number(url.searchParams.get('driverProtocol') ?? 0) });
       }
       else if (req.method === 'GET' && /^\/v1\/headless_setups\/[^/]+\/authority$/.test(url.pathname)) result = headlessAuthority(store, actor, decodeURIComponent(url.pathname.split('/')[3]));
-      else if (req.method === 'GET' && url.pathname === '/v1/snapshot') result = store.snapshot();
+      else if (req.method === 'GET' && url.pathname === '/v1/snapshot') result = store.snapshot(actor);
       else if (req.method === 'GET' && url.pathname === '/v1/task-identity') {
         requireValue([...url.searchParams.keys()].every(key => ['value', 'reference', 'scope'].includes(key)) &&
           [...url.searchParams.keys()].every(key => url.searchParams.getAll(key).length === 1), 'invalid_task_lookup', 'Unsupported or repeated task identity lookup fields');
@@ -146,14 +147,14 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
           limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined });
       }
       else if (req.method === 'GET' && url.pathname === '/v1/activity') result = store.activity({
-        from: url.searchParams.get('from'), to: url.searchParams.get('to'), taskId: url.searchParams.get('taskId') ?? undefined,
+        actor, from: url.searchParams.get('from'), to: url.searchParams.get('to'), taskId: url.searchParams.get('taskId') ?? undefined,
         cursor: url.searchParams.get('cursor') ?? undefined, limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
       });
       else if (req.method === 'GET' && url.pathname === '/v1/references') {
         const reference = { namespace: url.searchParams.get('namespace'), externalId: url.searchParams.get('externalId') };
         result = store.get('reference', store.referenceIdentity(reference), false);
       }
-      else if (req.method === 'GET' && url.pathname === '/v1/events') result = store.events({ cursor: url.searchParams.get('cursor') ?? undefined,
+      else if (req.method === 'GET' && url.pathname === '/v1/events') result = store.events({ actor, cursor: url.searchParams.get('cursor') ?? undefined,
         limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined });
       else if (blobUpload) {
         authoriseBlobUpload(store, actor);
@@ -277,6 +278,12 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
   });
   server.requestTimeout = 120000;
   server.headersTimeout = 10000;
+  const closeApi = () => new Promise(resolve => {
+    // Don't let a partial request or stalled client keep shutdown open.
+    const deadline = setTimeout(() => server.closeAllConnections(), 1000).unref();
+    server.close(() => { clearTimeout(deadline); resolve(); });
+    server.closeIdleConnections();
+  });
   try {
     if (matrix?.enabled) {
       const { startMatrixGateway } = await import('./matrix-gateway.mjs');
@@ -287,8 +294,11 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
       server.once('error', reject);
       server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
     });
+    if (webPort != null && webPort !== false) webConsole = await startWebConsole({ port: webPort, webAllowedHosts, store, streamHub, maintenanceFile });
   } catch (error) {
-    try { await matrixGateway?.close(); } finally { streamHub.close(); store.close(); }
+    streamHub.close();
+    try { await Promise.allSettled([matrixGateway?.close(), webConsole?.close(), server.listening && closeApi()]); }
+    finally { store.close(); }
     throw error;
   }
   const ageOutTimer = ageOutIntervalMs > 0 ? setInterval(() => {
@@ -300,15 +310,11 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
     }
   }, ageOutIntervalMs).unref() : null;
   let closing;
-  return { store, streamHub, matrixGateway, origin: `http://127.0.0.1:${server.address().port}`, close: () => closing ??= (async () => {
+  return { store, streamHub, matrixGateway, webConsole, webOrigin: webConsole?.origin ?? null,
+    origin: `http://127.0.0.1:${server.address().port}`, close: () => closing ??= (async () => {
     clearInterval(ageOutTimer);
     streamHub.close();
-    // Maintenance has already fenced new writes. A partial request or stalled
-    // client must not keep shutdown open until systemd kills the backend.
-    const deadline = setTimeout(() => server.closeAllConnections(), 1000); deadline.unref();
-    const httpClosed = new Promise(resolve => {
-      server.close(() => { clearTimeout(deadline); resolve(); }); server.closeIdleConnections();
-    });
-    try { await matrixGateway?.close(); } finally { await httpClosed; store.close(); }
+    const httpClosed = Promise.all([closeApi(), webConsole?.close()]);
+    try { await matrixGateway?.close(); } finally { try { await httpClosed; } finally { store.close(); } }
   })() };
 }
