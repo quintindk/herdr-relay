@@ -207,6 +207,7 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
       const snapshot = await binding.native.snapshot();
       if (!snapshot.idle || snapshot.inbox?.length) return;
       const invocation = { runId: execution.runId, messageId: `msg_${digest([execution.id, execution.runId])}`, priorMessageIds: snapshot.messages.map(message => message.id),
+        ...(snapshot.passiveShellIds?.length ? { priorShellIds: snapshot.passiveShellIds } : {}),
         ...(binding.prepareInvocation?.(snapshot) ?? {}),
         ...(binding.interactive && !binding.headlessSetupId && !execution.monitor ? { interactive: true,
           interactiveModelSelection: true, interactiveAgentSelection: true,

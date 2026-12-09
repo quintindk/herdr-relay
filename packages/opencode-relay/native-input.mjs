@@ -61,6 +61,29 @@ export function supportingInput(message, preceding) {
   return instructionInput(message) || completionInput(message, preceding) || continuationInput(message, preceding) || planReminderInput(message);
 }
 
+export const terminalShellStatuses = new Set(['exited', 'timeout', 'killed']);
+
+// TUI `!` shell output is passive context, not human input or a tool receipt.
+export function userShellCompletionInput(message, preceding, { allowedShellMessageIds, allowedShellIds } = {}) {
+  if (message?.type !== 'synthetic') return false;
+  const metadata = message.metadata;
+  if (metadata?.source !== 'shell' || typeof metadata.shellID !== 'string' || !/^sh_[A-Za-z0-9_-]+$/.test(metadata.shellID) ||
+    !['completed', 'failed', 'cancelled'].includes(metadata.state)) return false;
+  return !Object.hasOwn(metadata, 'herdrRelayInvocation') && !Object.hasOwn(metadata, 'notification') && !Object.hasOwn(metadata, 'synthetic') &&
+    (allowedShellIds?.has(metadata.shellID) || preceding.some(entry => entry?.type === 'shell' && entry.shellID === metadata.shellID && terminalShellStatuses.has(entry.status) &&
+      (!allowedShellMessageIds || allowedShellMessageIds.has(entry.id))));
+}
+
+export function passiveShellInboxItem(item, messages) {
+  return item?.type === 'synthetic' && userShellCompletionInput({ type: 'synthetic', metadata: item.payload?.metadata }, messages);
+}
+
+export function blockingInboxItems(inbox, messages, { idle = true } = {}) {
+  if (!Array.isArray(inbox)) return [];
+  if (!idle) return inbox;
+  return inbox.filter(item => !passiveShellInboxItem(item, messages));
+}
+
 // Native user input is collaboration only inside a verified interactive binding.
 // Relay/peer envelopes and synthetic prose never become human permission.
 export function humanInput(message) {

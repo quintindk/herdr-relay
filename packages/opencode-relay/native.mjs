@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path';
-import { supportingInput, humanInput, agentReference, agentSelectionInput, modelReference, modelSelectionInput } from './native-input.mjs';
+import { supportingInput, blockingInboxItems, userShellCompletionInput, humanInput, agentReference, agentSelectionInput, modelReference, modelSelectionInput } from './native-input.mjs';
 import { digest, normaliseIsoTimestamp, requireValue } from '../../src/protocol.mjs';
 import { SPAN_KIND, withSpan } from '../../src/telemetry.mjs';
 
@@ -123,7 +123,17 @@ export class NativeOpenCodeV2 {
       ]);
       check(active && typeof active === 'object' && !Array.isArray(active) && Array.isArray(inbox), 'invalid_native_response');
       const session = await this.verify();
-      return { messages, truncated: Boolean(truncated), idle: !active[this.identity.sessionId], inbox,
+      const idle = !active[this.identity.sessionId];
+      const blockingInbox = blockingInboxItems(inbox, messages, { idle });
+      // Persist IDs only for the items whose terminal shell was verified now.
+      // A later descending observation might not include that older entry.
+      const passiveShellIds = new Set();
+      if (blockingInbox.length < inbox.length) {
+        const blocking = new Set(blockingInbox);
+        for (const item of inbox) if (!blocking.has(item)) passiveShellIds.add(item.payload.metadata.shellID);
+      }
+      return { messages, truncated: Boolean(truncated), idle, inbox: blockingInbox,
+        ...(passiveShellIds.size ? { passiveShellIds: [...passiveShellIds] } : {}),
         ...(agentReference(session.agent) ? { agent: session.agent } : {}),
         ...(session.model ? { model: structuredClone(session.model) } : {}) };
     });
@@ -159,10 +169,14 @@ export function observeV2(snapshot, invocation) {
   if (index < 0) return { state: 'uncertain', reason: 'message_not_observed' };
   const user = snapshot.messages[index];
   if (user.type !== 'user' || user.text !== invocation.prompt) return { state: 'conflict', reason: 'message_payload_mismatch' };
+  const priorIds = new Set(invocation.priorMessageIds ?? []), priorShellIds = new Set(invocation.priorShellIds ?? []);
+  const priorShell = { allowedShellMessageIds: priorIds, allowedShellIds: priorShellIds };
   if (invocation.interactive === true) {
     const unexpected = snapshot.messages.slice(0, index).find((message, offset) =>
       ['user', 'synthetic', 'shell', 'location-switched', 'agent-switched', 'model-switched'].includes(message.type) &&
-      !invocation.priorMessageIds.includes(message.id) && !supportingInput(message, snapshot.messages.slice(0, offset)));
+      !priorIds.has(message.id) &&
+      !supportingInput(message, snapshot.messages.slice(0, offset)) &&
+      !userShellCompletionInput(message, snapshot.messages.slice(0, offset), priorShell));
     if (unexpected) return { state: 'conflict', reason: 'concurrent_native_input', inputId: unexpected.id, inputType: unexpected.type };
     let anchor = index;
     const inputs = [], modelSelections = [], agentSelections = [];
@@ -232,8 +246,9 @@ export function observeV2(snapshot, invocation) {
   const end = terminalOffset < 0 ? snapshot.messages.length : index + 1 + terminalOffset;
   const foreign = snapshot.messages.slice(0, end).find((message, offset) =>
     ['user', 'synthetic', 'shell', 'location-switched', 'agent-switched', 'model-switched'].includes(message.type) &&
-    message.id !== invocation.messageId && !invocation.priorMessageIds.includes(message.id) &&
-    !supportingInput(message, snapshot.messages.slice(index + 1, offset)));
+    message.id !== invocation.messageId && !priorIds.has(message.id) &&
+    !supportingInput(message, snapshot.messages.slice(index + 1, offset)) &&
+    !(offset < index && userShellCompletionInput(message, snapshot.messages.slice(0, offset), priorShell)));
   if (foreign) return { state: 'conflict', reason: 'concurrent_native_input', inputId: foreign.id, inputType: foreign.type };
   if (terminalOffset < 0 || !snapshot.idle || snapshot.inbox.length) return { state: 'observed', reason: 'awaiting_terminal_response' };
   const terminal = snapshot.messages[end];

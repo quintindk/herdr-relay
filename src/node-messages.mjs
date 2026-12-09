@@ -72,6 +72,7 @@ export async function deliverAgentMessage(journal, api, resolveBinding, initial,
     const header = ownerMessage ? `Relay owner ${message.kind} ${message.id} from ${message.sender.name || 'Owner'}`
       : `Relay peer ${message.kind} ${message.id} from ${message.sender.name} (${message.sender.agentId})`;
     const invocation = { messageId: `msg_${digest(['agent-message', message.id])}`, priorMessageIds: snapshot.messages.map(m => m.id),
+      ...(snapshot.passiveShellIds?.length ? { priorShellIds: snapshot.passiveShellIds } : {}),
       ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: new Date(clock()).toISOString(), noticeKind: 'message',
       prompt: `${header}:\n` +
         `${message.subject ? `Subject: ${message.subject}\n` : ''}${message.body}\n` +

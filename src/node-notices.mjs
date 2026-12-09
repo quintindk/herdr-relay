@@ -56,6 +56,7 @@ export async function tickAgentNotices(journal, api, resolveBinding, { observati
               ? `Relay Grants outcome for request ${permission.id}: ${permission.state}. Check relay_interactive_status and continue if ready.\n`
               : `Relay question ${question.id} (rev ${question.revision}, task ${question.taskId}):\n${question.prompt}\nUse relay_questions, relay_agent_answer, or relay_agent_forward.\n`;
       const invocation = { messageId: `msg_${digest(['notice', notice.id])}`, priorMessageIds: snapshot.messages.map(message => message.id),
+        ...(snapshot.passiveShellIds?.length ? { priorShellIds: snapshot.passiveShellIds } : {}),
         ...(notice.kind === 'run_result' ? { runResultNotice: notice.occurrenceId } : {}),
         ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: new Date(clock()).toISOString(), noticeKind: notice.kind ?? 'question',
         prompt: body + (binding.agentInstructions?.() ?? '') };

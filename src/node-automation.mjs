@@ -405,6 +405,7 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       const snapshot = await binding.native.snapshot();
       if (!snapshot.idle || snapshot.inbox?.length) continue;
       const invocation = { runId: work.execution.runId, messageId: `msg_${digest([occurrence.id, work.execution.runId])}`, priorMessageIds: snapshot.messages.map(message => message.id),
+        ...(snapshot.passiveShellIds?.length ? { priorShellIds: snapshot.passiveShellIds } : {}),
         ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: now(), prompt:
           `Relay ${work.answer ? 'scheduled continuation' : 'local occurrence'} ${occurrence.id}.\n${occurrence.definition.instructions}\n${work.answer ? `Answer: ${work.answer.body}\n` : ''}${binding.workerInstructions?.(work.execution) ?? ''}` };
       work = journal.save({ ...work, invocation, state: 'intent' }); saveOccurrence('admitted', recoveredAdmission());
@@ -421,6 +422,7 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
         targetNodeId: journal.nodeId, state: 'accepted', instructions: occurrence.definition.instructions, localOccurrence: true,
         cancellationRequested: false };
       const invocation = { runId: execution.runId, messageId: `msg_${digest(occurrence.id)}`, priorMessageIds: snapshot.messages.map(message => message.id),
+        ...(snapshot.passiveShellIds?.length ? { priorShellIds: snapshot.passiveShellIds } : {}),
         ...(binding.prepareInvocation?.(snapshot) ?? {}),
         prompt: `Relay local occurrence ${occurrence.id}.\n${execution.instructions}\n${binding.workerInstructions?.(execution) ?? ''}`, createdAt: now() };
       journal.transaction(() => {

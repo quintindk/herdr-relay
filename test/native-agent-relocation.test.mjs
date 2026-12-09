@@ -19,10 +19,11 @@ async function fixture(t) {
   const api = nativeBackendClient({ url: backend.origin, token });
   const session = { id: 'existing-chat', projectID: 'old-project', location: { directory: old }, time: { created: 1 },
     model: { providerID: 'provider', id: 'model' }, permissions: [{ action: '*', resource: '*', effect: 'ask' }] };
-  const f = { root, old, target, backend, owner, api, session, busy: false };
+  const f = { root, old, target, backend, owner, api, session, busy: false, inbox: [], messages: [] };
   const client = { server: { info: async () => ({ version: '2.1.0' }) }, session: { get: async () => structuredClone(session),
-    active: async () => f.busy ? { [session.id]: {} } : {}, inbox: { list: async () => [] },
-    update: () => assert.fail('Do not change native policy or model'), create: () => assert.fail('Do not create a replacement chat') } };
+    active: async () => f.busy ? { [session.id]: {} } : {}, inbox: { list: async () => f.inbox },
+    update: () => assert.fail('Do not change native policy or model'), create: () => assert.fail('Do not create a replacement chat') },
+    message: { list: async () => ({ data: f.messages, cursor: {} }) } };
   const dependencies = { discover: async () => ({ url: 'http://127.0.0.1:4096', auth: { type: 'basic', username: 'opencode', password: 'fixture-native-password' } }), makeClient: () => client };
   const input = { configFile: join(root, 'node.json'), directory: old, sessionId: session.id, name: 'Blender', reserved: true,
     transport: 'tools', backend: { url: backend.origin }, api };
@@ -108,6 +109,17 @@ test('forks, native activity, changed previews and unresolved local evidence can
   await assert.rejects(f.preview(), { code: 'agent_busy' });
   assert.equal(f.backend.store.get('agent', f.first.agentId).directory, f.old);
   assert.equal(f.receivers.receiver(f.first.agentId).generation, 1);
+});
+
+test('relocation allows passive shell output but not queued user input', async t => {
+  const f = await fixture(t);
+  f.messages.push({ id: 'shell-message', type: 'shell', shellID: 'sh_pull', status: 'exited' });
+  f.inbox.push({ type: 'synthetic', payload: { metadata: { source: 'shell', shellID: 'sh_pull', state: 'completed' } } });
+  const preview = await f.preview();
+  f.inbox.push({ type: 'user' });
+  await assert.rejects(f.apply(preview), { code: 'native_session_busy' });
+  f.inbox.pop();
+  assert.equal((await f.apply(preview)).state, 'relocated');
 });
 
 test('racing backend work refuses the move atomically and restores the original local receiver', async t => {

@@ -6,6 +6,7 @@ import { NodeJournal, commandWorkId } from './node-journal.mjs';
 import { NativeReceivers } from './native-receivers.mjs';
 import { createPrivateJson } from './private-files.mjs';
 import { definitivePublicationRefusal } from './publication-outcomes.mjs';
+import { NativeOpenCodeV2 } from '../packages/opencode-relay/native.mjs';
 
 export async function relocateInteractive(input, dependencies = {}) {
   requireValue(input.api && input.agentId && input.sessionId && typeof input.previousDirectory === 'string' &&
@@ -47,8 +48,8 @@ export async function relocateInteractive(input, dependencies = {}) {
         .some(row => ids.has(commandWorkId(JSON.parse(row.data).command)) && !definitivePublicationRefusal(row)) &&
         !journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all().some(row => JSON.parse(row.data).bindingId === old.id),
       'agent_busy', 'Resolve uncertain publications and notices before relocating', 409);
-      const [active, inbox] = await Promise.all([native.client.session.active(), native.client.session.inbox.list({ sessionID: input.sessionId })]);
-      requireValue(active && !Array.isArray(active) && !active[input.sessionId] && Array.isArray(inbox) && !inbox.length,
+      const { idle, inbox } = await new NativeOpenCodeV2(native.client, native.identity).snapshot();
+      requireValue(idle && !inbox.length,
         'native_session_busy', 'Wait for the existing native turn and pending input to settle');
       const operation = { agentId: input.agentId, nodeId: config.nodeId, previousDirectory: enrolment.directory,
         directory: native.identity.directory, expectedGeneration: current.generation, previousBindingId: old.id, identity: native.identity,

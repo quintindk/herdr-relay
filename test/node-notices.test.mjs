@@ -8,6 +8,7 @@ import { tickNode } from '../src/node-execution.mjs';
 import { DEFAULT_NOTICE_OBSERVATION_TIMEOUT_MS, NodeJournal } from '../src/node-journal.mjs';
 import { tickAgentNotices } from '../src/node-notices.mjs';
 import { NodeRunResultMessages } from '../src/node-run-result-messages.mjs';
+import { NativeOpenCodeV2, observeV2 } from '../packages/opencode-relay/native.mjs';
 import { installLocalSchedule } from '../src/node-schedules.mjs';
 import { inspectDatabase } from '../src/upgrade-safety.mjs';
 
@@ -99,6 +100,39 @@ function outcomeNotice(journal, patch = {}) {
   journal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run(notice.id, notice.state, JSON.stringify(notice));
   return notice;
 }
+
+test('notice delivery settles after OpenCode flushes verified passive shell output before the notice prompt', async t => {
+  const journal = new NodeJournal(':memory:', { nodeId: 'node', instanceId: 'backend' });
+  t.after(() => journal.close());
+  outcomeNotice(journal, { state: 'pending', invocation: undefined, executionId: 'execution', outcome: 'completed' });
+  const metadata = { source: 'shell', shellID: 'sh_pull', state: 'completed' };
+  const messages = [{ id: 'shell', type: 'shell', shellID: metadata.shellID, status: 'exited' }];
+  const inbox = [{ type: 'synthetic', payload: { text: 'Already up to date.', metadata } }];
+  const identity = { sessionId: 'chat', projectId: 'project', directory: '/workspace', createdAt: 1 };
+  const session = { id: identity.sessionId, projectID: identity.projectId, location: { directory: identity.directory }, time: { created: identity.createdAt } };
+  let sends = 0;
+  const native = new NativeOpenCodeV2({
+    session: { get: async () => session, active: async () => ({}), inbox: { list: async () => inbox },
+      prompt: async ({ id, text, metadata: promptMetadata }) => {
+        sends++;
+        const [output] = inbox.splice(0);
+        messages.push({ id: 'shell-output', type: 'synthetic', ...output.payload },
+          { id, type: 'user', text, metadata: promptMetadata }, { id: 'terminal', type: 'idle', outcome: 'succeeded' });
+      } },
+    message: { list: async () => ({ data: messages.slice(), cursor: {} }) },
+  }, identity);
+  const binding = { id: 'binding', identity, native, observe: observeV2 };
+  const tick = () => tickAgentNotices(journal, async () => assert.fail('Outcome notices need no backend request'), async () => binding);
+  await tick();
+  const notice = JSON.parse(journal.db.prepare('SELECT data FROM notices').get().data);
+  assert.deepEqual(notice.invocation.priorShellIds, [metadata.shellID]);
+  assert.notEqual(notice.invocation.interactive, true);
+  assert.equal(notice.state, 'settled');
+  assert.equal(notice.error, null);
+  assert.deepEqual(notice.observation, finished);
+  await tick();
+  assert.equal(sends, 1);
+});
 
 function noticeFixture(t, state = 'observing', kind) {
   const backend = kind === 'execution' ? new BackendStore(':memory:') : null;
