@@ -74,9 +74,10 @@ Lost replies and process reopen do not justify another key or duplicate message.
 `state: recorded` confirms durable storage, **not that the human has read it**.
 The original send receipt remains historical after a later read acknowledgement.
 
-Incoming peer messages and online result notices do not authorise forwarding new
-messages to the owner. There is no automatic reply chain, email delivery, toast
-subscription, state watcher or cron created by this feature.
+An agent woken by a peer message or status can use `relay_owner_message` to post
+a concise Inbox update. The incoming notice grants no new work authority.
+Sending an Inbox update does not create an automatic reply, email, toast
+subscription, state watcher or cron.
 
 Upgrade the backend, sending node, Relay plugin and CLI/TUI to **0.2.10** to use
 the complete path. An older backend is refused before a send is queued. Protocol

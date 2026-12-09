@@ -518,7 +518,7 @@ test('admission/receipts are recipient-node-only and do not accept stale binding
   assert.throws(() => f.cmd(f.nodes.target, 'fake-delivered', 'message.progress', { id: 'message-one', expectedRevision: 1, nativeMessageId: 'msg_exact', state: 'delivered', evidence: 'Trust me' }), { code: 'message_delivery_ineligible' });
 });
 
-test('enrolled tools send messages after execution completion, read only their own inbox/sent records and forbid automatic reply loops', async t => {
+test('enrolled tools can send fresh peer messages during an incoming notice, with a per-notice fan-out limit', async t => {
   const f = fixture(t), sourceJournal = new NodeJournal(':memory:', { nodeId: 'source', instanceId: f.store.instance });
   t.after(() => sourceJournal.close());
   sourceJournal.db.prepare('INSERT INTO settings VALUES (?,?)').run('receiver:source', JSON.stringify({ state: 'active', bindingId: 'binding-source', generation: 1 }));
@@ -530,7 +530,7 @@ test('enrolled tools send messages after execution completion, read only their o
       ...(url.searchParams.has('limit') ? { limit: Number(url.searchParams.get('limit')) } : {}) });
     return messageParticipant(f.store, f.nodes.source, f.store.get('message', url.pathname.split('/').at(-1)));
   };
-  const service = await startNodeService({ journal: sourceJournal, socketPath, api,
+  const service = await startNodeService({ journal: sourceJournal, socketPath, api, getBackendFeatures: async () => ({ agentMessageReplies: true }),
     workers: [{ agentId: 'source', sessionId: 'ses_source', bindingId: 'binding-source', bindingRevision: 1, token: 'fixture' }] });
   t.after(() => service.close());
   const contextFile = join(f.root, 'worker.json');
@@ -547,12 +547,78 @@ test('enrolled tools send messages after execution completion, read only their o
   assert.equal((await invoke('relay_message_inspect', { id: sent.receipt.id })).state, 'queued');
   const connection = { socketPath, token: 'fixture' };
   await assert.rejects(call(connection, 'POST', '/agent/message-send', { key: 'spoof', recipientAgentId: 'target', body: 'Hi', senderAgentId: 'target' }), { code: 'invalid_request' });
-  sourceJournal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run('incoming', 'observing', JSON.stringify({ kind: 'message', bindingId: 'binding-source' }));
-  await assert.rejects(invoke('relay_message_send', { key: 'auto-reply', recipientAgentId: 'target', body: 'Acknowledged' }), { code: 'message_reply_not_authorised' });
-  sourceJournal.db.prepare('DELETE FROM notices WHERE id=?').run('incoming');
+  const incoming = f.cmd(f.nodes.target, 'incoming', 'message.send', { id: 'incoming-status', senderAgentId: 'target',
+    sourceConversationId: 'ses_target', sourceBindingRevision: 1, recipientAgentId: 'source', kind: 'status', body: 'Validation passed', replyPolicy: 'none' });
+  const insertNotice = (messageId, state) => sourceJournal.db.prepare('INSERT INTO notices VALUES (?,?,?)').run(`message:${messageId}`, state,
+    JSON.stringify({ kind: 'message', bindingId: 'binding-source', messageId }));
+  insertNotice(incoming.id, 'observing');
+  const followUp = { key: 'follow-up-0', recipientAgentId: 'foreign', kind: 'status', body: 'Peer validation passed', replyPolicy: 'none' };
+  const first = await invoke('relay_message_send', followUp);
+  assert.equal(first.state, 'recorded');
+  assert.equal(first.receipt.recipient.agentId, 'foreign');
+  assert.equal(first.receipt.replyToMessageId, undefined);
+  assert.deepEqual(await invoke('relay_message_send', followUp), first);
+  for (let i = 1; i < 10; i++) {
+    const result = await invoke('relay_message_send', { ...followUp, key: `follow-up-${i}`, recipientAgentId: i % 2 ? 'target' : 'foreign' });
+    assert.equal(result.state, 'recorded');
+  }
+  const overflow = { ...followUp, key: 'follow-up-10' };
+  await assert.rejects(call(connection, 'POST', '/agent/message-send', overflow), { code: 'message_fanout_limit', status: 429,
+    message: 'Too many outbound peer messages sent during a single incoming message notice' });
+  assert.equal(sourceJournal.receipt('message-send:source:follow-up-10'), null);
+  assert.deepEqual(await invoke('relay_message_send', followUp), first);
+  assert.equal((await invoke('relay_messages', { direction: 'sent' })).items.length, 11);
+  sourceJournal.db.prepare('DELETE FROM notices WHERE id=?').run(`message:${incoming.id}`);
+  insertNotice('next-incoming-status', 'uncertain');
+  assert.equal((await invoke('relay_message_send', overflow)).state, 'recorded');
   sourceJournal.db.prepare('UPDATE settings SET value=? WHERE key=?').run(JSON.stringify({ state: 'active', bindingId: 'new-binding', generation: 2 }), 'receiver:source');
   await assert.rejects(invoke('relay_message_send', { key: 'old-chat', recipientAgentId: 'target', body: 'Hi' }), { code: 'receiver_replaced' });
   assert.equal(f.store.all('task').length, 0); assert.equal(f.store.all('execution').length, 0);
+});
+
+test('fan-out tracking prunes completed notices without evicting active ones, and fails closed at capacity', async t => {
+  const f = fixture(t), { journal } = f, socketPath = join(f.root, 'fan-out.sock');
+  const workers = [];
+  const addWorker = agentId => {
+    const bindingId = `binding-${agentId}`, token = `token-${agentId}`;
+    journal.db.prepare('INSERT INTO settings VALUES (?,?)').run(`receiver:${agentId}`, JSON.stringify({ state: 'active', bindingId, generation: 1 }));
+    workers.push({ agentId, sessionId: `ses_${agentId}`, bindingId, bindingRevision: 1, token });
+    return { bindingId, send: key => call({ socketPath, token }, 'POST', '/agent/message-send', { key, recipientAgentId: 'foreign', body: 'Status update' }) };
+  };
+  const insert = journal.db.prepare('INSERT INTO notices VALUES (?,?,?)');
+  const notice = (id, { bindingId }, state = 'observing') => insert.run(id, state, JSON.stringify({ id, kind: 'message', bindingId }));
+  const settle = id => journal.db.prepare("UPDATE notices SET state='settled' WHERE id=?").run(id);
+  // Stub publication to isolate node fan-out from the backend recipient queue limit.
+  const service = await startNodeService({ journal, socketPath, workers, api: async (_method, _path, command) => ({ id: command.payload.id }) });
+  t.after(() => service.close());
+
+  const original = addWorker('original'), churn = addWorker('churn');
+  notice('original', original, 'uncertain');
+  for (let i = 0; i < 10; i++) assert.equal((await original.send(`outbound-${i}`)).state, 'recorded');
+  for (let i = 0; i < 256; i++) {
+    const id = `completed-${i}`;
+    notice(id, churn);
+    assert.equal((await churn.send(id)).state, 'recorded');
+    settle(id);
+  }
+  await assert.rejects(original.send('outbound-10'), { code: 'message_fanout_limit', status: 429,
+    message: 'Too many outbound peer messages sent during a single incoming message notice' });
+
+  for (let i = 0; i < 255; i++) {
+    const id = `active-${i}`, worker = addWorker(id);
+    notice(id, worker);
+    assert.equal((await worker.send('first')).state, 'recorded');
+  }
+  const overflow = addWorker('overflow');
+  notice('overflow', overflow);
+  await assert.rejects(overflow.send('first'), { code: 'message_fanout_limit', status: 429,
+    message: 'Too many active message notices tracking outbound peer fan-out' });
+  assert.equal(journal.receipt('message-send:overflow:first'), null);
+  assert.equal((await original.send('outbound-0')).state, 'recorded');
+  settle('active-0');
+  assert.equal((await overflow.send('first')).state, 'recorded');
+  await assert.rejects(original.send('outbound-10'), { code: 'message_fanout_limit', status: 429,
+    message: 'Too many outbound peer messages sent during a single incoming message notice' });
 });
 
 test('headless workers are allowed delegation, peer messaging, and agent discovery tools', t => {
