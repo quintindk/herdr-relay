@@ -8,6 +8,7 @@ import { headlessExecutionScope, headlessReferenceLookup } from './headless-task
 import { bootstrapNode, authoriseOperator } from './node-bootstrap.mjs';
 import { messageParticipant, queryMessages } from './agent-messages.mjs';
 import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { releaseVersion, compatibility } from './release-info.mjs';
 import { resolveTaskIdentity } from './task-identity.mjs';
 import { issueGrantApprovalSession, nodeGrantPolicy } from './grants.mjs';
@@ -16,6 +17,7 @@ import { agentDeletionPreview, deleteStaleAgents } from './agent-lifecycle.mjs';
 import { runResultDeliveryView, runResultDeliveryViews } from './run-result-notifications.mjs';
 import { authoriseAttachmentRead, authoriseBlobUpload, validateAttachmentSize } from './task-attachments.mjs';
 import { decodeAttachmentReceiptKey, pipeAttachmentDownload } from './attachment-transport.mjs';
+import { NodeStreamHub, NODE_STREAM_BODY_LIMIT, validateNodeStreamBatch } from './node-stream.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseBackendRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan, withSpanSync } from './telemetry.mjs';
 
@@ -25,10 +27,16 @@ const equal = (a, b) => {
 };
 
 export async function startBackend({ database, userId = 'owner', port = 0, ingressKeys = [], maintenanceFile, blobDirectory,
-  ageOutIntervalMs = 5 * 60 * 1000 }) {
+  ageOutIntervalMs = 5 * 60 * 1000, matrixConfig }) {
+  const stateDir = database === ':memory:' ? null : dirname(resolve(database));
+  const defaultMatrix = stateDir ? join(stateDir, 'matrix.json') : null;
+  const matrixInput = matrixConfig ?? (defaultMatrix && existsSync(defaultMatrix) ? defaultMatrix : null);
+  const matrix = matrixInput !== null && matrixInput !== false ? (await import('./matrix-config.mjs')).loadMatrixConfig(matrixInput) : null;
   const collect = telemetryEnabled();
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   const store = new BackendStore(database, { userId, blobDirectory });
+  const streamHub = new NodeStreamHub();
+  let matrixGateway;
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
     let requestBytes = 0, responseBytes = 0, commandAction, errorCode, failed = false;
     const endJson = value => {
@@ -36,6 +44,20 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
       if (collect && payload !== undefined) responseBytes = Buffer.byteLength(payload);
       res.end(payload);
     };
+    const readJson = limit => withSpan('http.body_read', {}, async bodySpan => {
+      const chunks = [];
+      try {
+        requireValue(Number(req.headers['content-length']) <= limit || req.headers['content-length'] === undefined,
+          'request_too_large', 'Request exceeds limit', 413);
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+          requestBytes += chunk.length;
+          requireValue(requestBytes <= limit, 'request_too_large', 'Request exceeds limit', 413);
+          chunks.push(chunk);
+        }
+        try { return JSON.parse(Buffer.concat(chunks).toString()); }
+        catch { throw new RelayError('invalid_json', 'JSON body required', 400); }
+      } finally { bodySpan.setAttribute('request_bytes', requestBytes); }
+    });
     try {
       if (urlError) throw urlError;
       const blobUpload = req.method === 'PUT' && /^\/v1\/blobs\/[^/]+$/.test(url.pathname);
@@ -47,6 +69,12 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
       });
       if (actor.scope?.kind === 'grant_approval') requireValue(req.method === 'GET' && url.pathname === '/v1/info' || req.method === 'POST' && url.pathname === '/v1/commands',
         'forbidden', 'Human Grants sessions are limited to grant decisions', 403);
+      let streamNodeId;
+      if ((req.method === 'GET' || req.method === 'POST') && /^\/v1\/nodes\/[^/]+\/stream$/.test(url.pathname)) {
+        try { streamNodeId = decodeURIComponent(url.pathname.split('/')[3]); }
+        catch { throw new RelayError('invalid_request', 'Invalid node path', 400); }
+        requireValue(actor.type === 'node' && actor.id === streamNodeId, 'forbidden', 'Node stream requires its own node credential', 403);
+      }
       const maintenance = Boolean(maintenanceFile && existsSync(maintenanceFile));
       requireValue(req.method === 'GET' || req.method === 'POST' && url.pathname === '/v1/interactive-repair-preview' || !maintenance,
         'maintenance', 'Backend upgrade maintenance is active. Retry the same immutable operation after it completes', 503);
@@ -57,9 +85,22 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
       let result;
       if (req.method === 'GET' && url.pathname === '/v1/info') result = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner,
         version: releaseVersion, compatibility, maintenance,
-        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true } };
+        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true, nodeEventStream: true, matrixGateway: Boolean(matrixGateway) } };
       else if (req.method === 'GET' && url.pathname === '/v1/identity') result = { type: actor.type, id: actor.id,
         credentialId: actor.credentialId, scope: actor.scope ?? null, instanceId: store.instance };
+      else if (streamNodeId !== undefined) {
+        requireValue(!url.search, 'invalid_query', 'Node stream takes no query parameters');
+        if (req.method === 'GET') {
+          streamHub.attachNodeStream(streamNodeId, req, res);
+          return;
+        }
+        const body = await readJson(NODE_STREAM_BODY_LIMIT);
+        validateNodeStreamBatch(body);
+        const agent = store.get('agent', body.agentId, false, false);
+        requireValue(agent?.nodeId === streamNodeId && !agent.deletedAt, 'forbidden', 'Agent is not enrolled on this node', 403);
+        requireValue(agent.remote === true, 'remote_disabled', 'Agent remote streaming is disabled', 403);
+        result = streamHub.ingestOutbound(streamNodeId, body);
+      }
       else if (req.method === 'GET' && /^\/v1\/agents\/[^/]+\/delete-preview$/.test(url.pathname)) {
         const id = decodeURIComponent(url.pathname.split('/')[3]);
         store.ownerOnly(actor); authoriseOperator(store, actor, 'agent.delete', { id });
@@ -169,20 +210,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
         if (['occurrence', 'notification'].includes(kind)) result = id ? runResultDeliveryView(store, result)
           : { ...result, items: runResultDeliveryViews(store, result.items) };
       } else if (req.method === 'POST' && ['/v1/commands', '/v1/interactive-repair-preview', '/v1/grants/ui-session', '/v1/node-credentials', '/v1/node-credentials/rotate', '/v1/node-bootstrap', '/v1/headless/read', '/v1/run-result-messages/take'].includes(url.pathname)) {
-        const chunks = await withSpan('http.body_read', {}, async bodySpan => {
-          const chunks = [];
-          try {
-            for await (const chunk of req) {
-              requestBytes += chunk.length;
-              requireValue(requestBytes <= 128 * 1024, 'request_too_large', 'Request exceeds limit', 413);
-              chunks.push(chunk);
-            }
-            return chunks;
-          } finally { bodySpan.setAttribute('request_bytes', requestBytes); }
-        });
-        let body;
-        try { body = JSON.parse(Buffer.concat(chunks).toString()); }
-        catch { throw new RelayError('invalid_json', 'JSON body required', 400); }
+        const body = await readJson(128 * 1024);
         if (url.pathname === '/v1/interactive-repair-preview') result = interactiveRepairPreview(store, actor, body);
         else if (url.pathname === '/v1/run-result-messages/take') {
           requireValue(body && Object.keys(body).length === 1 && Object.hasOwn(body, 'consumerId'), 'invalid_request', 'Only the current ephemeral consumer is supported');
@@ -226,7 +254,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
       if (failed) span.recordException(error);
       if (res.destroyed || res.headersSent) return;
       res.writeHead(error instanceof RelayError ? error.status : 500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
-        ...(req.method === 'PUT' && !req.complete ? { Connection: 'close' } : {}) });
+        ...(!req.complete && (req.method === 'PUT' || error.status === 413) ? { Connection: 'close' } : {}) });
       endJson({ code: errorCode, message: error instanceof RelayError ? error.message : 'Backend request failed' });
     } finally {
       const status = res.headersSent ? res.statusCode : undefined, durationMs = performance.now() - started;
@@ -250,8 +278,19 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
   server.requestTimeout = 120000;
   server.headersTimeout = 10000;
   try {
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
-  } catch (error) { store.close(); throw error; }
+    if (matrix?.enabled) {
+      const { startMatrixGateway } = await import('./matrix-gateway.mjs');
+      matrixGateway = await startMatrixGateway({ config: matrix, store, streamHub,
+        stateFile: stateDir ? join(stateDir, 'matrix-state.json') : undefined });
+    }
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+    });
+  } catch (error) {
+    try { await matrixGateway?.close(); } finally { streamHub.close(); store.close(); }
+    throw error;
+  }
   const ageOutTimer = ageOutIntervalMs > 0 ? setInterval(() => {
     try {
       if (!maintenanceFile || !existsSync(maintenanceFile)) deleteStaleAgents(store, { type: 'user', id: store.owner });
@@ -261,11 +300,15 @@ export async function startBackend({ database, userId = 'owner', port = 0, ingre
     }
   }, ageOutIntervalMs).unref() : null;
   let closing;
-  return { store, origin: `http://127.0.0.1:${server.address().port}`, close: () => closing ??= new Promise(resolve => {
+  return { store, streamHub, matrixGateway, origin: `http://127.0.0.1:${server.address().port}`, close: () => closing ??= (async () => {
     clearInterval(ageOutTimer);
+    streamHub.close();
     // Maintenance has already fenced new writes. A partial request or stalled
     // client must not keep shutdown open until systemd kills the backend.
     const deadline = setTimeout(() => server.closeAllConnections(), 1000); deadline.unref();
-    server.close(() => { clearTimeout(deadline); store.close(); resolve(); }); server.closeIdleConnections();
-  }) };
+    const httpClosed = new Promise(resolve => {
+      server.close(() => { clearTimeout(deadline); resolve(); }); server.closeIdleConnections();
+    });
+    try { await matrixGateway?.close(); } finally { await httpClosed; store.close(); }
+  })() };
 }

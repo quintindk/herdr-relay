@@ -39,7 +39,7 @@ test('legacy project-only error formatting still survives the real node/client t
   await assert.rejects(f.prepare(), error => {
     assert.equal(error.code, 'native_project_identity_changed'); assert.equal(error.status, 409);
     assert.match(error.message, /\[native_project_identity_changed\]/);
-    assert.match(error.message, /human.*\/relay-attach.*existing chat.*same Relay enrolment/);
+    assert.match(error.message, /human.*\/attach.*existing chat.*same Relay enrolment/);
     assert.match(error.message, /Wait for confirmed attachment/);
     assert.match(error.message, /original ID, key and payload.*existing worktree/);
     assert.match(error.message, /Do not recreate.*backend-admin CLI.*borrow credentials/);
@@ -69,7 +69,7 @@ test('a wider native identity mismatch stops before enqueue and does not recomme
   await assert.rejects(f.prepare(), error => {
     assert.equal(error.code, 'native_identity_mismatch'); assert.equal(error.status, 409);
     assert.match(error.message, /human to inspect/); assert.match(error.message, /Do not automatically reattach/);
-    assert.doesNotMatch(error.message, /\/relay-attach|different-private-workspace/); return true;
+    assert.doesNotMatch(error.message, /\/attach|different-private-workspace/); return true;
   });
   assert.equal(f.backendCalls.length, 0); assert.equal(f.journal.receipt(f.key), null);
 });
@@ -80,7 +80,7 @@ test('model-resolution failures have a distinct remedy without leaking the under
   await assert.rejects(f.prepare(), error => {
     assert.equal(error.code, 'native_model_unavailable'); assert.equal(error.status, 409);
     assert.match(error.message, /human to select a valid model/); assert.match(error.message, /original preparation ID, key and payload/);
-    assert.doesNotMatch(error.message, /private-provider-response|secret-token|\/relay-attach/); return true;
+    assert.doesNotMatch(error.message, /private-provider-response|secret-token|\/attach/); return true;
   });
   assert.equal(f.backendCalls.length, 0); assert.equal(f.journal.receipt(f.key), null);
 });
@@ -97,7 +97,7 @@ test('headless workers cannot turn attachment recovery advice into interactive p
   const f = await fixture(t); f.worker.headlessSetupId = 'headless-fixture';
   await assert.rejects(f.prepare(), error => {
     assert.equal(error.code, 'interactive_human_context_required'); assert.equal(error.status, 403);
-    assert.doesNotMatch(error.message, /\/relay-attach/); return true;
+    assert.doesNotMatch(error.message, /\/attach/); return true;
   });
   assert.equal(f.backendCalls.length, 0); assert.equal(f.journal.receipt(f.key), null);
 });

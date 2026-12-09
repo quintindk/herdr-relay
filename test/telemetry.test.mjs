@@ -1095,7 +1095,7 @@ test('agent launch forwards the active CLI parent and password to the invoked Op
     console.log(JSON.stringify({ parent: process.env.TRACEPARENT, password: process.env.OPENCODE_PASSWORD, args: process.argv.slice(2) }));
   `, { mode: 0o700 });
   const traceId = '3'.repeat(32), upstream = '4'.repeat(16);
-  const fakeEnrol = `export const enrolInteractive = () => {}, attachInteractive = () => {}, listEnrolments = () => {}, configureInteractiveNode = () => {};
+  const fakeEnrol = `export const enrolInteractive = () => {}, attachInteractive = () => {}, listEnrolments = () => {}, activeAgentPages = () => {}, configureInteractiveNode = () => {};
     export const launchInteractive = () => ({ configFile: '/unused', sessionId: 'fixture-session', nativeUrl: 'http://127.0.0.1:3211' });
     export const nativeConnection = () => ({ url: 'http://127.0.0.1:3211', password: 'fixture-launch-password' });`;
   const fakeProcess = `import { execFileSync as real } from 'node:child_process';

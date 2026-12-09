@@ -23,11 +23,11 @@ try:
     sent = False
     next_attempt = time.monotonic() + 5
     notified = False
-    decision_sent = False
     new_chat_sent = False
-    inbox_steps = set()
+    enrolment_steps = set()
     while child.poll() is None and time.monotonic() < deadline:
         if config.get("passiveUntil") and os.path.exists(config["passiveUntil"]):
+            notified = True
             break
         if select.select([master], [], [], 0.1)[0]:
             try:
@@ -44,11 +44,12 @@ try:
                 events = [json.loads(line) for line in handle if line.strip()]
             event = next((event for event in events if all(event.get(key) == value
                          for key, value in config["passiveEvent"].items())), None)
-            if event and str(event[config["outputField"]]).encode("utf-8") in output:
+            if (event and (not config.get("outputField") or str(event[config["outputField"]]).encode("utf-8") in output)
+                    and (not config.get("screenIncludes") or config["screenIncludes"].encode("utf-8") in output)):
                 notified = True
                 break
-        if not config.get("passiveEvent") and time.monotonic() >= next_attempt and os.path.exists(config["evidenceFile"]):
-            command = b"/relay-enrol" if config.get("enrol") else b"/relay-attach" if config.get("attach") else b"/relay-reminders" if config.get("reminder") else b"/relay-reviews" if config.get("review") else b"/relay-decisions" if config.get("proposals") else b"/relay-questions" if config.get("inbox") else b"/relay-diagnostic-confirm" if config.get("decision") else b"/relay-status"
+        if (config.get("enrol") or config.get("attach")) and time.monotonic() >= next_attempt and os.path.exists(config["evidenceFile"]):
+            command = b"/enrol" if config.get("enrol") else b"/attach"
             os.write(master, b"\x15" + command)
             time.sleep(0.5)
             os.write(master, b"\r")
@@ -57,47 +58,19 @@ try:
         if sent and os.path.exists(config["evidenceFile"]):
             with open(config["evidenceFile"], encoding="utf-8") as handle:
                 evidence = handle.read()
-                if config.get("enrol") or config.get("attach"):
-                    for step, keys in [("enrolment_name", b"TUI fixture agent\r"), ("enrolment_confirm", b"\r")]:
-                        if ('"type":"' + step + '"') in evidence and step not in inbox_steps:
-                            time.sleep(0.5)
-                            os.write(master, keys)
-                            inbox_steps.add(step)
-                            next_attempt = deadline
-                    if config.get("autoNewChat") and '"type":"receiver_attached"' in evidence and not new_chat_sent:
+                for step, keys in [("enrolment_name", b"TUI fixture agent\r"), ("enrolment_confirm", b"\r"),
+                                   ("enrolment_remote_prompt", b"\r" if config.get("matrixRemote") else b"\x1b")]:
+                    if ('"type":"' + step + '"') in evidence and step not in enrolment_steps:
                         time.sleep(0.5)
-                        with open(config["newChatTrigger"], "w", encoding="utf-8") as trigger:
-                            trigger.write("create")
-                        new_chat_sent = True
-                if config.get("inbox"):
-                    for step, keys in [("inbox_select", b"\r"), ("inbox_answer", b"South Africa North\r"), ("inbox_confirm", b"\r")]:
-                         if ('"type":"' + step + '"') in evidence and step not in inbox_steps:
-                            if step == 'inbox_confirm' and config.get('confirmationGate') and not os.path.exists(config['confirmationGate']):
-                                continue
-                            time.sleep(0.5)
-                            os.write(master, keys)
-                            inbox_steps.add(step)
-                            next_attempt = deadline
-                if config.get("proposals"):
-                    for step in ["proposal_select", "proposal_confirm"]:
-                        if ('"type":"' + step + '"') in evidence and step not in inbox_steps:
-                            time.sleep(0.5)
-                            os.write(master, b"\r")
-                            inbox_steps.add(step)
-                            next_attempt = deadline
-                if config.get("review"):
-                    for step, keys in [("inbox_select", b"\r"), ("review_choice", b"\r"), ("review_reason", b"Fixture review verified\r"), ("inbox_confirm", b"\r")]:
-                        if ('"type":"' + step + '"') in evidence and step not in inbox_steps:
-                            time.sleep(0.5)
-                            os.write(master, keys)
-                            inbox_steps.add(step)
-                            next_attempt = deadline
-                if config.get("decision") and '"type":"decision_displayed"' in evidence and not decision_sent:
+                        os.write(master, keys)
+                        enrolment_steps.add(step)
+                        next_attempt = deadline
+                done = '"type":"receiver_attached"'
+                if config.get("autoNewChat") and done in evidence and not new_chat_sent:
                     time.sleep(0.5)
-                    os.write(master, b"\r")
-                    decision_sent = True
-                    next_attempt = deadline
-                done = '"type":"receiver_attached"' if config.get("enrol") or config.get("attach") else '"type":"human_decision_refused"' if config.get('expectRefused') else '"type":"human_decision"' if config.get("inbox") or config.get("proposals") or config.get("review") else '"type":"decision"' if config.get("decision") else '"type":"notification"'
+                    with open(config["newChatTrigger"], "w", encoding="utf-8") as trigger:
+                        trigger.write("create")
+                    new_chat_sent = True
                 attachment_ready = True
                 if config.get("requireAttachmentSidebar"):
                     events = [json.loads(line) for line in evidence.splitlines() if line.strip()]
@@ -132,3 +105,4 @@ finally:
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
     os.close(master)
+sys.exit(0 if notified else 1)

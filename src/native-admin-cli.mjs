@@ -14,7 +14,8 @@ import { compactBackendDatabase, compactNodeDatabase } from './database-compact.
 
 export const adminHelp = `Installed-release administration (no checkout scripts required):
   backend install [--state-dir DIR] [--port PORT] [--dry-run]
-  backend init|run --state-dir DIR [--port PORT]
+  backend init --state-dir DIR
+  backend run --state-dir DIR [--port PORT] [--matrix-config FILE]
   backend backup --output NEW_FILE [--state-dir DIR]
   backend compact [--state-dir DIR] [--apply] [--keep-original]
   backend status|inventory --context ROOT_OWNER_JSON
@@ -34,7 +35,7 @@ No command here clears backend state, upgrades OpenCode or imports tasks implici
 Compaction is read-only by default. Stop the relevant service before using --apply.
 Join bundles contain separate scoped daemon/human credentials, never Evo's root owner token.`;
 
-const defaultBackendState = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'herdr-relay-backend');
+export const defaultBackendState = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'herdr-relay-backend');
 export function inventoryProjection(snapshot) {
   return { instanceId: snapshot.instanceId, counts: Object.fromEntries(Object.entries(snapshot.collections).map(([k, rows]) => [k, rows.length])),
     outstandingExecutions: snapshot.collections.execution.filter(e => !['completed', 'cancelled', 'failed', 'rejected'].includes(e.state)).map(e => ({ id: e.id, state: e.state })),
@@ -51,13 +52,13 @@ export async function nativeAdmin(args) {
   if (args.includes('--help')) { console.log(adminHelp); return true; }
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     ...Object.fromEntries(['context', 'state-dir', 'port', 'output', 'key', 'name', 'url', 'bundle', 'config', 'transport', 'max-agents', 'config-dir',
-      'session', 'evidence-file', 'access', 'herdr-config'].map(k => [k, { type: 'string' }])),
+      'session', 'evidence-file', 'access', 'herdr-config', 'matrix-config'].map(k => [k, { type: 'string' }])),
     root: { type: 'string', multiple: true },
     ...Object.fromEntries(['dry-run', 'local-user', 'here', 'replace-context', 'replace-modified', 'backend-only', 'apply', 'keep-original'].map(k => [k, { type: 'boolean' }])),
   } });
   requireValue(positionals.length === (group === 'doctor' ? 1 : 2), 'invalid_request', 'Unexpected administrative positional arguments');
   const permitted = group === 'doctor' ? ['config', 'context', 'backend-only'] : {
-    'backend:install': ['state-dir', 'port', 'dry-run'], 'backend:init': ['state-dir'], 'backend:run': ['state-dir', 'port'],
+    'backend:install': ['state-dir', 'port', 'dry-run'], 'backend:init': ['state-dir'], 'backend:run': ['state-dir', 'port', 'matrix-config'],
     'backend:backup': ['state-dir', 'output'], 'backend:status': ['context'], 'backend:inventory': ['context'],
     'backend:compact': ['state-dir', 'apply', 'keep-original'],
     'backend:ingress-check': ['url', 'context', 'access'],

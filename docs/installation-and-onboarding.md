@@ -171,8 +171,8 @@ lingering is an explicit OS administration choice, not a Relay installation effe
 
 ## 6. Enrol and use receiving chats
 
-Use `/relay-enrol` in an intended OpenCode workspace. It creates a durable
-workspace/role agent and attaches the exact receiving chat. Use `/relay-attach` for
+Use `/enrol` in an intended OpenCode workspace. It creates a durable
+workspace/role agent and attaches the exact receiving chat. Use `/attach` for
 a replacement chat rather than creating another agent. Enrolment alone does not
 dispatch work, change model permissions or grant provisioning authority.
 

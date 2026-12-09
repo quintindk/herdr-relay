@@ -51,7 +51,7 @@ Current nodes accept `projectID` changes when the OpenCode session ID, directory
 and creation time still match. Older nodes can return
 `native_project_identity_changed` and stop interactive preparation before enqueue:
 
-1. Ask the human to run `/relay-attach` in the **existing initiating chat** and
+1. Ask the human to run `/attach` in the **existing initiating chat** and
    confirm the **same Relay enrolment**. Do not enrol a duplicate agent.
 2. Wait for the attachment to be confirmed. The error does not authorise an agent
    to update identity pins, change permissions or perform attachment itself.

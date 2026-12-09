@@ -9,6 +9,7 @@ import { NodeJournal } from './node-journal.mjs';
 import { NativeReceivers } from './native-receivers.mjs';
 import { canonicalDirectory } from './interactive-contract.mjs';
 import { writePrivateJson as writePrivate } from './private-files.mjs';
+import { validateMatrixUsername } from './matrix-identity.mjs';
 
 export const nativeNodeConfig = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'herdr-relay-native/node.json');
 const deletedAgentError = () => new RelayError('agent_deleted', 'Agent was deleted. Re-enrol a new agent for this workspace', 410);
@@ -83,8 +84,12 @@ function openRegistry(config, instanceId) {
 // BEFORE credential issuance so a lost reply never creates another node or agent.
 export async function enrolInteractive(input, dependencies = {}) {
   return withSpan('enrol.interactive', { 'session.id': input.sessionId }, async () => {
+    const { remote = false, matrixUsername } = input;
     requireValue(input.reserved === true && input.sessionId && input.directory && input.api && input.backend,
       'invalid_enrolment', 'Explicit standing reservation, owner context and exact native session required');
+    requireValue(typeof remote === 'boolean', 'invalid_enrolment', 'remote must be boolean');
+    requireValue(remote || matrixUsername === undefined, 'invalid_enrolment', 'Matrix username requires remote access');
+    if (matrixUsername !== undefined) validateMatrixUsername(matrixUsername);
     const transport = input.transport ?? 'tools';
     requireValue(['tools', 'cli'].includes(transport), 'invalid_worker_transport', 'Choose tools or cli');
     const configFile = resolve(input.configFile ?? nativeNodeConfig());
@@ -151,8 +156,14 @@ export async function enrolInteractive(input, dependencies = {}) {
         return receivers.enrol({ directory: native.identity.directory, name, transport });
       });
       existed = previous?.id === enrolment.id;
-      await input.api('POST', '/v1/commands', { key: `standing:${enrolment.id}`, action: 'agent.enrol',
-        payload: { id: enrolment.id, nodeId: config.nodeId, name, directory: native.identity.directory } });
+      // A previous enrolment may predate Matrix or have changed its remote
+      // settings since enrolment. Do not replay it under a different payload.
+      const agent = existingAgent?.id === enrolment.id ? existingAgent : await input.api('POST', '/v1/commands', {
+        key: `standing:${enrolment.id}`, action: 'agent.enrol', payload: { id: enrolment.id, nodeId: config.nodeId, name,
+          directory: native.identity.directory, ...(remote === true ? { remote: true,
+            ...(matrixUsername !== undefined ? { matrixUsername } : {}) } : {}) },
+      });
+      enrolment = receivers.put(`enrolment:${enrolment.id}`, { ...enrolment, remote: agent.remote === true, matrixUsername: agent.matrixUsername ?? null });
     } finally { journal.close(); }
     const attachment = await attachInteractive({ ...input, configFile, agentId: enrolment.id,
       key: input.key ?? `enrol-${digest([enrolment.id, input.sessionId])}`, expectedGeneration: input.expectedGeneration ?? 0 }, dependencies);
@@ -169,6 +180,21 @@ export async function listEnrolments({ configFile = nativeNodeConfig(), director
   });
 }
 
+export async function* activeAgentPages(api, { includeArchived = false } = {}) {
+  const seen = new Set();
+  let cursor;
+  do {
+    const query = new URLSearchParams({ limit: '500', ...(includeArchived ? { includeArchived: 'true' } : {}), ...(cursor ? { cursor } : {}) });
+    const page = await api('GET', `/v1/agents?${query}`);
+    yield page.items;
+    cursor = page.nextCursor;
+    if (cursor) {
+      requireValue(!seen.has(cursor) && seen.size < 1000, 'invalid_backend_response', 'Agent inventory pagination did not finish', 502);
+      seen.add(cursor);
+    }
+  } while (cursor);
+}
+
 async function readEnrolments({ configFile, directory, api }) {
   if (!existsSync(configFile)) return [];
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
@@ -181,13 +207,24 @@ async function readEnrolments({ configFile, directory, api }) {
       const agentId = JSON.parse(data).definition.targetAgentId;
       scheduleCounts.set(agentId, (scheduleCounts.get(agentId) ?? 0) + 1);
     }
-    return receivers.list('enrolment').filter(e => !directory || e.directory === realpathSync(directory)).map(e => {
+    const items = receivers.list('enrolment').filter(e => !directory || e.directory === realpathSync(directory));
+    const agents = new Map(), localIds = new Set(items.map(e => e.id));
+    if (localIds.size) for await (const page of activeAgentPages(api, { includeArchived: true })) {
+      for (const agent of page) if (localIds.has(agent.id)) agents.set(agent.id, agent);
+      if (agents.size === localIds.size) break;
+    }
+    return items.flatMap(e => {
       const receiver = receivers.receiver(e.id);
+      // A local ID is reserved before the backend accepts the enrolment. Hide
+      // unused reservations, but let existing receivers reconcile tombstones.
+      if (!receiver && !agents.has(e.id)) return [];
       const binding = receiver && receivers.get(`native-binding:${receiver.bindingId}`);
       const obligations = journal.openWorkForAgent(e.id);
-      return { ...e, nodeId: config.nodeId, receiver: receiver ? { ...receiver, conversationId: binding?.identity.sessionId } : null,
+      const agent = agents.get(e.id) ?? e;
+      return [{ ...e, remote: agent.remote === true, matrixUsername: agent.matrixUsername ?? null, matrixAvailable: info.features?.matrixGateway === true,
+        nodeId: config.nodeId, receiver: receiver ? { ...receiver, conversationId: binding?.identity.sessionId } : null,
         installedSchedules: scheduleCounts.get(e.id) ?? 0, obligations: obligations.map(w => ({ id: w.id, state: w.execution.state,
-          conversationId: w.nativeConversationId, recovery: w.recovery ?? null })) };
+          conversationId: w.nativeConversationId, recovery: w.recovery ?? null })) }];
     });
   } finally { journal.close(); }
 }

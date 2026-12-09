@@ -13,16 +13,17 @@ import { safeErrorCode } from './telemetry-policy.mjs';
 
 try {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
-    'state-dir': { type: 'string' }, config: { type: 'string' }, port: { type: 'string' }, user: { type: 'string' },
+    'state-dir': { type: 'string' }, config: { type: 'string' }, port: { type: 'string' }, user: { type: 'string' }, 'matrix-config': { type: 'string' },
   } });
   if (telemetryEnabled()) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   requireValue(['init', 'serve'].includes(positionals[0]) && values['state-dir'], 'invalid_request',
-    'Usage: node src/backend-cli.mjs init|serve --state-dir DIR [--config FILE] [--port PORT] [--user ID]');
+    'Usage: node src/backend-cli.mjs init|serve --state-dir DIR [--config FILE] [--port PORT] [--user ID] [--matrix-config FILE]');
   const directory = resolve(values['state-dir']);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const database = join(directory, 'backend.sqlite');
   const userId = values.user ?? 'owner';
   if (positionals[0] === 'init') {
+    requireValue(values['matrix-config'] === undefined, 'invalid_request', '--matrix-config is only supported when serving the backend');
     const path = join(directory, 'owner.json');
     requireValue(!existsSync(path), 'already_bootstrapped', 'Owner context already exists');
     const store = new BackendStore(database, { userId });
@@ -40,7 +41,8 @@ try {
     requireValue(Number.isInteger(port) && port >= 0 && port <= 65535, 'invalid_config', 'Invalid port');
     const unlock = serviceLock(directory);
     let backend;
-    try { backend = await startBackend({ database, userId, port, ingressKeys: config.ingressKeys, maintenanceFile: join(directory, 'maintenance.json') }); }
+    try { backend = await startBackend({ database, userId, port, ingressKeys: config.ingressKeys, maintenanceFile: join(directory, 'maintenance.json'),
+      matrixConfig: values['matrix-config'] }); }
     catch (error) { unlock(); throw error; }
     let stopping = false;
     const stop = () => {

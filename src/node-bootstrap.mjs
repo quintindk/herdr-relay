@@ -8,7 +8,7 @@ import { nodeGrantPolicy } from './grants.mjs';
 // owner operator may administer agents, schedules, tasks and grants across all
 // joined nodes of that owner, while still respecting each target node's trusted
 // roots and maxAgents ceiling.
-export const nodeOperatorActions = Object.freeze(['agent.enrol', 'agent.attach', 'agent.relocate', 'agent.rename', 'agent.delete', 'agent.lifecycle', 'agent.age_out', 'task.create', 'task.update', 'task.attach', 'task.detach', 'comment.create', 'reference.attach',
+export const nodeOperatorActions = Object.freeze(['agent.enrol', 'agent.attach', 'agent.relocate', 'agent.rename', 'agent.remote', 'agent.delete', 'agent.lifecycle', 'agent.age_out', 'task.create', 'task.update', 'task.attach', 'task.detach', 'comment.create', 'reference.attach',
   'execution.request', 'execution.cancel', 'execution.handback', 'execution.review', 'execution.monitor_review', 'question.answer', 'question.forward', 'question.close',
   'occurrence.review', 'notification.acknowledge', 'owner_message.read', 'schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications', 'review.grant', 'review.revoke', 'headless.grant', 'headless.revoke', 'headless.request', 'headless.contract_request']);
 
@@ -45,7 +45,9 @@ export function authoriseOperator(store, actor, action, payload) {
     requireValue(schedule.definition.intent === 'reminder' || policy.mode === 'localUser' || canonicalDirectory(directory) && withinRoots(directory, policy.roots),
       'operator_scope_mismatch', 'Schedule is outside the destination node trusted roots', 403);
   }
-  if (['agent.rename', 'agent.delete', 'agent.lifecycle'].includes(action)) {
+  if (['agent.rename', 'agent.remote', 'agent.delete', 'agent.lifecycle'].includes(action)) {
+    if (action === 'agent.remote') requireValue(typeof payload.id === 'string' && payload.id.length <= 256 && payload.id.length > 0,
+      'invalid_request', 'Exact bounded agent ID required');
     const agent = store.get('agent', payload.id, true, true);
     const policy = action === 'agent.delete' ? nodeGrantPolicy(store, agent.nodeId) : targetPolicy(store, agent.nodeId, scope);
     requireValue(policy.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, policy.roots),

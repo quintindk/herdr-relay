@@ -324,6 +324,11 @@ export class NodeJournal {
     });
   }
   work(id) { const row = this.db.prepare('SELECT data FROM work WHERE id=?').get(id); return row ? JSON.parse(row.data) : null; }
+  entity(kind, id) {
+    const row = this.db.prepare('SELECT data FROM cached_entities WHERE kind=? AND id=?').get(kind, id);
+    const entity = row ? JSON.parse(row.data).entity : null;
+    return kind === 'agent' && entity?.deletedAt ? null : entity;
+  }
   cached(kind) { return this.db.prepare('SELECT data FROM cached_entities WHERE kind=? ORDER BY id').all(kind).map(row => JSON.parse(row.data))
     .filter(item => kind !== 'agent' || !item.entity.deletedAt); }
   receipt(key) {

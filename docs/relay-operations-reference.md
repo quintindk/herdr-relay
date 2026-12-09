@@ -58,11 +58,11 @@ running release's supported commands.
   execution authority, readiness or a reservation. Match exact agent/node IDs,
   not names, hostname, directory similarity or recent activity.
 - Human-requested enrolment and attachment may use the native CLI bridge with an
-  exact inspected agent/chat, or `/relay-enrol` and `/relay-attach` when the human
+  exact inspected agent/chat, or `/enrol` and `/attach` when the human
   needs to choose a receiving conversation. Existing durable agents survive new human conversations.
   Reattach rather than creating another agent or deleting a journal.
 - A root chat moved by OpenCode retains its session ID but does not silently move
-  Relay's enrolled workspace. In that chat, `/relay-attach` or `/relay-enrol` offers
+  Relay's enrolled workspace. In that chat, `/attach` or `/enrol` offers
   **Move existing Relay enrolment** with both paths. Human CLI: `native agent relocate
   --agent ID --session ID --generation N --from-directory OLD --directory NEW
   --context OPERATOR_JSON`, then apply with the exact preview hash and stable key.
@@ -249,7 +249,7 @@ running release's supported commands.
 - Older nodes can return `native_project_identity_changed` during interactive
   preparation. Current nodes accept `projectID` changes when the session ID,
   directory and creation time match. If the error occurs, no request was queued.
-  Ask the human to run `/relay-attach` in the existing
+  Ask the human to run `/attach` in the existing
   initiating chat and confirm the same enrolment. Wait for confirmed attachment,
   then retry the original preparation ID, key and payload using the existing
   worktree. Do not attach automatically, create duplicates, alter identity pins,

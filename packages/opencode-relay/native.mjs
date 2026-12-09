@@ -26,9 +26,9 @@ export class NativeOpenCodeV2 {
     this.identity = structuredClone(identity);
   }
 
-  verify() {
+  verify(options) {
     return withSpan('opencode.session_verify', { kind: SPAN_KIND.CLIENT }, async span => {
-      const session = await this.client.session.get({ sessionID: this.identity.sessionId });
+      const session = await this.client.session.get({ sessionID: this.identity.sessionId }, options);
       requireValue(session?.id === this.identity.sessionId && typeof session.projectID === 'string' && session.projectID.trim() &&
         session.location?.directory === this.identity.directory && session.time?.created === this.identity.createdAt &&
         !session.time.archived && !session.revert, 'native_identity_mismatch',
@@ -40,10 +40,10 @@ export class NativeOpenCodeV2 {
 
   // Presence is not observation evidence. Do not page the transcript to learn
   // whether this exact chat is running.
-  availability() {
+  availability(options) {
     return withSpan('opencode.session_availability', { kind: SPAN_KIND.CLIENT }, async () => {
-      await this.verify();
-      const active = await this.client.session.active();
+      await this.verify(options);
+      const active = await this.client.session.active(options);
       check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
       return Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available';
     });

@@ -12,7 +12,7 @@ import { call } from './client.mjs';
 import { nativeBackendClient } from './backend-client.mjs';
 import { requireValue } from './protocol.mjs';
 import { previewCron } from './cron-schedule.mjs';
-import { enrolInteractive, attachInteractive, listEnrolments, launchInteractive, nativeConnection, configureInteractiveNode } from './native-enrol.mjs';
+import { enrolInteractive, attachInteractive, listEnrolments, activeAgentPages, launchInteractive, nativeConnection, configureInteractiveNode } from './native-enrol.mjs';
 import { nativeAdmin, adminHelp } from './native-admin-cli.mjs';
 import { boardContext } from './native-onboarding.mjs';
 import { readPrivateJson } from './private-files.mjs';
@@ -42,8 +42,9 @@ export const nativeHelp = `herdr-relay native (Tasks and Collaboration)
   headless provision|inspect --file MANIFEST_JSON [--config NODE_JSON] [--apply] [--schedule-output NEW_JSON]
   agent provision --file MANIFEST_JSON [--config NODE_JSON] [--apply] [--schedule-output NEW_JSON]  [native headless, plans by default]
   agent enrol --here|--session ID --reserved [--config PRIVATE_NODE_JSON] [--directory DIR] [--name NAME] [--transport tools|cli]
-    [--service-registration FILE] --context OWNER_JSON
+    [--remote [--matrix-username SLUG]] [--service-registration FILE] --context OWNER_JSON
   agent enrolments [--directory DIR] [--config PRIVATE_NODE_JSON] --context OWNER_JSON
+  agent remote enable|disable AGENT [--username SLUG] [--revision N] [--key KEY] [--context OWNER_JSON]
   agent attach --here|--session ID --agent ID --generation N --key KEY [--config PRIVATE_NODE_JSON] [--directory DIR] --context OWNER_JSON
   agent launch [--agent ID] [--directory DIR] [--config PRIVATE_NODE_JSON] [--key KEY] [--json] --context OWNER_JSON
   agent relocate --agent ID --session ID --generation N --from-directory OLD --directory NEW --context OWNER_JSON
@@ -114,8 +115,8 @@ export async function main(args) {
   }
   if (await nativeAdmin(args)) return;
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    ...Object.fromEntries(['context', 'file', 'key', 'revision', 'reason', 'cron', 'timezone', 'limit', 'cursor', 'config', 'directory', 'session', 'transport', 'service-registration', 'config-dir', 'evidence-file', 'name', 'agent', 'generation', 'reference', 'scope', 'inbox', 'requester', 'from-directory', 'preview-hash', 'output', 'mime', 'status'].map(k => [k, { type: 'string' }])),
-    help: { type: 'boolean' }, here: { type: 'boolean' }, reserved: { type: 'boolean' }, json: { type: 'boolean' }, apply: { type: 'boolean' }, force: { type: 'boolean' },
+    ...Object.fromEntries(['context', 'file', 'key', 'revision', 'reason', 'cron', 'timezone', 'limit', 'cursor', 'config', 'directory', 'session', 'transport', 'service-registration', 'config-dir', 'evidence-file', 'name', 'agent', 'generation', 'reference', 'scope', 'inbox', 'requester', 'from-directory', 'preview-hash', 'output', 'mime', 'status', 'matrix-username', 'username'].map(k => [k, { type: 'string' }])),
+    help: { type: 'boolean' }, here: { type: 'boolean' }, reserved: { type: 'boolean' }, json: { type: 'boolean' }, apply: { type: 'boolean' }, force: { type: 'boolean' }, remote: { type: 'boolean' },
   } });
   const [group, action, id, secondaryId] = positionals;
   if (values.help || !group) { console.log(`${nativeHelp}\n\n${adminHelp}`); return; }
@@ -126,12 +127,14 @@ export async function main(args) {
     catch { workspaceRename = { state: 'unconfirmed' }; }
     output({ ...result, workspaceRename });
   };
-  requireValue(positionals.length <= (group === 'task' && ['download', 'detach'].includes(action) ? 4 : 3), 'invalid_request', 'Unexpected positional arguments');
+  const agentRemote = group === 'agent' && action === 'remote';
+  requireValue(positionals.length <= (agentRemote || group === 'task' && ['download', 'detach'].includes(action) ? 4 : 3), 'invalid_request', 'Unexpected positional arguments');
   const allowed = group === 'node' && ['install', 'run'].includes(action) ? ['config']
     : group === 'node' && action === 'configure-interactive' ? ['config', 'file']
     : group === 'node' && action === 'ensure' ? ['config', 'session']
     : group === 'inbox' && action === 'install' ? ['context', 'here', 'session', 'config-dir', 'evidence-file']
-    : group === 'agent' && action === 'enrol' ? ['context', 'here', 'session', 'config', 'reserved', 'directory', 'transport', 'service-registration', 'name', 'key']
+    : group === 'agent' && action === 'enrol' ? ['context', 'here', 'session', 'config', 'reserved', 'directory', 'transport', 'service-registration', 'name', 'key', 'remote', 'matrix-username']
+    : agentRemote ? ['context', 'key', 'username', 'revision']
     : group === 'agent' && action === 'attach' ? ['context', 'here', 'session', 'config', 'directory', 'service-registration', 'agent', 'generation', 'key']
     : group === 'agent' && action === 'enrolments' ? ['context', 'config', 'directory']
     : group === 'agent' && action === 'relocate' ? ['context', 'session', 'agent', 'generation', 'from-directory', 'directory', 'config', 'service-registration', 'apply', 'key', 'preview-hash']
@@ -220,7 +223,33 @@ export async function main(args) {
     requireValue(!id && Boolean(values.here) !== Boolean(values.session), 'invalid_request', 'Choose --here or --session ID');
     await presentAttachment(await enrolInteractive({ configFile: values.config, sessionId: values.here ? process.env.OPENCODE_SESSION_ID : values.session,
       directory: values.directory ?? process.cwd(), reserved: values.reserved === true, transport: values.transport,
+      remote: values.remote === true, matrixUsername: values['matrix-username'],
       serviceRegistration: values['service-registration'], name: values.name, key: values.key, backend, api })); return;
+  }
+  if (agentRemote) {
+    const enabled = id === 'enable', requestedUsername = values.username;
+    requireValue((enabled || id === 'disable') && secondaryId?.trim() && (enabled || requestedUsername === undefined),
+      'invalid_request', 'Use agent remote enable|disable AGENT, with --username only when enabling');
+    const expectedRevision = values.revision === undefined ? undefined : Number(values.revision);
+    requireValue(expectedRevision === undefined || /^\d+$/.test(values.revision) && Number.isSafeInteger(expectedRevision) && expectedRevision >= 1,
+      'invalid_request', '--revision must be an integer of at least 1');
+    requireValue(!context.socketPath, 'forbidden', 'Agent remote access requires a local operator context', 403);
+    let agent;
+    try { agent = await api('GET', `/v1/agents/${encodeURIComponent(secondaryId)}`); }
+    catch (error) { if (error.code !== 'not_found') throw error; }
+    if (!agent) for await (const page of activeAgentPages(api)) {
+      for (const entry of page) if (entry.name === secondaryId) {
+        requireValue(!agent, 'ambiguous_agent', 'More than one active agent has this name. Use the exact ID', 409);
+        agent = entry;
+      }
+    }
+    requireValue(agent, 'not_found', 'No active agent with that ID or name', 404);
+    requireValue(!agent.deletedAt, 'agent_deleted', 'Deleted agents cannot change remote access', 410);
+    const key = values.key ?? randomUUID();
+    const receipt = await api('POST', '/v1/commands', { key, action: 'agent.remote',
+      payload: { id: agent.id, enabled, ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(requestedUsername !== undefined ? { username: requestedUsername } : {}) } });
+    output(receipt); return;
   }
   if (group === 'agent' && action === 'enrolments') {
     requireValue(!id, 'invalid_request', 'Enrolments takes no ID');

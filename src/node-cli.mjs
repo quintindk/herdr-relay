@@ -28,6 +28,7 @@ import { tickHeadlessSetups, assertHeadlessAccess } from './node-headless-setup.
 import { tickHeadlessContractUpdates } from './node-headless-contract.mjs';
 import { HeadlessAccess } from '../packages/opencode-relay/headless-access.mjs';
 import { NodeRunResultMessages } from './node-run-result-messages.mjs';
+import { NodeStreamClient } from './node-stream-client.mjs';
 import { openNoFollowDirectory } from './task-attachments-cli.mjs';
 import { safeErrorCode } from './telemetry-policy.mjs';
 import { createOpencodeFetch, extractEnvContext, initTelemetry, logTelemetry, recordOperationMetric, shutdownTelemetry,
@@ -57,12 +58,12 @@ try {
   const maintenance = () => existsSync(join(directory, 'maintenance.json'));
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const unlock = serviceLock(directory);
-  let journal, service, timer;
+  let journal, service, timer, streamClient;
   let pending = Promise.resolve(), closed = false;
   const close = async () => {
     if (closed) return;
-    closed = true; clearTimeout(timer); await pending;
-    try { await service?.close(); journal?.close(); unlock(); }
+    closed = true; clearTimeout(timer);
+    try { await streamClient?.close(); await pending; await service?.close(); journal?.close(); unlock(); }
     finally { await shutdownTelemetry(); }
   };
   const start = async () => {
@@ -95,6 +96,19 @@ try {
     const receivers = new NativeReceivers(journal);
     const historicalBindings = new Map();
     const contextFiles = new Map();
+    const updateStreamFeatures = async fresh => {
+      if (closed || fresh?.instanceId !== info.instanceId || fresh.protocol !== info.protocol) return;
+      if (fresh.features?.matrixGateway === true) {
+        streamClient ??= new NodeStreamClient({ nodeId: config.nodeId, api, backend: config.backend, bindings, historicalBindings,
+          isAgentRemote: agentId => journal.entity('agent', agentId)?.remote === true,
+          getAgentRevision: agentId => journal.entity('agent', agentId)?.revision });
+        streamClient.syncBindings();
+      } else if (streamClient) {
+        const current = streamClient;
+        streamClient = undefined;
+        await current.close();
+      }
+    };
     let tickStatus = 'ok';
     const reportPhaseError = (phase, error) => {
       tickStatus = 'error';
@@ -106,7 +120,7 @@ try {
       catch (error) { reportPhaseError(name, error); }
     };
     const heartbeat = nodeHeartbeat({ journal, api, receivers, bindings, availability: (binding, ctx) => bindingPresence(binding, ctx),
-      getInfo: () => api('GET', '/v1/info'),
+      getInfo: async () => { const fresh = await api('GET', '/v1/info'); await updateStreamFeatures(fresh); return fresh; },
       herdrSessions: (_agentId, _binding, cache) => (cache ?? createHerdrSnapshotCache(herdrInventory)).getAllOpenSessions(resolveLiveHerdrSockets(config, receivers)),
       reportError: reportPhaseError });
     const deferredBindings = new Set();
@@ -217,8 +231,8 @@ try {
           'invalid_binding', 'Native service must be local');
         const auth = readPrivateConfig(entry.authFile);
         requireValue(typeof auth.password === 'string' && auth.password, 'invalid_native_auth', 'Native password required');
-        const client = OpenCode.make({ baseUrl: origin.origin, headers: {
-          authorization: `Basic ${Buffer.from(`opencode:${auth.password}`).toString('base64')}` },
+        const authorization = `Basic ${Buffer.from(`opencode:${auth.password}`).toString('base64')}`;
+        const client = OpenCode.make({ baseUrl: origin.origin, headers: { authorization },
         fetch: createOpencodeFetch({ timeoutMs: 15000 }) });
         checkV2Version((await client.server.info()).version);
         const native = new NativeOpenCodeV2(client, entry.identity);
@@ -227,15 +241,16 @@ try {
         if (!entry.receiverGeneration) await native.verify();
         if (entry.headlessSetupId) {
           const verify = native.verify.bind(native);
-          native.verify = async () => {
+          native.verify = async options => {
             const { grant } = await assertHeadlessAccess(api, client, entry.headlessSetupId, entry.identity.directory);
-            const session = await verify();
+            const session = await verify(options);
             requireValue(session.model?.providerID === grant.model.providerID && session.model?.id === grant.model.id,
               'headless_model_changed', 'Headless session model changed from the authorised connection');
             return session;
           };
         }
-        binding = { id: entry.id, identity: entry.identity, native, observe: observeV2 };
+        binding = { id: entry.id, identity: entry.identity, native, observe: observeV2,
+          streamEndpointKey: digest([origin.origin, authorization]) };
       }
       if (entry.harness.startsWith('opencode-v2')) await configureV2WorkerSession(binding, entry.sessionPermissions);
       else requireValue(entry.sessionPermissions === undefined, 'invalid_permissions', 'Session permissions require a V2 binding');
@@ -306,7 +321,7 @@ try {
       if (indexChanged) publishWorkerIndex(receivers.deletedSet(), receivers.retiredSet());
     };
     let initialRefresh = true;
-    const refreshReceivers = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, publishWorkerIndex,
+    const refreshReceiverBindings = receiverRefresh({ receivers, bindings, historicalBindings, nativeEndpoints, publishWorkerIndex,
       loadBinding: async entry => {
         // The startup loop already attempted these entries. Let the refresh
         // timer back off before retrying native I/O.
@@ -322,6 +337,11 @@ try {
         else reportPhaseError('node.load_binding', error);
       },
       reportError: error => reportPhaseError('node.load_binding', error) });
+    const refreshReceivers = async () => {
+      const result = await refreshReceiverBindings();
+      streamClient?.syncBindings();
+      return result;
+    };
     const hotLoadBinding = receiverHotLoad({ receivers, loadBinding, publishWorkerIndex });
     for (const entry of config.bindings) {
       try {
@@ -362,6 +382,7 @@ try {
       requireValue(model?.providerID && model.id, 'native_model_unavailable', 'Requester has no resolved native model');
       return { providerID: model.providerID, id: model.id, ...(model.variant && model.variant !== 'default' ? { variant: model.variant } : {}) };
     } });
+    if (connectedAtStartup) await updateStreamFeatures(info);
     let lastHeartbeat = 0;
     const runResultMessages = new NodeRunResultMessages();
     let reportedPause;
@@ -418,6 +439,7 @@ try {
                 'backend_identity_mismatch', 'Node backend scope changed');
               backendConnected = true;
               journal.bumpSettingsEpoch();
+              await updateStreamFeatures(fresh);
             } catch (error) { reportPhaseError('node.refresh_receivers', error); }
             finally { nextBackendProbe = Date.now() + 5_000; }
           }
@@ -430,6 +452,7 @@ try {
         }
         if (maintenance()) await phase('node.maintenance_sync', {}, async () => { await journal.flush(api); await journal.poll(api); });
         else await phase('node.tick_node', {}, () => tickNode(journal, api, resolveBinding));
+        streamClient?.syncBindings();
         if (maintenance()) return;
         await phase('node.tick_interactive', {}, () => tickInteractive(journal, api, config, resolveBinding));
         // Requests arrive through the durable journal after capability negotiation.

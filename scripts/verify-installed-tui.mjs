@@ -14,7 +14,11 @@ const { launchOwnedV2 } = await import(pathToFileURL(join(installed, 'packages/o
 const root = mkdtempSync('/tmp/opencode/relay-installed-tui-'), workspace = join(root, 'workspace'), clientHome = join(root, 'client');
 mkdirSync(workspace); mkdirSync(join(clientHome, '.config/opencode'), { recursive: true });
 const plugin = join(installed, 'packages/opencode-relay'), evidenceFile = join(root, 'evidence.jsonl'), outputFile = join(root, 'screen.txt');
-writeFileSync(join(clientHome, '.config/opencode/cli.json'), JSON.stringify({ plugins: [{ package: plugin, options: { evidenceFile } }] }), { mode: 0o600 });
+const ownerContextFile = join(root, 'unconnected-owner.json');
+writeFileSync(ownerContextFile, JSON.stringify({ url: 'http://127.0.0.1:1', token: 'unused-disposable-fixture' }), { mode: 0o600 });
+writeFileSync(join(clientHome, '.config/opencode/cli.json'), JSON.stringify({ plugins: [{ package: plugin, options: {
+  evidenceFile, ownerContextFile, nativeNodeConfigFile: join(root, 'unconfigured-node.json'),
+} }] }), { mode: 0o600 });
 let runtime;
 try {
   runtime = await launchOwnedV2({ directory: join(root, 'runtime'), workspace, executable: binary,
@@ -42,10 +46,14 @@ try {
   assert.ok(stripVTControlCharacters(readFileSync(homeOutput, 'utf8')).includes(homeClock.time), 'Installed Home status bar did not render the current time');
   assert.equal(homeEvents.some(event => event.type === 'status_clock_rendered' && event.slot === 'prompt.footer.status'), false,
     'Home must not render a duplicate clock beneath its prompt');
-  await terminal([binary, '--server', runtime.descriptor.origin, '--session', session.id, workspace]);
+  await terminal([binary, '--server', runtime.descriptor.origin, '--session', session.id, workspace], {
+    passiveEvent: { type: 'status_clock_rendered', slot: 'prompt.footer.status' }, outputField: 'time', screenIncludes: 'Use /attach',
+  });
   assert.ok(existsSync(evidenceFile), `Installed terminal plugin did not produce evidence. Inspect private fixture ${root}`);
   const events = readFileSync(evidenceFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  for (const type of ['loaded', 'attachment_sidebar_rendered', 'rpc', 'notification']) assert.ok(events.some(event => event.type === type && event.sessionId === session.id), `Missing ${type}`);
+  for (const type of ['loaded', 'attachment_sidebar_rendered']) assert.ok(events.some(event => event.type === type && event.sessionId === session.id), `Missing ${type}`);
+  const sessionClientId = events.find(event => event.type === 'loaded' && event.sessionId === session.id).clientId;
+  assert.deepEqual(events.find(event => event.type === 'enrolment_commands_registered' && event.clientId === sessionClientId)?.commands, ['enrol', 'attach']);
   assert.ok(events.some(event => event.type === 'attachment_sidebar' && event.sessionId === session.id && event.state === 'not_attached'));
   assert.equal(events.some(event => event.type === 'attachment_sidebar_unavailable'), false);
   const log = readFileSync(join(clientHome, '.local/share/opencode/log/opencode.log'), 'utf8');
@@ -57,9 +65,9 @@ try {
   assert.equal(events.some(event => event.type === 'status_clock_unavailable'), false);
   assert.ok(screen.includes('◆') && screen.includes('○'), 'Installed sidebar did not render the compact status icons');
   assert.ok(screen.includes('Relay'), 'Installed sidebar did not render Relay text');
-  assert.ok(screen.includes('Not attached to this chat') && screen.includes('Use /relay-attach'), 'Installed sidebar did not render the resolved attachment label and command');
+  assert.ok(screen.includes('Not attached to this chat') && screen.includes('Use /attach'), 'Installed sidebar did not render the resolved attachment label and command');
   console.log(JSON.stringify({ passed: true, package: installed, runtime: info.version, productionPackageTuiLoaded: true,
     sidebarMounted: true, statusClockMounted: true, homeStatusClockMounted: true, scopedStatusReceived: true,
-    runtimeCommandAndNotification: true, pluginLoadErrors: 0,
+    enrolmentCommandsRegistered: true, pluginLoadErrors: 0,
     userServiceTouched: false, userCredentialsCopied: false, fixture: root }, null, 2));
 } finally { await runtime?.stop(); }

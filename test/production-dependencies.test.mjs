@@ -10,7 +10,6 @@ import { Rpc } from '@opencode/schema/rpc';
 import server from '../packages/opencode-relay/server.mjs';
 import { RelayRuntime } from '../packages/opencode-relay/rpc.mjs';
 import { HeadlessAccess } from '../packages/opencode-relay/headless-access.mjs';
-import { HumanProposals } from '../packages/opencode-relay/human-proposals.mjs';
 
 const root = new URL('../', import.meta.url);
 const json = path => JSON.parse(readFileSync(new URL(path, root), 'utf8'));
@@ -70,7 +69,7 @@ test('plain plugin descriptors and direct RPC definitions retain the pinned SDK 
   const tui = Object.freeze({ id: 'herdr.relay.tui', setup() {} });
   assert.equal(TuiSdk.define(tui), tui, 'TUI SDK define must remain an identity helper');
   assert.equal(Rpc.define, SdkRpc.define, 'Use the actual public schema helper re-exported by the SDK, not a local replacement');
-  for (const contract of [RelayRuntime, HeadlessAccess, HumanProposals]) {
+  for (const contract of [RelayRuntime, HeadlessAccess]) {
     const copy = Object.freeze(structuredClone(contract));
     assert.equal(SdkRpc.define(copy), copy);
   }
