@@ -24,6 +24,10 @@ export function loadMatrixConfig(pathOrObject) {
   }
   check(input && typeof input === 'object' && !Array.isArray(input), 'object required');
   check(typeof input.enabled === 'boolean', 'enabled');
+  const { emitUsage = false, emitTurnStop = false, threadPerSession = false } = input;
+  check(typeof emitUsage === 'boolean', 'emitUsage');
+  check(typeof emitTurnStop === 'boolean', 'emitTurnStop');
+  check(typeof threadPerSession === 'boolean', 'threadPerSession');
   if (!input.enabled) return { enabled: false };
   const { serverName, ownerMxid, asToken, hsToken, appserviceBind = '127.0.0.1', appservicePort = 8790,
     senderLocalpart = 'relay-gateway', inboxLocalpart = 'inbox', maxHops = 4 } = input;
@@ -44,7 +48,7 @@ export function loadMatrixConfig(pathOrObject) {
   const urlHost = isIP(appserviceBind) === 6 ? `[${appserviceBind}]` : appserviceBind;
   return { enabled: true, homeserverUrl: httpUrl(input.homeserverUrl, 'homeserverUrl'), serverName, ownerMxid,
     appserviceBind, appservicePort, appserviceUrl: httpUrl(input.appserviceUrl ?? `http://${urlHost}:${appservicePort}`, 'appserviceUrl'),
-    asToken, hsToken, senderLocalpart, inboxLocalpart, maxHops };
+    asToken, hsToken, senderLocalpart, inboxLocalpart, maxHops, emitUsage, emitTurnStop, threadPerSession };
 }
 
 export function renderRegistrationYaml(input) {

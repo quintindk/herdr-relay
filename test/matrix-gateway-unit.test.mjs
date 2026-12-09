@@ -93,10 +93,12 @@ async function homeserver(t, config) {
   return { url: `http://127.0.0.1:${server.address().port}`, calls, control, sent, rooms, users };
 }
 
-async function fixture(t, initialAgents = [], setup = () => {}) {
+async function fixture(t, initialAgents = [], setup = () => {}, matrixOptions) {
   const dir = temp(t), stateFile = join(dir, 'matrix-state.json');
   const config = configInput(null), hs = await homeserver(t, config);
   config.homeserverUrl = hs.url;
+  const configPath = join(dir, 'matrix.json');
+  if (matrixOptions) writeFileSync(configPath, JSON.stringify({ ...config, ...matrixOptions }), { mode: 0o600 });
   setup(hs.control);
   const store = new BackendStore(':memory:');
   const streamHub = new NodeStreamHub();
@@ -128,7 +130,7 @@ async function fixture(t, initialAgents = [], setup = () => {}) {
   const enrol = (id, remote = true) => command('agent.enrol', { id, nodeId: node.id, name: id, directory: `/trusted/${id}`, remote });
   for (const id of initialAgents) enrol(id);
   const start = async () => {
-    gateway = await startMatrixGateway({ config, store, streamHub, stateFile });
+    gateway = await startMatrixGateway({ config: matrixOptions ? configPath : config, store, streamHub, stateFile });
     await gateway.ready;
     return gateway;
   };
@@ -151,7 +153,7 @@ async function fixture(t, initialAgents = [], setup = () => {}) {
   const flag = (body, room) => hs.sent.find(item => item.content.body.includes(body) && (!room || item.roomId === room));
   const emit = (name, ...events) => streamHub.ingestOutbound(node.id, { agentId: name, sessionId: `ses_${name}`, events });
   const v2 = (name, type, data) => ({ type, data: { sessionID: `ses_${name}`, ...data } });
-  const turn = (name, body) => {
+  const turn = (name, body, { emptyFinal = false } = {}) => {
     const prompt = nativeQueues.get(name)?.shift();
     if (prompt) {
       emit(name, v2(name, 'relay.route.activated', prompt));
@@ -160,7 +162,13 @@ async function fixture(t, initialAgents = [], setup = () => {}) {
     const assistantMessageID = `msg${++next}`;
     emit(name, v2(name, 'session.step.started', { assistantMessageID }));
     emit(name, v2(name, 'session.text.ended', { assistantMessageID, ordinal: 0, text: body }));
-    emit(name, v2(name, 'session.step.ended', { assistantMessageID, finish: 'stop' }));
+    const usage = { cost: 0.0012346, tokens: { input: 37, output: 12 } };
+    emit(name, v2(name, 'session.step.ended', { assistantMessageID, finish: emptyFinal ? 'tool-calls' : 'stop', ...usage }));
+    if (emptyFinal) {
+      const assistantMessageID = `msg${++next}`;
+      emit(name, v2(name, 'session.step.started', { assistantMessageID }),
+        v2(name, 'session.step.ended', { assistantMessageID, finish: 'stop', ...usage }));
+    }
   };
   return { stateFile, store, config, hs, streamHub, command, enrol, actions, attempts, transport, gateway, restart, txn, message, invite, reaction, dm, flag, turn, emit, v2 };
 }
@@ -185,6 +193,13 @@ test('Matrix init writes private configs, protects existing files and CLI never 
   assert.throws(() => initMatrixConfig(args), { code: 'matrix_config_exists' });
   assert.equal(loadMatrixConfig(result.configPath).asToken, config.asToken);
   assert.throws(() => loadMatrixConfig({ ...config, ownerMxid: '@quintin:wrong.test' }), { code: 'invalid_matrix_config' });
+  assert.equal(config.emitUsage, false);
+  assert.equal(config.emitTurnStop, false);
+  assert.equal(config.threadPerSession, false);
+  for (const field of ['emitUsage', 'emitTurnStop', 'threadPerSession']) {
+    assert.throws(() => loadMatrixConfig({ ...config, [field]: 'true' }), { code: 'invalid_matrix_config', message: `Invalid Matrix configuration: ${field}` });
+  }
+  assert.throws(() => loadMatrixConfig({ ...config, threadPerSession: null }), { code: 'invalid_matrix_config', message: 'Invalid Matrix configuration: threadPerSession' });
   const cli = (...argv) => execFileSync(process.execPath, ['src/cli.mjs', 'matrix', ...argv], { encoding: 'utf8' });
   const status = cli('status', '--state-dir', stateDir);
   const rotated = cli('init', '--state-dir', stateDir, '--homeserver-url', args.homeserverUrl, '--server-name', serverName, '--owner-mxid', ownerMxid, '--force');
@@ -194,6 +209,38 @@ test('Matrix init writes private configs, protects existing files and CLI never 
   for (const token of [config.asToken, config.hsToken, newer.asToken, newer.hsToken]) {
     assert.ok(![JSON.stringify(result), status, rotated].some(output => output.includes(token)));
   }
+});
+
+test('matrix.json can opt into usage and turn stop frames', async t => {
+  const f = await fixture(t, ['lisa'], undefined, { emitUsage: true, emitTurnStop: true });
+  f.turn('lisa', 'Opted-in turn');
+  const room = f.dm('lisa');
+  await until(() => f.flag('— end of turn —', room));
+  const items = f.hs.sent.filter(item => item.roomId === room && item.content[CONTENT_KEY]);
+  assert.deepEqual(items.map(({ content }) => [content[CONTENT_KEY].seq, content[CONTENT_KEY].kind, content.body]), [
+    [1, 'message.delta', 'Opted-in turn'], [2, 'usage', '37 in / 12 out / $0.0012'], [3, 'message.stop', '— end of turn —'],
+  ]);
+  assert.deepEqual(items[1].content[CONTENT_KEY].usage, { input_tokens: 37, output_tokens: 12, cost_micro_usd: 1235 });
+  assert.equal(items[2].content[CONTENT_KEY].final, true);
+});
+
+test('matrix.json opts into a per-session DM thread that survives gateway restart', async t => {
+  const f = await fixture(t, ['lisa'], undefined, { threadPerSession: true });
+  const room = f.dm('lisa');
+  f.turn('lisa', 'First threaded reply');
+  const first = await until(() => f.flag('First threaded reply', room));
+  const root = f.flag('opencode session ses_lisa', room);
+  assert.ok(root);
+  const relation = item => item.content['m.relates_to'];
+  assert.equal(relation(first).rel_type, 'm.thread');
+  assert.equal(relation(first).event_id, root.eventId);
+  assert.equal(new MatrixState(f.stateFile).getThreadRoot('lisa', 'ses_lisa'), root.eventId);
+
+  await f.restart();
+  f.turn('lisa', 'Reply after restart');
+  const second = await until(() => f.flag('Reply after restart', room));
+  assert.deepEqual(relation(second), relation(first));
+  assert.equal(f.hs.sent.filter(item => item.roomId === room && item.content.body === root.content.body).length, 1);
 });
 
 test('routing state has bounded LRU maps and preserves only routing records after reload', t => {
@@ -266,8 +313,10 @@ test('remote enrol, enable, rename, disconnect, stop and deletion keep DM routin
   await f.txn([f.message(lisaRoom, 'Delivered')]);
   await until(() => f.actions.some(action => action.body === 'Delivered'));
   f.turn('lisa', 'Final private output');
-  await until(() => f.flag('Final private output', lisaRoom));
-  assert.equal(f.flag('Final private output').content[CONTENT_KEY].agent.name, 'Lisa Simpson');
+  const output = await until(() => f.flag('Final private output', lisaRoom));
+  assert.equal(output.content[CONTENT_KEY].agent.name, 'Lisa Simpson');
+  assert.ok(!('m.relates_to' in output.content));
+  assert.equal(new MatrixState(f.stateFile).getThreadRoot('lisa', 'ses_lisa'), undefined);
   await f.txn([f.message(lisaRoom, '/stop')]);
   await until(() => f.flag('[stopped queued messages]', lisaRoom));
   assert.ok(f.actions.some(action => action.type === 'agent.stop' && action.roomId === lisaRoom));
@@ -412,7 +461,7 @@ test('multi-agent rooms join, default to Smithers, fetch rolling context and cap
   assert.equal(firstRead.query.get('dir'), 'b');
   assert.equal(firstRead.query.get('limit'), '20');
   f.turn('smithers', 'Default turn complete');
-  await until(() => f.hs.sent.some(item => item.roomId === room && item.content[CONTENT_KEY]?.kind === 'message.stop'));
+  await until(() => f.flag('Default turn complete', room));
   await f.txn([f.invite(noSmithers, 'lisa'), f.invite(noSmithers, 'bart'), f.message(noSmithers, 'No named default')]);
   await until(() => new MatrixState(f.stateFile).data.rooms[noSmithers]?.agents.length === 2);
   await f.txn([f.message(noSmithers, 'Mention by display name', { formatted_body: '<a href="https://matrix.to/#/%40bart%3Amatrix.test">Bart</a>' })]);
@@ -425,13 +474,15 @@ test('multi-agent rooms join, default to Smithers, fetch rolling context and cap
   for (let hop = 0; hop < 4; hop++) {
     const name = hop % 2 ? 'smithers' : 'lisa';
     const target = name === 'lisa' ? 'smithers' : 'lisa';
-    f.turn(name, `Your turn @${target}.`);
+    f.turn(name, `Your turn @${target}.`, { emptyFinal: hop === 0 });
     await until(() => chats().length === 4 + hop);
     assert.equal(chats().at(-1).agentId, target);
     assert.equal(chats().at(-1).threadRootId, root);
   }
   f.turn('lisa', 'Try a fifth hop @smithers');
   await until(() => f.flag('[turn cap reached — @mention an agent to continue]', room));
+  const frames = f.hs.sent.filter(item => item.roomId === room && item.content[CONTENT_KEY]).map(item => item.content[CONTENT_KEY]);
+  assert.deepEqual(frames.map(frame => [frame.seq, frame.kind]), Array.from({ length: 6 }, () => [1, 'message.delta']));
   assert.equal(chats().length, 7);
   assert.equal(f.hs.calls.filter(call => call.route.endsWith('/messages')).length, 7);
   await f.txn([f.message(room, '@smithers:elsewhere.test @lisa @smithers')]);
@@ -588,7 +639,7 @@ for (const trigger of ['SSE close', 'SSE replacement', 'session rebind', 'OpenCo
     ['session.step.started', { assistantMessageID: 'msg-1', userMessageID: 'prompt-1' }],
     ['session.text.ended', { assistantMessageID: 'msg-1', ordinal: 0, text: 'Shared response before disconnect' }],
     ['session.step.ended', { assistantMessageID: 'msg-1', finish: 'tool-calls' }]);
-  await until(() => f.hs.sent.find(item => item.roomId === room && item.content[CONTENT_KEY]?.kind === 'message.stop'));
+  await until(() => f.flag('Shared response before disconnect', room));
   if (trigger === 'SSE close') original.emit('close');
   if (trigger.startsWith('SSE')) f.streamHub.attachNodeStream(node.id, req, response());
   if (trigger === 'session rebind') f.command('agent.attach', { id: 'lisa', expectedBindingRevision: 0,

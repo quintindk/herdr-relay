@@ -240,7 +240,6 @@ async function fixture(t) {
   const output = (roomId, body) => until(() => matrix.messages.find(item => item.roomId === roomId && item.content.body === body), body);
   const prompt = i => until(() => openCode.prompts[i], `OpenCode prompt ${i + 1}`);
   const framesFor = reply => matrix.messages.filter(item => frame(item)?.turn_id === frame(reply).turn_id);
-  const finalFrame = reply => until(() => framesFor(reply).find(item => frame(item).kind === 'message.stop'), `final frame for ${reply.content.body}`);
   const startTurn = input => {
     const { sessionID } = input, assistantMessageID = `msg_fixture_${++index}`;
     openCode.emit(sessionID, 'session.inbox.delivered', { inboxID: input.id });
@@ -250,7 +249,7 @@ async function fixture(t) {
   const turn = async (input, body, roomId) => {
     const emit = startTurn(input);
     emit('session.text.delta', { ordinal: 0, delta: body });
-    emit('session.step.ended', { finish: 'stop' });
+    emit('session.step.ended', { finish: 'stop', cost: 0.001, tokens: { input: 5, output: 3 } });
     return output(roomId, body);
   };
   // Schema 2 stores events in changes and command receipts in receipts.
@@ -258,13 +257,13 @@ async function fixture(t) {
     commands: store.db.prepare('SELECT count(*) AS count FROM receipts').get().count });
   const routing = () => JSON.parse(readFileSync(stateFile, 'utf8'));
   return { matrix, openCode, store, streamHub, stateFile, command, enrol, refresh, bind, event, message, txn,
-    output, prompt, framesFor, finalFrame, startTurn, turn, rows, routing };
+    output, prompt, framesFor, startTurn, turn, rows, routing };
 }
 
 test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and OpenCode', { timeout: 60_000 }, async t => {
   const f = await fixture(t);
   const { matrix, openCode, store, command, enrol, bind, refresh, txn, event, message, output, prompt, turn } = f;
-  let dm, originalRoot;
+  let dm;
 
   await t.test('1. Opt-in enrolment and explicit enable provision private unencrypted DMs', async () => {
     enrol('smithers', true);
@@ -292,7 +291,7 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     await until(() => openCode.streams.size === 1 && f.streamHub.isNodeConnected(node.id), 'OpenCode and backend SSE');
   });
 
-  await t.test('2. DM FIFO round-trip streams text, tools and usage without SQLite writes', async () => {
+  await t.test('2. DM FIFO round-trip streams text and tools flat without usage, turn stops or SQLite writes', async () => {
     const before = f.rows();
     assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
     openCode.busy.add('ses_smithers');
@@ -308,8 +307,7 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     const emit = f.startTurn(first);
     emit('session.text.delta', { ordinal: 0, delta: 'Streaming private text' });
     const delta = await output(dm, 'Streaming private text');
-    originalRoot = relation(delta).event_id;
-    assert.equal(relation(delta).rel_type, 'm.thread');
+    assert.equal(relation(delta), undefined);
     assert.equal(delta.user, mxid('smithers'));
     emit('session.text.delta', { ordinal: 0, delta: ' updated' });
     const deltaEdit = await output(dm, '* Streaming private text updated');
@@ -320,12 +318,13 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     emit('session.tool.called', { id: toolId, input: { filePath: 'example.txt' } });
     emit('session.tool.success', { id: toolId, content: [{ type: 'text', text: diff }] });
     emit('session.step.ended', { finish: 'stop', cost: 0.0012346, tokens: { input: 37, output: 12 } });
-    await f.finalFrame(delta);
+    // The second reply uses the same outbound queue, so the first step has finished by then.
+    const reply = await turn(second, 'Second private reply', dm);
     const items = f.framesFor(delta);
     const originals = items.filter(item => !isEdit(item));
     assert.deepEqual(originals.map(item => [frame(item).seq, frame(item).kind]),
-      [[1, 'message.delta'], [2, 'tool.call'], [3, 'usage'], [4, 'message.stop']]);
-    assert.ok(originals.every(item => item.roomId === dm && relation(item).event_id === originalRoot && frame(item).session_id === 'ses_smithers'));
+      [[1, 'message.delta'], [2, 'tool.call']]);
+    assert.ok(originals.every(item => item.roomId === dm && relation(item) === undefined && frame(item).session_id === 'ses_smithers'));
     const edits = items.filter(isEdit);
     assert.deepEqual(edits.map(item => frame(item).kind), ['message.delta', 'tool.result']);
     const toolEdit = edits[1];
@@ -337,14 +336,21 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
       assert.equal(frame(item).seq, frame(original).seq);
       assert.deepEqual(item.content['m.new_content'], { msgtype: item.content.msgtype, body: item.content.body.slice(2), [contentKey]: frame(item) });
     }
-    assert.deepEqual(frame(originals[2]).usage, { input_tokens: 37, output_tokens: 12, cost_micro_usd: 1235 });
-    assert.equal(frame(originals.at(-1)).final, true);
-    const reply = await turn(second, 'Second private reply', dm);
-    await f.finalFrame(reply);
-    assert.equal(relation(reply).event_id, originalRoot);
+    assert.equal(relation(reply), undefined);
+    assert.deepEqual(f.routing().agents.smithers.threadRoots, {});
     assert.deepEqual(f.rows(), before, 'no new events or commands for either streamed turn');
     const routing = JSON.stringify(f.routing());
     for (const body of ['First private wake', 'Streaming private text', 'Second private reply', 'example.txt']) assert.ok(!routing.includes(body));
+  });
+
+  await t.test('an explicitly threaded DM prompt receives its reply in that thread', async () => {
+    const next = openCode.prompts.length;
+    const root = await output(dm, 'Second private reply');
+    await txn(message(dm, 'Threaded private wake', thread(root.eventId)));
+    const reply = await turn(await prompt(next), 'Threaded private reply', dm);
+    assert.equal(relation(reply).rel_type, 'm.thread');
+    assert.equal(relation(reply).event_id, root.eventId);
+    assert.deepEqual(f.routing().agents.smithers.threadRoots, {});
   });
 
   await t.test('oversized OpenCode tool output still edits the running card to ok', async () => {
@@ -369,6 +375,7 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     openCode.emit('ses_smithers', 'permission.asked', { id: 'perm_fixture', action: 'shell', message: 'Approve fixture command?' });
     const card = await until(() => matrix.messages.find(item => frame(item)?.kind === 'approval.request'), 'approval card');
     assert.equal(card.roomId, dm);
+    assert.equal(relation(card), undefined);
     assert.deepEqual(frame(card).approval.reactions, { '✅': 'approve', '❌': 'deny', '♾️': 'always' });
     const react = () => event(dm, 'm.reaction', { 'm.relates_to': { rel_type: 'm.annotation', event_id: card.eventId, key: '✅' } });
     openCode.rejectPermission(true);
@@ -468,6 +475,8 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     const cap = await output(roomId, '[turn cap reached — @mention an agent to continue]');
     assert.equal(relation(cap).event_id, groupRoot);
     assert.equal(cap.content.msgtype, 'm.notice');
+    assert.deepEqual(matrix.messages.filter(item => item.roomId === roomId && frame(item)).map(item => [frame(item).seq, frame(item).kind]),
+      Array.from({ length: 6 }, () => [1, 'message.delta']));
 
     // Hold both real availability HTTP probes open. /stop must abort them
     // before either queued hop can be submitted to OpenCode.
@@ -489,12 +498,12 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     assert.ok(afterStop.every(input => input.text.endsWith('@smithers and @skinner continue after stop')));
     for (const input of afterStop) {
       const reply = await turn(input, `Fresh reply from ${input.sessionID}`, roomId);
-      await f.finalFrame(reply);
+      assert.equal(relation(reply).event_id, groupRoot);
     }
     assert.deepEqual(f.rows(), before, 'group turns, context, hops and stop remain ephemeral');
   });
 
-  await t.test('6. Session rebind uses the new OpenCode session in the same DM with a fresh thread', async () => {
+  await t.test('6. Session rebind streams the new OpenCode session flat in the same DM', async () => {
     bind('smithers', 'ses_rebound');
     await refresh();
     const before = f.rows();
@@ -505,12 +514,11 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     assert.equal(input.metadata.matrixRoomId, dm);
     openCode.emit('ses_rebound', 'session.renamed', { title: 'Rebound OpenCode chat' });
     const reply = await turn(input, 'Rebound session reply', dm);
-    const root = await output(dm, 'Rebound OpenCode chat');
-    assert.equal(relation(reply).event_id, root.eventId);
-    assert.notEqual(root.eventId, originalRoot);
-    assert.deepEqual(f.routing().agents.smithers.threadRoots, { ses_smithers: originalRoot, ses_rebound: root.eventId });
+    assert.equal(frame(reply).session_id, 'ses_rebound');
+    assert.equal(relation(reply), undefined);
+    assert.ok(!matrix.messages.some(item => item.roomId === dm && item.content.body === 'Rebound OpenCode chat'));
+    assert.deepEqual(f.routing().agents.smithers.threadRoots, {});
     assert.equal(f.routing().agents.smithers.dmRoomId, dm);
-    await f.finalFrame(reply);
     assert.deepEqual(f.rows(), before, 'the rebound turn also stays ephemeral');
   });
 
