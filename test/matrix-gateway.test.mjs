@@ -291,7 +291,7 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     await until(() => openCode.streams.size === 1 && f.streamHub.isNodeConnected(node.id), 'OpenCode and backend SSE');
   });
 
-  await t.test('2. DM FIFO round-trip streams text and tools flat without usage, turn stops or SQLite writes', async () => {
+  await t.test('2. DM FIFO streams text and tools flat without commentary, usage, turn stops or SQLite writes', async () => {
     const before = f.rows();
     assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
     openCode.busy.add('ses_smithers');
@@ -305,6 +305,9 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
       [['ses_smithers', 'First private wake', 'queue', dm], ['ses_smithers', 'Second private wake', 'queue', dm]]);
 
     const emit = f.startTurn(first);
+    emit('session.reasoning.started', { ordinal: 0 });
+    emit('session.reasoning.delta', { ordinal: 0, delta: 'Private reasoning' });
+    emit('session.reasoning.ended', { ordinal: 0 });
     emit('session.text.delta', { ordinal: 0, delta: '**Streaming private text**' });
     const delta = await output(dm, '**Streaming private text**');
     assert.equal(delta.content.msgtype, 'm.text');
@@ -320,16 +323,20 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     assert.equal(deltaEdit.content.formatted_body, '<p><strong>Streaming private text</strong></p><pre><code class="language-ts">&lt;&amp;</code></pre>');
     const diff = '--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new';
     const toolId = 'tool_edit';
+    emit('session.reasoning.ended', { ordinal: 1, text: 'More private reasoning' });
     emit('session.tool.input.started', { id: toolId, name: 'edit' });
     emit('session.tool.called', { id: toolId, input: { filePath: 'example.txt' } });
     emit('session.tool.success', { id: toolId, content: [{ type: 'text', text: diff }] });
     emit('session.step.ended', { finish: 'stop', cost: 0.0012346, tokens: { input: 37, output: 12 } });
     // The second reply uses the same outbound queue, so the first step has finished by then.
     const reply = await turn(second, 'Second private reply', dm);
+    assert.equal(matrix.messages.some(item => item.roomId === dm && frame(item)?.kind === 'commentary'), false);
     const items = f.framesFor(delta);
     const originals = items.filter(item => !isEdit(item));
     assert.deepEqual(originals.map(item => [frame(item).seq, frame(item).kind]),
       [[1, 'message.delta'], [2, 'tool.call']]);
+    assert.deepEqual(frame(originals[0]).agent, { name: 'smithers', model: 'fixture-model', version: '0.1.0' });
+    assert.ok(!('agent' in frame(originals[1])));
     assert.ok(originals.every(item => item.roomId === dm && relation(item) === undefined && frame(item).session_id === 'ses_smithers'));
     const edits = items.filter(isEdit);
     assert.deepEqual(edits.map(item => frame(item).kind), ['message.delta', 'tool.result']);

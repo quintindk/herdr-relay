@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.3 — 10 December 2026
+
+- Hide thinking and reasoning messages in Matrix by default. Hidden commentary
+  does not consume `dev.heddle.agent.v1` sequence numbers or claim routes.
+  The first visible message retains its agent metadata. Set `"emitCommentary":
+  true` in `matrix.json` to restore reasoning output.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.0.2 — 9 December 2026
 
 - Render Matrix replies, commentary, notices and `#inbox` alerts as safe HTML

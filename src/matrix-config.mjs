@@ -24,7 +24,8 @@ export function loadMatrixConfig(pathOrObject) {
   }
   check(input && typeof input === 'object' && !Array.isArray(input), 'object required');
   check(typeof input.enabled === 'boolean', 'enabled');
-  const { emitUsage = false, emitTurnStop = false, threadPerSession = false } = input;
+  const { emitCommentary = false, emitUsage = false, emitTurnStop = false, threadPerSession = false } = input;
+  check(typeof emitCommentary === 'boolean', 'emitCommentary');
   check(typeof emitUsage === 'boolean', 'emitUsage');
   check(typeof emitTurnStop === 'boolean', 'emitTurnStop');
   check(typeof threadPerSession === 'boolean', 'threadPerSession');
@@ -48,7 +49,7 @@ export function loadMatrixConfig(pathOrObject) {
   const urlHost = isIP(appserviceBind) === 6 ? `[${appserviceBind}]` : appserviceBind;
   return { enabled: true, homeserverUrl: httpUrl(input.homeserverUrl, 'homeserverUrl'), serverName, ownerMxid,
     appserviceBind, appservicePort, appserviceUrl: httpUrl(input.appserviceUrl ?? `http://${urlHost}:${appservicePort}`, 'appserviceUrl'),
-    asToken, hsToken, senderLocalpart, inboxLocalpart, maxHops, emitUsage, emitTurnStop, threadPerSession };
+    asToken, hsToken, senderLocalpart, inboxLocalpart, maxHops, emitCommentary, emitUsage, emitTurnStop, threadPerSession };
 }
 
 export function renderRegistrationYaml(input) {

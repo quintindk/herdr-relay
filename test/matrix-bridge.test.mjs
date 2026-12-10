@@ -268,10 +268,35 @@ test('structured notices are clipped in both wire envelopes without mutating the
   assert.equal(event.notice.text, '🚀'.repeat(64_000));
 });
 
+test('default bridge suppresses reasoning without consuming sequence numbers', async t => {
+  const { bridge, emit, frames, completed } = harness(t);
+  await emit('session.step.started', { model: { id: 'model-1' } });
+  await emit('session.reasoning.started', { ordinal: 0 });
+  await emit('session.reasoning.delta', { ordinal: 0, delta: 'Private reasoning' });
+  await emit('session.reasoning.ended', { ordinal: 0 });
+  assert.deepEqual(frames, []);
+
+  await emit('session.text.delta', { ordinal: 0, delta: 'Visible reply' });
+  await bridge.flushAll();
+  await emit('session.reasoning.ended', { ordinal: 1, text: 'More private reasoning' });
+  for (const id of ['first', 'second']) {
+    await emit('session.tool.input.started', { id, name: 'read' });
+    await emit('session.tool.called', { id, input: { path: id } });
+  }
+  await emit('session.step.ended', { finish: 'stop' });
+
+  assert.deepEqual(frames.map(({ event }) => [event.seq, event.kind]), [
+    [1, 'message.delta'], [2, 'tool.call'], [3, 'tool.call'],
+  ]);
+  assert.deepEqual(frames[0].event.agent, { name: 'opencode', model: 'model-1', version: '0.1.0' });
+  assert.ok(frames.slice(1).every(({ event }) => !('agent' in event)));
+  assert.deepEqual(completed.map(({ finalText, final }) => [finalText, final]), [['Visible reply', true]]);
+});
+
 test('V2 multi-step turn resolves edits without seq gaps, including a tool result received mid-send', async t => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
-  const { bridge, emit, frames, roots, completed } = harness(t, {}, { send: async event => {
+  const { bridge, emit, frames, roots, completed } = harness(t, { commentary: true }, { send: async event => {
     if (event.kind === 'tool.call' && event.tool.name === 'edit') {
       entered.resolve();
       await release.promise;
@@ -516,7 +541,8 @@ test('opt-in DM thread persistence survives restart, coalesces concurrent opens 
     setThreadRoot: (agentId, roomId, sessionId, root) => state.set(JSON.stringify([agentId, roomId, sessionId]), root),
   };
   const opened = Promise.withResolvers(), release = Promise.withResolvers();
-  const first = harness(t, { threadStore, threadPerSession: true }, { openThread: () => { opened.resolve(); return release.promise; } });
+  const first = harness(t, { threadStore, threadPerSession: true, commentary: true },
+    { openThread: () => { opened.resolve(); return release.promise; } });
   await first.emit('session.created', { title: 'Original' });
   await first.emit('session.renamed', { title: 'Renamed' });
   await first.adapter.onEvent({ type: 'session.renamed', location: { directory: '/other' }, data: { sessionID, title: 'Wrong directory' } });
@@ -532,11 +558,13 @@ test('opt-in DM thread persistence survives restart, coalesces concurrent opens 
   first.bridge.dispose();
   const restarted = harness(t, { threadStore, threadPerSession: true });
   activate(restarted.bridge, dm, '$different-thread');
-  await restarted.emit('session.reasoning.ended', { ordinal: 0, text: 'still in the same pane' });
+  await restarted.emit('session.text.ended', { ordinal: 0, text: 'still in the same pane' });
+  await restarted.bridge.flushAll();
   assert.equal(restarted.frames[0].content['m.relates_to'].event_id, canonical);
   assert.equal(restarted.roots.length, 0);
   restarted.adapter.clearSession(sessionID);
-  await restarted.emit('session.reasoning.ended', { sessionID: 'ses_rebound', ordinal: 0, text: 'new pane' });
+  await restarted.emit('session.text.ended', { sessionID: 'ses_rebound', ordinal: 0, text: 'new pane' });
+  await restarted.bridge.flushAll();
   assert.equal(restarted.roots.length, 1);
   assert.ok(state.has(JSON.stringify(['agent-1', dm, 'ses_rebound'])));
 });
@@ -554,9 +582,9 @@ test('group routes lock at step start, continue across non-final stops, and reve
   assert.ok(frames.every(f => f.roomId === group && !('m.relates_to' in f.content)));
   assert.deepEqual(completed.at(-1), { agentId: 'agent-1', roomId: group, threadRoot: null,
     sessionId: sessionID, messageId: 'second', finalText: '@peer reply', final: true });
-  await emit('session.reasoning.ended', { assistantMessageID: 'desktop', ordinal: 0, text: 'Desktop' });
-  assert.equal(frames.at(-1).roomId, dm);
+  await emit('session.text.ended', { assistantMessageID: 'desktop', ordinal: 0, text: 'Desktop' });
   await emit('session.step.ended', { assistantMessageID: 'desktop', finish: 'stop' });
+  assert.equal(frames.at(-1).roomId, dm);
 
   activate(bridge, group, '$reply-thread');
   await emit('session.step.started', { assistantMessageID: 'threaded' });
@@ -687,7 +715,8 @@ test('all execution terminal envelopes flush text and release the active route w
       await emit(terminal);
       assert.equal(frames[0].roomId, group);
       assert.equal(frames[0].event.text, 'Incomplete');
-      await emit('session.reasoning.ended', { assistantMessageID: 'fresh', ordinal: 0, text: 'New execution' });
+      await emit('session.text.ended', { assistantMessageID: 'fresh', ordinal: 0, text: 'New execution' });
+      await bridge.flushAll();
       assert.equal(frames.at(-1).roomId, '!next:example.org');
     });
   }
@@ -850,7 +879,7 @@ test('all 14 envelope frames match the upstream heddle conformance fixtures byte
     '3035910a80950663b45951a1dbd31d43c928cb3b0ffcf4ac30ca3a233c4e662e',
   ];
   const { bridge, frames } = harness(t, { newTurnId: () => '01FIXTURETURN001', respond: async () => {},
-    emitUsage: true, emitTurnStop: true, threadPerSession: true });
+    commentary: true, emitUsage: true, emitTurnStop: true, threadPerSession: true });
   const scope = { sessionID: 'ses_fixture', messageID: 'msg_fixture' };
   const part = fields => bridge.onPart({ ...scope, ...fields });
   for (const text of ['The emitter', 'The emitter is live', 'The emitter is live and lossless.']) {
