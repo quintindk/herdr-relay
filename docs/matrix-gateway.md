@@ -8,7 +8,7 @@ Relay can expose selected OpenCode chats to one Matrix owner. Each opted-in agen
 
 - The node subscribes to the local OpenCode V2 event stream and sends transient batches to the backend over HTTP. The backend sends chat, approvals and stop requests down the node's SSE connection. The node submits prompts to the active OpenCode session in per-agent FIFO order. The OpenCode plugin does not relay the stream.
 - The backend's in-memory bridge renders replies, tool results and approvals as `m.room.message` events carrying `dev.heddle.agent.v1`. A standard Matrix client can still read their text. Matrix is the transcript store. The gateway does not persist chat turns, deltas or tool frames. The Relay database stays at schema version `2` (`relay.sqlite` in tests, `backend.sqlite` when started by the CLI). Owner messages and questions remain durable Relay records.
-- Per-step usage and `— end of turn —` messages are hidden by default to keep Matrix rooms clean. Set `emitUsage` or `emitTurnStop` to `true` in `matrix.json` to restore them. The `heddle` TUI may need `emitTurnStop` to mark turns complete.
+- Agent reasoning (`commentary`), per-step usage and `— end of turn —` messages are hidden by default. To show them, set `emitCommentary`, `emitUsage` or `emitTurnStop`, respectively, to `true` in `matrix.json`. The `heddle` TUI may need `emitTurnStop` to mark turns complete.
 - The backend saves only Matrix identity and routing data in `matrix-state.json` (mode `0600`): agent MXIDs, DM and thread IDs, room membership, Inbox question links and mute state. Group context is fetched from Matrix as needed.
 
 ## Set up Continuwuity

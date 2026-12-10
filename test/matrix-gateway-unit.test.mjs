@@ -193,12 +193,14 @@ test('Matrix init writes private configs, protects existing files and CLI never 
   assert.throws(() => initMatrixConfig(args), { code: 'matrix_config_exists' });
   assert.equal(loadMatrixConfig(result.configPath).asToken, config.asToken);
   assert.throws(() => loadMatrixConfig({ ...config, ownerMxid: '@quintin:wrong.test' }), { code: 'invalid_matrix_config' });
+  assert.equal(config.emitCommentary, false);
   assert.equal(config.emitUsage, false);
   assert.equal(config.emitTurnStop, false);
   assert.equal(config.threadPerSession, false);
-  for (const field of ['emitUsage', 'emitTurnStop', 'threadPerSession']) {
+  for (const field of ['emitCommentary', 'emitUsage', 'emitTurnStop', 'threadPerSession']) {
     assert.throws(() => loadMatrixConfig({ ...config, [field]: 'true' }), { code: 'invalid_matrix_config', message: `Invalid Matrix configuration: ${field}` });
   }
+  assert.throws(() => loadMatrixConfig({ ...config, emitCommentary: null }), { code: 'invalid_matrix_config', message: 'Invalid Matrix configuration: emitCommentary' });
   assert.throws(() => loadMatrixConfig({ ...config, threadPerSession: null }), { code: 'invalid_matrix_config', message: 'Invalid Matrix configuration: threadPerSession' });
   const cli = (...argv) => execFileSync(process.execPath, ['src/cli.mjs', 'matrix', ...argv], { encoding: 'utf8' });
   const status = cli('status', '--state-dir', stateDir);
@@ -211,17 +213,28 @@ test('Matrix init writes private configs, protects existing files and CLI never 
   }
 });
 
-test('matrix.json can opt into usage and turn stop frames', async t => {
-  const f = await fixture(t, ['lisa'], undefined, { emitUsage: true, emitTurnStop: true });
-  f.turn('lisa', 'Opted-in turn');
+test('matrix.json can opt into commentary, usage and turn stop frames', async t => {
+  const f = await fixture(t, ['lisa'], undefined, { emitCommentary: true, emitUsage: true, emitTurnStop: true });
+  const assistantMessageID = 'msg_opted_in';
+  const event = (type, data) => f.v2('lisa', type, { assistantMessageID, ...data });
+  f.emit('lisa',
+    event('session.step.started', { model: { id: 'fixture-model' } }),
+    event('session.reasoning.started', { ordinal: 0 }),
+    event('session.reasoning.delta', { ordinal: 0, delta: 'Checking.' }),
+    event('session.reasoning.ended', { ordinal: 0 }),
+    event('session.text.ended', { ordinal: 0, text: 'Opted-in turn' }),
+    event('session.step.ended', { finish: 'stop', cost: 0.0012346, tokens: { input: 37, output: 12 } }));
   const room = f.dm('lisa');
   await until(() => f.flag('— end of turn —', room));
   const items = f.hs.sent.filter(item => item.roomId === room && item.content[CONTENT_KEY]);
   assert.deepEqual(items.map(({ content }) => [content[CONTENT_KEY].seq, content[CONTENT_KEY].kind, content.body]), [
-    [1, 'message.delta', 'Opted-in turn'], [2, 'usage', '37 in / 12 out / $0.0012'], [3, 'message.stop', '— end of turn —'],
+    [1, 'commentary', 'Checking.'], [2, 'message.delta', 'Opted-in turn'],
+    [3, 'usage', '37 in / 12 out / $0.0012'], [4, 'message.stop', '— end of turn —'],
   ]);
-  assert.deepEqual(items[1].content[CONTENT_KEY].usage, { input_tokens: 37, output_tokens: 12, cost_micro_usd: 1235 });
-  assert.equal(items[2].content[CONTENT_KEY].final, true);
+  assert.deepEqual(items[0].content[CONTENT_KEY].agent, { name: 'lisa', model: 'fixture-model', version: '0.1.0' });
+  assert.ok(items.slice(1).every(({ content }) => !('agent' in content[CONTENT_KEY])));
+  assert.deepEqual(items[2].content[CONTENT_KEY].usage, { input_tokens: 37, output_tokens: 12, cost_micro_usd: 1235 });
+  assert.equal(items[3].content[CONTENT_KEY].final, true);
 });
 
 test('matrix.json opts into a per-session DM thread that survives gateway restart', async t => {

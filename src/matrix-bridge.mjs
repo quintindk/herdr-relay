@@ -27,7 +27,7 @@ export class MatrixAgentBridge {
   #disposed = false;
 
   constructor({ agentId, agentName, defaultRoomId, transport, threadStore, respond,
-    editIntervalMs = 1200, bufferChars = 60, commentary = true, newTurnId = newUlid,
+    editIntervalMs = 1200, bufferChars = 60, commentary = false, newTurnId = newUlid,
     log = () => {}, onTurnComplete, emitUsage = false, emitTurnStop = false, threadPerSession = false }) {
     Object.assign(this, { agentId, agentName, defaultRoomId, transport, threadStore, respond,
       editIntervalMs, bufferChars, commentary, newTurnId, log, onTurnComplete, emitUsage, emitTurnStop, threadPerSession });
