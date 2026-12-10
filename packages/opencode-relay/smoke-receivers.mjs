@@ -337,7 +337,7 @@ try {
       assert.equal(code, 0, diagnostics);
       assert.ok(existsSync(evidenceFile), diagnostics);
       const events = readFileSync(evidenceFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      assert.deepEqual(events.find(e => e.type === 'enrolment_commands_registered')?.commands, ['enrol', 'attach']);
+      assert.deepEqual(events.find(e => e.type === 'enrolment_commands_registered')?.commands, ['enrol', 'attach', 'matrix']);
       const receipt = events.find(e => e.type === 'receiver_attached');
       assert.ok(receipt, diagnostics);
       const latestReceipt = events.filter(event => event.type === 'receiver_attached').at(-1);

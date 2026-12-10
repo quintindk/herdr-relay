@@ -235,8 +235,16 @@ export async function main(args) {
       'invalid_request', '--revision must be an integer of at least 1');
     requireValue(!context.socketPath, 'forbidden', 'Agent remote access requires a local operator context', 403);
     let agent;
-    try { agent = await api('GET', `/v1/agents/${encodeURIComponent(secondaryId)}`); }
-    catch (error) { if (error.code !== 'not_found') throw error; }
+    if (secondaryId === '.' || secondaryId === '..') {
+      // URL normalisation consumes dot segments before they reach the backend.
+      for await (const page of activeAgentPages(api, { includeArchived: true })) {
+        agent = page.find(entry => entry.id === secondaryId);
+        if (agent) break;
+      }
+    } else {
+      try { agent = await api('GET', `/v1/agents/${encodeURIComponent(secondaryId)}`); }
+      catch (error) { if (error.code !== 'not_found') throw error; }
+    }
     if (!agent) for await (const page of activeAgentPages(api)) {
       for (const entry of page) if (entry.name === secondaryId) {
         requireValue(!agent, 'ambiguous_agent', 'More than one active agent has this name. Use the exact ID', 409);
@@ -301,7 +309,7 @@ export async function main(args) {
            prepareHandback: board.prepareHandback, handbackTask: board.handbackTask,
            detailGrant: board.detailGrant, decideGrant: board.decideGrant, createGrant: board.createGrant, pendingGrantDecisions: board.pendingGrantDecisions,
            prepareInteractiveRepair: board.prepareInteractiveRepair, requestInteractiveRepair: board.requestInteractiveRepair,
-           updateRunResultNotifications: board.updateRunResultNotifications, prepareAgentRename: board.prepareAgentRename, renameAgent: board.renameAgent,
+           updateRunResultNotifications: board.updateRunResultNotifications, prepareAgentRename: board.prepareAgentRename, renameAgent: board.renameAgent, setAgentRemote: board.setAgentRemote,
            prepareAgentDelete: board.prepareAgentDelete, deleteAgent: board.deleteAgent, prepareScheduleCreation: board.prepareScheduleCreation,
            prepareScheduleCreate: board.prepareScheduleCreate, createSchedule: board.createSchedule,
            prepareScheduleChange: board.prepareScheduleChange, changeSchedule: board.changeSchedule });

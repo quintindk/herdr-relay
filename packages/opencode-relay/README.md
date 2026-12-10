@@ -19,12 +19,14 @@ production package name is `@herdr/relay-opencode`.
 | `enrolment-commands.mjs` | Human enrolment/attachment, Matrix opt-in and chat continuity |
 | `test/` | Permission, identity and lifecycle regressions |
 
-The plugin IDs are `herdr.relay.server` and `herdr.relay.tui`. The only Relay slash
-commands are `/enrol` for a durable agent and `/attach` to select an existing
-agent's receiving chat. Both offer Matrix remote access. On the backend host, use
-`herdr-relay matrix init` and `herdr-relay matrix status` to set up and inspect Matrix.
-Use `herdr-relay native agent remote` to manage an existing agent's opt-in. See the
-[Matrix gateway guide](../../docs/matrix-gateway.md).
+The plugin IDs are `herdr.relay.server` and `herdr.relay.tui`. The three Relay slash commands are:
+
+- `/enrol` creates a durable agent and attaches it to this chat.
+- `/attach` makes this chat the receiver for an existing agent.
+- `/matrix` enables or disables Matrix access for the agent attached to this chat. The sidebar shows `Matrix: @<slug>` when enabled.
+
+Enrolment and attachment can also offer Matrix access. See the
+[Matrix gateway guide](../../docs/matrix-gateway.md) for setup and the other controls.
 Human questions can also be answered in Matrix `#inbox`. Reviews use the Relay board's Inbox.
 
 The Home and session bottom status bars show the terminal host's local time as

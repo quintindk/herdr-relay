@@ -22,12 +22,12 @@ function protectRequest(req, allowedHosts) {
   requireValue(Boolean(actual) && actual === expected, 'cross_origin_forbidden', 'Cross-origin web console requests are not allowed', 403);
 }
 
-export async function startWebConsole({ port = 0, webAllowedHosts, store, streamHub, maintenanceFile, rateLimitMax = 120,
+export async function startWebConsole({ port = 0, webAllowedHosts, store, streamHub, maintenanceFile, matrixGateway, rateLimitMax = 120,
   rateLimitWindowMs = 60000, keepaliveMs = 20000 } = {}) {
   requireValue([rateLimitMax, rateLimitWindowMs, keepaliveMs].every(value => Number.isSafeInteger(value) && value > 0),
     'invalid_config', 'Web console limits must be positive integers');
   const allowedHosts = new Set(allowedWebHosts(webAllowedHosts));
-  const api = createWebApi({ store, maintenanceFile, streamHub });
+  const api = createWebApi({ store, maintenanceFile, matrixGateway });
   const clients = new Set(), pending = new Map(), mutations = [];
   let broadcastTimer;
   const broadcast = payload => {

@@ -51,6 +51,18 @@ export async function startNodeService({ journal, socketPath, workers, api, task
   tasks ??= api ? { ...nativeTasksProvider(api), type: 'native' } : null;
   requireValue(!existsSync(socketPath), 'socket_exists', 'Node socket already exists. Verify the old service before removing it');
   const peerMessageKeysByNotice = new Map();
+  let matrixAvailable = false, featuresRefreshAt = 0, featureRefresh;
+  const attachmentMatrixAvailability = async () => {
+    if (!getBackendFeatures || Date.now() < featuresRefreshAt) return matrixAvailable;
+    featureRefresh ??= Promise.resolve().then(getBackendFeatures).then(features => {
+      matrixAvailable = features?.matrixGateway === true;
+    }).catch(() => { /* An offline backend must not hide an existing local attachment. */ }).finally(() => {
+      featuresRefreshAt = Date.now() + 30000;
+      featureRefresh = undefined;
+    });
+    await featureRefresh;
+    return matrixAvailable;
+  };
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
     let requestBytes = 0, responseBytes = 0, errorCode, failed = false;
     const endJson = value => {
@@ -495,13 +507,17 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       }
       if (path === '/agent/status') {
         requireValue(Object.keys(body).length === 0, 'invalid_request', 'Status takes no overrides');
+        const matrixAvailable = await attachmentMatrixAvailability();
         const row = journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`receiver:${worker.agentId}`);
         const receiver = row ? { ...JSON.parse(row.value), ...(journal.db.prepare('SELECT 1 FROM settings WHERE key=?').get(`agent-deleted:${worker.agentId}`) ? { state: 'deleted' } : {}) } : null;
-        const enrolment = journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`enrolment:${worker.agentId}`);
+        const enrolment = JSON.parse(journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`enrolment:${worker.agentId}`)?.value ?? 'null');
+        const cachedAgent = journal.entity('agent', worker.agentId);
+        const matrixAgent = cachedAgent && Object.hasOwn(cachedAgent, 'remote') ? cachedAgent : enrolment;
         const node = journal.cached('node').find(entry => entry.entity.id === journal.nodeId)?.entity;
         const works = journal.openWorkForAgent(worker.agentId);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        endJson({ agentId: worker.agentId, agentName: enrolment ? JSON.parse(enrolment.value).name : null,
+        endJson({ agentId: worker.agentId, agentName: enrolment?.name ?? null,
+          remote: matrixAgent?.remote === true, matrixUsername: matrixAgent?.matrixUsername ?? null, matrixAvailable,
           nodeId: journal.nodeId, nodeName: node?.name ?? null, sessionId: worker.sessionId, receiver,
           receivingHere: receiver?.state === 'active' && receiver.bindingId === worker.bindingId,
           obligations: works.map(w => ({ id: w.id, state: w.execution.state, localState: w.state, conversationId: w.nativeConversationId,

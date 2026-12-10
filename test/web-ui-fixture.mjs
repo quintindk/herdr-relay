@@ -4,12 +4,13 @@ import { hostname } from 'node:os';
 import { startBackend } from '../src/backend-service.mjs';
 import { bootstrapNode } from '../src/node-bootstrap.mjs';
 import { interactiveRepairPreview } from '../src/interactive-repair.mjs';
+import { startWebConsole } from '../src/web-server.mjs';
 
-export async function webUiFixture({ dangerous = false, activeTask = false, pendingRepair = false, largeAttachments = false, taskIdentityCollision = false } = {}) {
+export async function webUiFixture({ dangerous = false, activeTask = false, pendingRepair = false, largeAttachments = false, taskIdentityCollision = false, matrixGateway = false } = {}) {
   const host = 'relay-ui.example.com';
-  const backend = await startBackend({ database: ':memory:', webPort: 0, webAllowedHosts: [host] });
+  const backend = await startBackend({ database: ':memory:', webPort: matrixGateway ? null : 0, webAllowedHosts: [host] });
   try {
-    const { store, webOrigin } = backend;
+    const { store } = backend;
     const { token } = store.bootstrap(), owner = store.authenticate(token);
     const join = (id, name) => {
       const bundle = bootstrapNode(store, owner, { key: id, id, name, mode: 'localUser' });
@@ -103,6 +104,13 @@ export async function webUiFixture({ dangerous = false, activeTask = false, pend
       nodeId: node.id, targetAgentId: milhouse.id, intent: 'job', instructions: 'Report any failing checks.', cron: '0 9 * * 1-5',
       timezone: 'Africa/Johannesburg', enabled: true, reviewPolicy: 'none',
     } });
+    let { webOrigin } = backend;
+    if (matrixGateway) {
+      const web = await startWebConsole({ store, streamHub: backend.streamHub, webAllowedHosts: [host], matrixGateway });
+      const close = backend.close;
+      backend.close = async () => { try { await web.close(); } finally { await close(); } };
+      webOrigin = web.origin;
+    }
     return { backend, webOrigin, host, store, cmd, token, node, remote, parent, child, backlog, question, review, reviewTask, completeReview,
       attachment, bytes, comment, incoming, schedule, xss, milhouse, repair, blockPreparation };
   } catch (error) { await backend.close(); throw error; }

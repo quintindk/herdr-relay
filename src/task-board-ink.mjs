@@ -150,13 +150,14 @@ function ReviewModal({ modal, setModal, submit, width, height }) {
   h(Text, { dimColor: true }, modal.confirm ? 'Enter apply · Esc back' : modal.decision === 'reject' ? 'Type feedback · Enter review · Esc cancel' : 'Enter review · Esc cancel'));
 }
 
-function AgentDetailModal({ detail, close, rename, remove, width, height }) {
+function AgentDetailModal({ detail, close, rename, remove, matrixGateway, width, height }) {
   const [scroll, setScroll] = useState(0), [technical, setTechnical] = useState(false);
   const { width: w, height: size } = modalSize(width, height, 100, 26), viewport = Math.max(1, size - 8);
   const agent = detail.data?.agent;
   const lines = (agent ? [
     `Agent: ${agent.displayName || agent.name || 'Unknown agent'}`,
     `Mode: ${agent.mode || 'Unknown'}`, `Availability: ${agent.availabilityLabel || 'Unknown or stale'}`,
+    ...(matrixGateway || agent.remote ? [`Matrix: ${agent.remote && agent.matrixUsername ? `@${agent.matrixUsername}` : 'off'}`] : []),
     `Node: ${agent.nodeName || 'Unknown node'}${agent.locality === 'local' ? ' (local node)' : agent.locality === 'remote' ? ' (remote node)' : ''}`, `Workspace: ${agent.directory || 'Not advertised'}`,
     `Machine: ${agent.machineName || 'Not advertised'}${agent.machinePlatform ? ` (${agent.machinePlatform})` : ''}`,
     `Agent last seen: ${lastSeenLabel(agent.lastSeenAt)}`, `Node last seen: ${lastSeenLabel(agent.nodeLastSeenAt)}`,
@@ -328,13 +329,15 @@ function DetailModal({ detail, close, openOccurrence, openAction, review, openRu
 }
 
 export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, detailRoutine, reviewTask, detailInbox, decideInbox, markInboxRead, pendingDecisions, copyToClipboard = copyTextToClipboard,
-  prepareAgentDelete, deleteAgent, prepareScheduleCreation, prepareScheduleCreate, createSchedule, prepareScheduleChange, changeSchedule,
+  prepareAgentDelete, deleteAgent, setAgentRemote, prepareScheduleCreation, prepareScheduleCreate, createSchedule, prepareScheduleChange, changeSchedule,
   detailGrant, decideGrant, createGrant, prepareInteractiveRepair, requestInteractiveRepair, pendingGrantDecisions, updateRunResultNotifications, prepareAgentRename, renameAgent, dispatchTask, prepareHandback, handbackTask, assignTask, statusTask, deleteTask, onQuit, interval = 5000, width: fixedWidth, height: fixedHeight }) {
   const window = useWindowSize(); const { exit } = useApp();
   const width = fixedWidth ?? window.columns ?? 100, height = fixedHeight ?? window.rows ?? 30;
   const [board, setBoard] = useState(() => ({ companies: [], agents: [], projects: [], tasks: [], routines: [],
     ...(pendingDecisions ? { inbox: pendingDecisions() } : {}), grants: { pending: [], active: [], history: [] }, nodes: [], fetchedAt: null, warnings: [] }));
   const native = Array.isArray(board.inbox);
+  const matrixGateway = board.info?.features?.matrixGateway;
+  const matrixBusy = useRef(false);
   const [view, setView] = useState('tasks');
   const [selectedNativeId, setSelectedNativeId] = useState(null);
   const [decisionModal, setDecisionModal] = useState(null);
@@ -719,6 +722,23 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
       if (row?.type !== 'agent') setNotice('Select an agent to rename'); else void openAgentRename(row.agent);
       return;
     }
+    if (native && view === 'agents' && input === 'm' && !key.ctrl && !key.meta && matrixGateway && setAgentRemote) {
+      const row = rows[selectedIndex], agent = row?.type === 'agent' ? row.agent : null;
+      if (agent?.mode !== 'interactive' || agent.deletedAt || agent.archivedAt) { setNotice('Select an active interactive agent'); return; }
+      if (matrixBusy.current) return;
+      matrixBusy.current = true;
+      const enabled = !agent.remote;
+      void setAgentRemote({ agentId: agent.id, enabled, key: randomUUID() }).then(receipt => {
+        if (receipt.id !== agent.id || receipt.remote !== enabled) throw Error('Matrix change is not confirmed');
+        setBoard(value => ({ ...value, agents: value.agents.map(item => item.id === agent.id
+          ? { ...item, remote: receipt.remote, matrixUsername: receipt.matrixUsername } : item) }));
+        setNotice(`Matrix ${enabled ? 'enabled' : 'disabled'} for ${clean(agent.displayName ?? agent.name)}`);
+      }).catch(error => setNotice(`Matrix change failed: ${clean(error.message)}`)).finally(() => {
+        matrixBusy.current = false;
+        setRefreshGeneration(value => value + 1);
+      });
+      return;
+    }
     if (native && view === 'schedules' && input === 'c') { void openScheduleCreation(); return; }
     if (native && ['agents', 'schedules'].includes(view) && (input === 'x' || view === 'schedules' && input === 'p')) {
       const row = rows[selectedIndex];
@@ -811,7 +831,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
       'Esc dismiss acknowledgement · Tab view · Enter open · q quit']
     : [native ? 'j/k move · Enter open · Tab view · Space fold · / search' : 'j/k move · Enter/Tab detail · Space/←/→ fold · / search',
       native ? view === 'schedules' ? `${board.scheduleManagementAvailable && createSchedule ? 'c create · x delete · p pause/resume · ' : ''}n run result notifications · h cancelled · r refresh · q quit`
-        : view === 'agents' ? `${board.agentRenamingAvailable && renameAgent ? 'n rename · ' : ''}${board.agentDeletionAvailable && deleteAgent ? 'x delete inactive · ' : ''}PgUp/Dn · r refresh · q quit`
+        : view === 'agents' ? `${matrixGateway && setAgentRemote ? 'm matrix · ' : ''}${board.agentRenamingAvailable && renameAgent ? 'n rename · ' : ''}${board.agentDeletionAvailable && deleteAgent ? 'x delete inactive · ' : ''}PgUp/Dn · r refresh · q quit`
         : view === 'inbox' ? `${markInboxRead ? 'm mark read · ' : ''}PgUp/Dn · r refresh · q quit`
         : `h done · ${dispatchTask ? 'a assign · ' : ''}PgUp/Dn · r refresh · s status · q quit` : 'h done · i idle · r refresh · a assign · s status · q quit'])
     .flatMap(text => wrapBoardText(text, width));
@@ -863,7 +883,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     }, submit: submitReview, width, height }) : null,
     detailView && !reviewModal && !decisionModal ? detailView.kind === 'agent'
       ? h(AgentDetailModal, { detail: detailView, close: () => setDetail(null), rename: board.agentRenamingAvailable && renameAgent ? openAgentRename : undefined,
-        remove: board.agentDeletionAvailable && deleteAgent ? agent => openLifecycle('agent', agent) : undefined, width, height })
+        remove: board.agentDeletionAvailable && deleteAgent ? agent => openLifecycle('agent', agent) : undefined, matrixGateway, width, height })
       : h(DetailModal, { detail: detailView, close: () => setDetail(null), openOccurrence, openAction: openInbox, review: prepareReview, openRunResultNotifications,
         controlSchedule: board.scheduleManagementAvailable && changeSchedule ? (routine, operation) => openLifecycle('schedule', routine, operation) : undefined, width, height }) : null,
     renameModal ? h(AgentRenamePanel, { modal: renameModal, setModal: setRenameModal, submit: submitAgentRename, close: () => {

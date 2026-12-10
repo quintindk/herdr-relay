@@ -32,10 +32,13 @@ export class MatrixClient {
         signal: this.#signal ? AbortSignal.any([signal, this.#signal]) : signal,
         headers: { Authorization: `Bearer ${this.#config.asToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body) });
-      if (notFound && response.status === 404) { await response.body?.cancel(); return null; }
+      if (notFound && response.status === 404) {
+        await response.body?.cancel();
+        return null;
+      }
       data = await response.json();
     } catch { throw Error('Matrix homeserver request failed'); }
-    if (response.ok || tolerate && data?.errcode === tolerate) return data;
+    if (response.ok || tolerate && (typeof tolerate === 'function' ? tolerate(response.status, data) : data?.errcode === tolerate)) return data;
     // Homeserver diagnostics can reflect request credentials. Do not propagate them.
     const error = Error(`Matrix homeserver returned HTTP ${response.status}`);
     if (data?.errcode === 'M_ROOM_IN_USE') error.code = 'M_ROOM_IN_USE';
@@ -96,6 +99,21 @@ export class MatrixClient {
 
   joinRoom(mxid, roomId) {
     return this.#request('POST', `/join/${segment(roomId)}`, { mxid, body: {} });
+  }
+
+  async inviteUser(mxid, roomId, targetUserId) {
+    let alreadyJoined = false;
+    await this.#request('POST', `${room(roomId)}/invite`, { mxid, body: { user_id: targetUserId },
+      tolerate: (status, data) => (alreadyJoined = status === 403 && data?.errcode === 'M_FORBIDDEN' && /already in the room/i.test(data.error)) });
+    return alreadyJoined ? { invited: false, alreadyJoined: true } : { invited: true };
+  }
+
+  async leaveRoom(mxid, roomId) {
+    let alreadyLeft = false;
+    await this.#request('POST', `${room(roomId)}/leave`, { mxid, body: {}, tolerate: (status, data) =>
+      (alreadyLeft = [403, 404].includes(status) && (data?.errcode === 'M_NOT_FOUND' || data?.errcode === 'M_FORBIDDEN' &&
+        typeof data.error === 'string' && /not in (?:this |the )?room|not a member|already left|unknown room/i.test(data.error))) });
+    return alreadyLeft ? { left: false, alreadyLeft: true } : { left: true };
   }
 
   async sendMessage(mxid, roomId, content, { txnId = randomUUID() } = {}) {

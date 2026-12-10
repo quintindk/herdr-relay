@@ -20,7 +20,7 @@ function fixture(t) {
     if (args[1] === 'relocate' && !args.includes('--apply')) return { state: 'relocation_preview', previewHash: 'a'.repeat(64) };
     if (args[0] === 'node') return { state: 'installed' };
     if (f.failure) throw Error('lost child-process reply');
-    if (args[1] === 'remote') { f.enrolments[0].remote = true; return f.enrolments[0]; }
+    if (args[1] === 'remote') { f.enrolments[0].remote = args[2] === 'enable'; return f.enrolments[0]; }
     const sessionId = args[args.indexOf('--session') + 1];
     if (args[1] === 'relocate') f.enrolments[0].directory = args[args.indexOf('--directory') + 1];
     f.enrolments[0].receiver = { state: 'active', conversationId: sessionId, generation: 2 };
@@ -53,13 +53,55 @@ function fixture(t) {
     keymap: { layer: factory => { f.commands.push(...factory().commands); } },
   };
   f.stop = registerEnrolmentCommands(ctx, { selectedSession: () => f.session, runCli: args => f.runCli(args), record: e => f.records.push(e),
-    renameWorkspace: (...args) => f.renameWorkspace(...args),
+    renameWorkspace: (...args) => f.renameWorkspace(...args), refreshSidebar: () => { f.sidebarRefreshes = (f.sidebarRefreshes ?? 0) + 1; },
     interval: callback => { f.tick = callback; return {}; }, clear: () => { f.cleared = true; },
     observeSelection: listener => { f.track = listener; return () => {}; } });
   t.after(f.stop);
   f.run = name => f.commands.find(c => c.slash.name === name).run();
   return f;
 }
+
+test('/matrix disables existing remote access and enables it again after the gateway returns', async t => {
+  const f = fixture(t);
+  Object.assign(f.enrolments[0], { remote: true, matrixAvailable: false, receiver: { state: 'active', conversationId: f.session } });
+  await f.run('matrix');
+  assert.equal(f.enrolments[0].remote, false);
+  assert.equal(f.toasts.at(-1).message, 'Matrix disabled for Wright.');
+  f.enrolments[0].matrixAvailable = true;
+  await f.run('matrix');
+  assert.equal(f.enrolments[0].remote, true);
+  assert.deepEqual(f.calls.filter(args => args[1] === 'remote'), ['disable', 'enable'].map(action =>
+    ['agent', 'remote', action, 'wright', '--context', '/private/owner.json']));
+  assert.deepEqual(f.records.filter(event => event.type === 'matrix_toggled'), [false, true].map(remote =>
+    ({ type: 'matrix_toggled', sessionId: f.session, agentId: 'wright', remote })));
+  assert.equal(f.sidebarRefreshes, 2);
+  assert.deepEqual(f.toasts.at(-1), { message: 'Matrix enabled for Wright.', variant: 'success', sessionID: f.session });
+});
+
+test('/matrix requires the active receiver and refuses enabling without a gateway', async t => {
+  const f = fixture(t);
+  f.enrolments[0].receiver = { state: 'pending', conversationId: f.session };
+  await f.run('matrix');
+  assert.equal(f.toasts.at(-1).message, 'This chat is not attached to a Relay agent. Use /attach or /enrol first.');
+  f.enrolments[0].receiver.state = 'active';
+  await f.run('matrix');
+  assert.equal(f.toasts.at(-1).message, 'Matrix gateway is not enabled on the Relay backend.');
+  assert.equal(f.calls.filter(args => args[1] === 'remote').length, 0);
+});
+
+test('/matrix blocks concurrency, other enrolment commands and calls after disposal', async t => {
+  const f = fixture(t), runCli = f.runCli;
+  Object.assign(f.enrolments[0], { matrixAvailable: true, receiver: { state: 'active', conversationId: f.session } });
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  f.runCli = async args => { if (args[1] === 'remote') await pending; return runCli(args); };
+  const toggle = f.run('matrix');
+  await f.run('matrix'); await f.run('attach');
+  finish(); await toggle;
+  f.stop(); await f.run('matrix');
+  assert.equal(f.calls.filter(args => args[1] === 'remote').length, 1);
+  assert.equal(f.calls.filter(args => args[1] === 'attach').length, 0);
+});
 
 for (const answer of [true, false, undefined]) test(`enrol preserves the explicit Matrix choice (${answer})`, async t => {
   const f = fixture(t);

@@ -3,6 +3,7 @@ import { request } from 'node:http';
 import test from 'node:test';
 import { webUiFixture } from './web-ui-fixture.mjs';
 import { digest } from '../src/protocol.mjs';
+import { canToggleMatrix, matrixStatus } from '../src/web/ui-format.js';
 
 const agentCsp = "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const spaCsp = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -82,6 +83,49 @@ test('SPA and packaged static files have strict CSP, correct media types and an 
   for (const path of ['/assets/../', '/assets/../assets/app.js', '/assets/%2e%2e/agent', '/assets/%2e%2e/assets/app.js', '/assets/%2Fapp.js', '/assets/missing.js', '/assets/index.html']) {
     assert.equal((await f.get(path)).status, 404, path);
   }
+});
+
+test('Matrix UI shows the gateway flag, status and controls only where applicable', async t => {
+  const f = await open(t), detail = '/agent/agents/milhouse', path = `${detail}/remote`;
+  const off = agentPage(await f.get(detail));
+  assert.equal(off.state.matrixGateway, false);
+  assert.doesNotMatch(off.html, /Enable Matrix|Disable Matrix|Matrix: off/);
+  assert.equal(canToggleMatrix(off.state.agent, false), false);
+  assert.equal(matrixStatus(off.state.agent, false), null);
+  f.cmd('agent.remote', { id: 'milhouse', enabled: true });
+  const on = agentPage(await f.get(detail));
+  assert.match(on.html, /Matrix: @milhouse.*Disable Matrix/);
+  assert.doesNotMatch(on.html, /Enable Matrix/);
+  assert.equal(canToggleMatrix(on.state.agent, false), true);
+  assert.equal(matrixStatus(on.state.agent, false), '@milhouse');
+  const disabled = await follow(f, await f.post(path, { key: key(on.html, path), enabled: 'false' }), 'remote');
+  assert.equal(disabled.state.agent.remote, false);
+  assert.doesNotMatch(disabled.html, /Enable Matrix|Disable Matrix|Matrix: off/);
+});
+
+test('SSR Matrix forms submit exact desired state, retain idempotency and return a receipt', async t => {
+  const f = await open(t, { matrixGateway: true }), detail = '/agent/agents/milhouse', path = `${detail}/remote`;
+  const directory = agentPage(await f.get('/agent/agents'));
+  assert.equal(directory.state.matrixGateway, true);
+  assert.match(directory.html, /Matrix: off.*Enable Matrix/);
+  const initial = agentPage(await f.get(detail));
+  assert.match(initial.html, /name="enabled" value="true"/);
+  const enable = { key: key(initial.html, path), enabled: 'true' };
+  assert.match(agentPage(await f.post(path, { ...enable, enabled: '1' }), 400).html, /requires a boolean enabled value/);
+  const on = await follow(f, await f.post(path, enable), 'remote');
+  assert.equal(on.url.pathname, detail);
+  assert.equal(on.state.agent.remote, true);
+  assert.match(on.html, /Matrix enabled\..*Matrix: @milhouse.*name="enabled" value="false".*Disable Matrix/);
+  const off = await follow(f, await f.post(path, { key: key(on.html, path), enabled: 'false' }), 'remote');
+  assert.equal(off.state.agent.remote, false);
+  assert.equal(matrixStatus(off.state.agent, true), 'off');
+  const replay = await follow(f, await f.post(path, enable), 'remote');
+  assert.equal(replay.url.searchParams.get('revision'), on.url.searchParams.get('revision'));
+  assert.equal(replay.state.agent.remote, false);
+  const headless = agentPage(await f.get('/agent/agents/triage-bot'));
+  assert.match(headless.html, /Matrix: off/);
+  assert.doesNotMatch(headless.html, /Enable Matrix|Disable Matrix/);
+  assert.equal(canToggleMatrix(headless.state.agent, true), false);
 });
 
 test('SSR command home, task filters, directory and workbench expose structured state safely', async t => {

@@ -8,6 +8,8 @@ export const agentName = agent => agent.displayName || agent.rawName || agent.na
 export const closed = task => ['done', 'cancelled'].includes(task.status);
 export const statuses = ['backlog', 'todo', 'in_progress', 'blocked', 'in_review', 'done', 'cancelled'];
 export const canMessage = agent => agent.mode === 'interactive' && Boolean(agent.standingGrant && agent.bindingId && !agent.deletedAt);
+export const matrixStatus = (agent, gateway) => gateway || agent.remote ? agent.remote && agent.matrixUsername ? `@${agent.matrixUsername}` : 'off' : null;
+export const canToggleMatrix = (agent, gateway) => (gateway || agent.remote) && agent.mode === 'interactive' && !agent.deletedAt;
 export const canonicalMarkdown = ({ task, comments }) => [
   `# ${ref(task)} — ${task.title}`, '', `Task ID: ${task.id}`, `Status: ${task.status}`,
   `Assignee: ${task.assigneeAgentName || task.responsibleName || task.assignee || 'You'}`, '',

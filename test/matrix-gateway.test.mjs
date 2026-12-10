@@ -66,7 +66,7 @@ async function readJson(req) {
 }
 
 async function mockContinuwuity(cleanups, getConfig) {
-  const users = new Set(), rooms = [], messages = [], profiles = [], joins = [], historyReads = [];
+  const users = new Set(), rooms = [], messages = [], profiles = [], joins = [], leaves = [], invites = [], historyReads = [];
   const recent = [];
   const origin = await listen(cleanups, async (req, res) => {
     const url = new URL(req.url, 'http://mock-matrix');
@@ -101,6 +101,15 @@ async function mockContinuwuity(cleanups, getConfig) {
       return json(res, { room_id: args[0] });
     }
     const [roomId, action, type] = args;
+    if (req.method === 'POST' && endpoint === 'rooms' && action === 'invite') {
+      invites.push({ roomId, user, body: await readJson(req) });
+      return json(res, {});
+    }
+    if (req.method === 'POST' && endpoint === 'rooms' && action === 'leave') {
+      assert.deepEqual(await readJson(req), {});
+      leaves.push({ roomId, user });
+      return json(res, {});
+    }
     if (req.method === 'GET' && endpoint === 'rooms' && action === 'messages') {
       historyReads.push({ roomId, user, query: Object.fromEntries(url.searchParams) });
       return json(res, { chunk: recent });
@@ -113,7 +122,7 @@ async function mockContinuwuity(cleanups, getConfig) {
     }
     assert.fail(`Unexpected Matrix request: ${req.method} ${endpoint}/${args.join('/')}`);
   });
-  return { origin, users, rooms, messages, profiles, joins, historyReads, recent,
+  return { origin, users, rooms, messages, profiles, joins, leaves, invites, historyReads, recent,
     dm: name => rooms.find(room => room.user === mxid(name))?.roomId };
 }
 
@@ -256,7 +265,7 @@ async function fixture(t) {
   const rows = () => ({ events: store.db.prepare('SELECT count(*) AS count FROM changes').get().count,
     commands: store.db.prepare('SELECT count(*) AS count FROM receipts').get().count });
   const routing = () => JSON.parse(readFileSync(stateFile, 'utf8'));
-  return { matrix, openCode, store, streamHub, stateFile, command, enrol, refresh, bind, event, message, txn,
+  return { matrix, openCode, store, streamHub, api, stateFile, command, enrol, refresh, bind, event, message, txn,
     output, prompt, framesFor, startTurn, turn, rows, routing };
 }
 
@@ -554,5 +563,50 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     assert.deepEqual(matrix.rooms.filter(room => room.user === mxid('smithers')).map(room => room.roomId), [dm]);
     assert.equal(f.routing().agents.smithers.mxid, mxid('smithers'));
     assert.equal(f.routing().agents.smithers.dmRoomId, dm);
+  });
+
+  await t.test('8. Leaving the DM disables V2 streaming and re-enabling re-invites into the same DM', async () => {
+    const id = 'smithers', sessionId = 'ses_rebound', sharedRoom = `!shared:${serverName}`;
+    const nextPrompt = openCode.prompts.length;
+    const changeEvents = [];
+    const unsubscribe = store.addEventListener(({ type, data }) => { if (type === 'agent.remote') changeEvents.push(data); });
+    const postV2 = () => f.api('POST', `/v1/nodes/${node.id}/stream`, { agentId: id, sessionId,
+      events: [{ type: 'session.text.ended', data: { sessionID: sessionId, assistantMessageID: 'msg_disabled', ordinal: 0, text: 'Do not stream' } }] });
+    const probeCount = openCode.heldProbes.length;
+    openCode.holdProbes(true);
+    try {
+      await txn(message(dm, 'Queued when the owner leaves'));
+      const probe = await until(() => openCode.heldProbes[probeCount], 'DM availability probe');
+      await txn(event(dm, 'm.room.member', { membership: 'leave' }, { state_key: ownerMxid }));
+      await until(() => changeEvents.some(agent => agent.id === id && agent.remote === false), 'agent.remote committed');
+      assert.equal(store.get('agent', id).remote, false);
+      // No journal refresh yet: only agent.stop over the live node stream can cancel this probe.
+      await until(() => probe.aborted, 'agent.stop delivered to the node');
+      assert.equal(openCode.prompts.length, nextPrompt);
+      await assert.rejects(postV2(), { status: 403, code: 'remote_disabled' });
+      await until(() => matrix.leaves.length, 'agent leaves the shared room');
+      assert.deepEqual(matrix.leaves, [{ roomId: sharedRoom, user: mxid(id) }]);
+      assert.deepEqual(f.routing().rooms[sharedRoom].agents, ['lisa', 'skinner']);
+      assert.equal(f.routing().agents[id].dmRoomId, dm);
+    } finally {
+      openCode.holdProbes(false);
+      unsubscribe();
+    }
+
+    command('agent.remote', { id, enabled: true });
+    await until(() => matrix.invites.length, 'owner re-invited');
+    assert.deepEqual(matrix.invites, [{ roomId: dm, user: mxid(id), body: { user_id: ownerMxid } }]);
+    assert.deepEqual(matrix.rooms.filter(room => room.user === mxid(id)).map(room => room.roomId), [dm]);
+    await refresh();
+    await txn(message(dm, 'Wake after re-invite'));
+    await turn(await prompt(nextPrompt), 'Same DM after re-invite', dm);
+
+    await txn(message(dm, '/disconnect'));
+    const notice = await output(dm, '[disconnected from Matrix]');
+    assert.equal(notice.content.msgtype, 'm.notice');
+    assert.equal(notice.user, mxid(id));
+    assert.equal(store.get('agent', id).remote, false);
+    await assert.rejects(postV2(), { status: 403, code: 'remote_disabled' });
+    assert.equal(openCode.prompts.length, nextPrompt + 1, '/disconnect is not forwarded as a prompt');
   });
 });

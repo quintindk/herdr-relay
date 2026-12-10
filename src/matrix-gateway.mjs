@@ -12,6 +12,10 @@ const capMessage = '[turn cap reached — @mention an agent to continue]';
 const text = value => typeof value === 'string' && value.length > 0;
 const hash = value => createHash('sha256').update(value).digest();
 const dmAlias = (id, sender) => `relay-dm-${hash(JSON.stringify([id, sender])).toString('hex')}`;
+function boundedEventKey(prefix, eventId) {
+  const key = `${prefix}:${eventId}`;
+  return key.length <= 256 && !/\s/.test(key) ? key : `${prefix}:${hash(eventId).toString('hex')}`;
+}
 const active = agent => agent?.remote === true && !agent.deletedAt && !agent.archivedAt;
 const threadRelation = root => root && { rel_type: 'm.thread', event_id: root, is_falling_back: true,
   'm.in_reply_to': { event_id: root } };
@@ -66,7 +70,9 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   const agents = new Map(), provisioningEpochs = new Map(), routeEpochs = new Map(), roomGenerations = new Map();
   const dispatchedChats = new Map();
   const rooms = new Map(), outbound = new Map(), lifecycle = new Map();
-  const transactions = new Set(), retryAgents = new Set();
+  const transactions = new Set(), retryAgents = new Set(), sharedLeavesInFlight = new Set();
+  const sharedLeaveConcurrency = 16;
+  let sharedLeaveCursor = 0;
   const inboxQueue = Symbol('inbox');
   let closed = false, closing, inboxPending, retryInbox = false;
   let pendingEvents = 0, pendingBytes = 0, pendingBatches = 0, pendingNotices = 0;
@@ -171,6 +177,12 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
           info = state.data.agents[id] = { username, mxid: sender, dmRoomId, displayName: agent.name,
             greeted: Boolean(previous?.greeted), threadRoots: previous?.threadRoots ?? Object.create(null) };
           state.save();
+        } else if (info.needsInvite === true) {
+          if (!live()) return;
+          await client.inviteUser(sender, info.dmRoomId, ownerMxid);
+          if (!live()) return;
+          delete info.needsInvite;
+          state.save();
         }
         agent = live();
         if (!agent) return;
@@ -202,6 +214,70 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     streamHub.sendToNode(agent.nodeId, { type: 'agent.stop', id: randomUUID(), agentId: agent.id, ...(roomId ? { roomId } : {}) });
   }
 
+  function disableAgent(id, prefix, eventId) {
+    store.command({ type: 'user', id: store.owner }, { key: boundedEventKey(prefix, eventId),
+      action: 'agent.remote', payload: { id, enabled: false } });
+  }
+
+  async function leaveSharedRoom(entry) {
+    if (closed || !state.data.pendingLeaves.includes(entry)) return;
+    if (usable(current(entry.agentId)) || state.data.rooms[entry.roomId]?.agents.includes(entry.agentId)) {
+      state.removePendingLeave(entry);
+      return;
+    }
+    try { await client.leaveRoom(entry.mxid, entry.roomId); }
+    catch { return; } // Retain the intent for the next retry or restart.
+    state.removePendingLeave(entry);
+  }
+
+  function queueSharedLeave(entry) {
+    if (closed || !entry || sharedLeavesInFlight.has(entry) || sharedLeavesInFlight.size >= sharedLeaveConcurrency) return;
+    sharedLeavesInFlight.add(entry);
+    return enqueue(rooms, entry.roomId, () => leaveSharedRoom(entry)).catch(() => {})
+      .finally(() => sharedLeavesInFlight.delete(entry));
+  }
+
+  function retrySharedLeaves() {
+    const entries = state.data.pendingLeaves;
+    const attempts = [];
+    for (let i = 0; i < entries.length && sharedLeavesInFlight.size < sharedLeaveConcurrency; i++) {
+      sharedLeaveCursor %= entries.length;
+      const attempt = queueSharedLeave(entries[sharedLeaveCursor++]);
+      if (attempt) attempts.push(attempt);
+    }
+    return Promise.all(attempts);
+  }
+
+  function exitSharedRooms(agent) {
+    const info = state.data.agents[agent.id];
+    const sender = info?.mxid ?? (agent.matrixUsername ? mxid(agent.matrixUsername) : null);
+    for (const [roomId, binding] of Object.entries(state.data.rooms)) {
+      if (roomId === info?.dmRoomId || roomId === state.data.inboxRoomId || !binding.agents.includes(agent.id)) continue;
+      const previous = binding.agents;
+      binding.agents = binding.agents.filter(id => id !== agent.id);
+      if (!binding.agents.length) delete state.data.rooms[roomId];
+      // Persist the routing removal and leave intent together, before any HTTP call.
+      const entry = sender && state.addPendingLeave({ agentId: agent.id, mxid: sender, roomId });
+      if (sender && !entry) {
+        // Keep an inactive binding for reconciliation when the durable queue is full.
+        binding.agents = previous;
+        state.data.rooms[roomId] = binding;
+        continue;
+      }
+      if (!binding.agents.length) roomGenerations.delete(roomId);
+      if (entry) void queueSharedLeave(entry);
+      else state.save();
+    }
+  }
+
+  function reconcileInactiveRooms() {
+    const ids = new Set(Object.values(state.data.rooms).flatMap(binding => binding.agents));
+    for (const id of ids) {
+      const agent = current(id);
+      if (!usable(agent)) exitSharedRooms(agent ?? { id });
+    }
+  }
+
   function inboxNotice(publish) {
     if (pendingNotices >= 256) return;
     pendingNotices++;
@@ -223,16 +299,25 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
 
   const onStoreEvent = event => {
     const { type, data } = event;
+    if (type === 'agent.remote' && data.remote === true) {
+      const info = state.data.agents[data.id];
+      if (info?.dmRoomId && info.needsInvite !== true) {
+        info.needsInvite = true;
+        state.save();
+      }
+    }
     if (type === 'agent.attach' && usable(data)) {
       if (agents.has(data.id)) resetRoutes(data.id);
     } else if (type === 'agent.delete' || type === 'agent.remote' && data.remote === false ||
-      ['agent.lifecycle', 'agent.archive'].includes(type) && data.remote && data.archivedAt) {
-      if (type === 'agent.delete' || type === 'agent.remote') provisioningEpochs.set(data.id, Symbol());
+      ['agent.lifecycle', 'agent.archive'].includes(type) && data.archivedAt) {
+      provisioningEpochs.set(data.id, Symbol());
       routeEpochs.set(data.id, Symbol());
       retryAgents.delete(data.id);
       dispose(data.id);
-      stopAgent(data);
+      if (type === 'agent.delete' || type === 'agent.remote' || data.remote) stopAgent(data);
+      exitSharedRooms(data);
     } else if (['agent.enrol', 'agent.remote', 'agent.rename', 'agent.lifecycle'].includes(type) && usable(data)) {
+      for (const entry of state.data.pendingLeaves.filter(entry => entry.agentId === data.id)) state.removePendingLeave(entry);
       if (type === 'agent.rename') agents.get(data.id)?.bridge.setAgentName(data.name);
       return reconcile(data.id);
     } else if (type === 'question.ask' && (!data.addressedTo || data.addressedTo.type === 'user') ||
@@ -315,10 +400,8 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       let reply = 'Question already answered or closed.';
       if (question?.status === 'open') {
         try {
-          const eventKey = `matrix-question-answer:${event.event_id}`;
-          store.command({ type: 'user', id: store.owner }, { key: eventKey.length <= 256 && !/\s/.test(eventKey) ? eventKey :
-            `matrix-question-answer:${hash(event.event_id).toString('hex')}`, action: 'question.answer',
-          payload: { id, expectedRevision: question.revision, body } });
+          store.command({ type: 'user', id: store.owner }, { key: boundedEventKey('matrix-question-answer', event.event_id),
+            action: 'question.answer', payload: { id, expectedRevision: question.revision, body } });
           reply = '✓ Answered';
         } catch (error) {
           if (error.code !== 'question_closed') reply = 'Could not answer the question. Reply again with a message of 1–4,000 characters.';
@@ -334,6 +417,16 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     if (!text(target) || roomId === state.data.inboxRoomId) return;
     const binding = state.data.rooms[roomId];
     if (['leave', 'ban'].includes(content?.membership)) {
+      if (target === ownerMxid) {
+        if (sender === ownerMxid && content.membership === 'leave' && !binding) {
+          const id = Object.entries(state.data.agents).find(([, info]) => info.dmRoomId === roomId)?.[0];
+          const agent = id && current(id);
+          if (agent && !agent.deletedAt && agent.remote === true) disableAgent(agent.id, 'matrix-leave-disable', event.event_id);
+        }
+        return;
+      }
+      // We already pruned appservice-initiated leaves. A delayed echo must not undo a rejoin.
+      if (content.membership === 'leave' && sender === target) return;
       if (!binding) return;
       const kept = binding.agents.filter(id => state.data.agents[id]?.mxid !== target);
       if (kept.length === binding.agents.length) return;
@@ -345,10 +438,24 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     if (content?.membership !== 'invite' || sender !== ownerMxid) return;
     const agent = store.all('agent').find(agent => usable(agent) && mxid(agent.matrixUsername) === target);
     if (!agent || binding?.agents.includes(agent.id) || Object.values(state.data.agents).some(info => info.dmRoomId === roomId)) return;
+    const epoch = provisioningEpochs.get(agent.id);
+    const live = () => {
+      const latest = current(agent.id);
+      return !closed && usable(latest) && mxid(latest.matrixUsername) === target && provisioningEpochs.get(agent.id) === epoch;
+    };
     if (!state.data.agents[agent.id]?.dmRoomId) await reconcile(agent.id);
-    if (closed || !usable(current(agent.id))) return;
+    if (!live()) return;
     await client.joinRoom(target, roomId);
-    if (closed || !usable(current(agent.id))) return;
+    if (!live()) {
+      if (usable(current(agent.id))) return;
+      const entry = state.addPendingLeave({ agentId: agent.id, mxid: target, roomId });
+      if (entry) await leaveSharedRoom(entry);
+      else {
+        (state.data.rooms[roomId] ??= { agents: [] }).agents.push(agent.id);
+        state.save();
+      }
+      return;
+    }
     (state.data.rooms[roomId] ??= { agents: [] }).agents.push(agent.id);
     state.save();
   }
@@ -398,6 +505,13 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     const id = directAgent(roomId);
     if (id) {
       const agent = current(id);
+      if (body === '/disconnect') {
+        const notice = send(mxid(agent.matrixUsername), roomId, '[disconnected from Matrix]', {
+          notice: true, txnId: boundedEventKey('matrix-disconnect', event.event_id),
+        }).catch(() => {});
+        disableAgent(id, 'matrix-disconnect', event.event_id);
+        return notice;
+      }
       const result = dispatch(agent, { roomId, body, sender, thread });
       if (result !== true) await send(mxid(agent.matrixUsername), roomId, `${agent.name} is currently offline (node disconnected).`, { thread });
       return;
@@ -419,6 +533,11 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   const stopFences = new Map();
   function routeEvent(event) {
     const roomId = event.room_id;
+    if (event.type === 'm.room.member' && event.sender === ownerMxid && event.content?.membership === 'invite' && text(event.state_key)) {
+      for (const entry of state.data.pendingLeaves.filter(entry => entry.roomId === roomId && entry.mxid === event.state_key)) {
+        state.removePendingLeave(entry);
+      }
+    }
     let stopped;
     const entry = stopFences.get(roomId) ?? { token: null, pending: 0 };
     if (isStop(event) && roomId !== state.data.inboxRoomId) {
@@ -545,12 +664,17 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   });
   const startup = store.all('agent').filter(usable).map(agent => agent.id);
   const ready = (async () => {
+    reconcileInactiveRooms();
+    const sharedLeaves = retrySharedLeaves();
     await ensureInbox();
     for (const id of startup) if (!closed) await reconcile(id);
+    await sharedLeaves;
   })();
   const retryTimer = setInterval(() => {
     if (retryInbox && !inboxPending) void ensureInbox();
     for (const id of retryAgents) if (!lifecycle.has(id)) { void reconcile(id); break; }
+    reconcileInactiveRooms();
+    void retrySharedLeaves();
   }, 5000).unref();
   const address = server.address();
   const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;

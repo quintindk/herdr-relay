@@ -19,6 +19,8 @@ herdr-relay native backend run \
 | `/` | Human console with a live task tree, fleet, inbox, grants and schedules. The inspector shows the selected record and its actions. Press `/` to search, `j`/`k` to move, `Enter` to focus the inspector, and `1`–`5` to change views. |
 | `/agent` | Server-rendered console for browser agents. Use labelled native forms, stable links, `View JSON` or the embedded `relay-state` block. Writes return a receipt after redirecting. `Refresh view` reloads the snapshot. No live updates move rows whilst an agent is acting on them. |
 
+In `/`, select an interactive agent on the **Agents** tab and use **Enable Matrix** or **Disable Matrix** in the inspector. The same controls are available in the `/agent/agents` directory and agent details. The console shows `Matrix: @<slug>` when remote access is enabled, and `Matrix: off` when the gateway is available but access is disabled. If the gateway is unavailable, you can still disable an agent that has remote access enabled. See the [Matrix gateway guide](matrix-gateway.md#opt-in-and-switch-chats) for the other controls and DM re-invites.
+
 The console acts with owner authority, not individual Entra roles. The Cloudflare Access email is display metadata only. Restrict access to the owner and trusted operator surfaces. Do not expose the console listener directly or use a public Access bypass policy. Do not paste credentials into task descriptions, grants, comments or messages.
 
 ## Cloudflare Tunnel with Microsoft Entra ID

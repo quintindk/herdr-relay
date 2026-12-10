@@ -31,8 +31,8 @@ function temp(t) {
   return dir;
 }
 
-async function until(read, label = 'expected Matrix side effect') {
-  const deadline = Date.now() + 3000;
+async function until(read, label = 'expected Matrix side effect', timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const result = read();
     if (result) return result;
@@ -43,7 +43,7 @@ async function until(read, label = 'expected Matrix side effect') {
 
 async function homeserver(t, config) {
   const calls = [], sent = [], rooms = [], users = new Set();
-  const control = { recent: null, before: null, afterCreate: null };
+  const control = { recent: null, before: null, afterCreate: null, invite: null, leave: null, inviteOnly: new Map() };
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://matrix.test');
@@ -76,15 +76,29 @@ async function homeserver(t, config) {
         const existing = rooms.find(room => `#${room.body.room_alias_name}:${serverName}` === alias);
         return existing ? reply(200, { room_id: existing.id }) : reply(404, { errcode: 'M_NOT_FOUND' });
       }
-      const match = /^\/rooms\/([^/]+)\/(send\/m.room.message\/[^/]+|messages)$/.exec(route);
+      const match = /^\/rooms\/([^/]+)\/(send\/m.room.message\/[^/]+|messages|invite|leave)$/.exec(route);
       if (match) {
         const roomId = decodeURIComponent(match[1]);
         if (match[2] === 'messages') return reply(200, { chunk: control.recent ?? [] });
+        if (match[2] === 'invite' || match[2] === 'leave') {
+          const result = control[match[2]]?.({ roomId, user, body }) ?? [200, {}];
+          if (match[2] === 'leave' && result[0] === 200) control.inviteOnly.get(roomId)?.delete(user);
+          if (typeof result[1] === 'string') return res.writeHead(result[0], { 'Content-Type': 'text/plain' }).end(result[1]);
+          return reply(...result);
+        }
         const eventId = `$event${sent.length + 1}`;
         sent.push({ roomId, sender: user, eventId, content: body });
         return reply(200, { event_id: eventId });
       }
-      if (route.startsWith('/profile/') || route.startsWith('/join/') || route.includes('/typing/')) return reply(200, {});
+      if (route.startsWith('/join/')) {
+        const roomId = decodeURIComponent(route.slice('/join/'.length)), membership = control.inviteOnly.get(roomId);
+        if (membership && !['invited', 'joined'].includes(membership.get(user))) {
+          return reply(403, { errcode: 'M_FORBIDDEN', error: 'An invitation is required' });
+        }
+        membership?.set(user, 'joined');
+        return reply(200, { room_id: roomId });
+      }
+      if (route.startsWith('/profile/') || route.includes('/typing/')) return reply(200, {});
       return reply(404, { errcode: 'M_NOT_FOUND' });
     } catch { if (!res.headersSent) res.writeHead(500); res.end(); }
   });
@@ -146,7 +160,10 @@ async function fixture(t, initialAgents = [], setup = () => {}, matrixOptions) {
   };
   const event = (type, roomId, content, fields = {}) => ({ type, room_id: roomId, sender: ownerMxid, event_id: `$human${++next}`, content, ...fields });
   const message = (roomId, body, extra, fields) => event('m.room.message', roomId, { msgtype: 'm.text', body, ...extra }, fields);
-  const invite = (roomId, name) => event('m.room.member', roomId, { membership: 'invite' }, { state_key: mxid(name) });
+  const invite = (roomId, name) => {
+    hs.control.inviteOnly.get(roomId)?.set(mxid(name), 'invited');
+    return event('m.room.member', roomId, { membership: 'invite' }, { state_key: mxid(name) });
+  };
   const reaction = (roomId, target, key, fields) => event('m.reaction', roomId,
     { 'm.relates_to': { rel_type: 'm.annotation', event_id: target, key } }, fields);
   const dm = name => hs.rooms.find(room => room.user === mxid(name))?.id;
@@ -170,7 +187,7 @@ async function fixture(t, initialAgents = [], setup = () => {}, matrixOptions) {
         v2(name, 'session.step.ended', { assistantMessageID, finish: 'stop', ...usage }));
     }
   };
-  return { stateFile, store, config, hs, streamHub, command, enrol, actions, attempts, transport, gateway, restart, txn, message, invite, reaction, dm, flag, turn, emit, v2 };
+  return { stateFile, store, config, hs, streamHub, command, enrol, actions, attempts, transport, gateway, restart, txn, event, message, invite, reaction, dm, flag, turn, emit, v2 };
 }
 
 test('Matrix init writes private configs, protects existing files and CLI never prints tokens', t => {
@@ -274,7 +291,24 @@ test('routing state has bounded LRU maps and preserves only routing records afte
   assert.equal(restored.getThreadRoot('lisa', 'ses_1'), undefined);
   assert.equal(restored.getInboxQuestion('$question0'), 'question0');
   assert.equal(restored.getInboxQuestion('$question1'), undefined);
-  assert.deepEqual(Object.keys(restored.data).sort(), ['agents', 'inboxMuted', 'inboxQuestions', 'inboxRoomId', 'rooms', 'version']);
+  assert.deepEqual(Object.keys(restored.data).sort(), ['agents', 'inboxMuted', 'inboxQuestions', 'inboxRoomId', 'pendingLeaves', 'rooms', 'version']);
+  assert.deepEqual(restored.data.pendingLeaves, []);
+});
+
+test('pending leave state deduplicates exact room and agent pairs without evicting unconfirmed leaves at capacity', t => {
+  const file = join(temp(t), 'matrix-state.json');
+  const leaves = Array.from({ length: 1024 }, (_, index) => ({ agentId: 'lisa', mxid: mxid('lisa'), roomId: `!room${index}:test` }));
+  writeFileSync(file, JSON.stringify({ version: 1, pendingLeaves: [...leaves, leaves[0], { invalid: true }] }), { mode: 0o600 });
+  const state = new MatrixState(file);
+  assert.deepEqual(state.data.pendingLeaves, leaves);
+  assert.equal(state.addPendingLeave({ ...leaves[0], roomId: '!overflow:test' }), null);
+  const old = state.data.pendingLeaves[0];
+  const replacement = state.addPendingLeave(leaves[0]);
+  state.removePendingLeave(old);
+  assert.equal(state.data.pendingLeaves.length, leaves.length);
+  assert.deepEqual(new MatrixState(file).data.pendingLeaves.at(-1), leaves[0]);
+  state.removePendingLeave(replacement);
+  assert.equal(new MatrixState(file).data.pendingLeaves.length, leaves.length - 1);
 });
 
 test('Appservice authenticates both paths, deduplicates transactions and rejects owner masquerade', async t => {
@@ -300,7 +334,303 @@ test('Appservice authenticates both paths, deduplicates transactions and rejects
   await assert.rejects(client.ensureUser('quintin', 'Owner'), /cannot masquerade/);
   await assert.rejects(client.sendMessage(ownerMxid, room, { body: 'invalid' }), /cannot masquerade/);
   await assert.rejects(client.setTyping(ownerMxid, room, true), /cannot masquerade/);
+  await assert.rejects(client.inviteUser(ownerMxid, room, mxid('lisa')), /cannot masquerade/);
+  await assert.rejects(client.leaveRoom(ownerMxid, room), /cannot masquerade/);
   assert.equal(f.hs.calls.length, before);
+});
+
+const alreadyLeftResponses = [
+  [404, { errcode: 'M_NOT_FOUND', error: 'Room not found' }],
+  [403, { errcode: 'M_FORBIDDEN', error: 'User is not in the room.' }],
+];
+
+test('Matrix client only tolerates an already-joined invite and an already-left or unknown room', async t => {
+  const f = await fixture(t, ['lisa']);
+  const client = new MatrixClient(loadMatrixConfig(f.config)), sender = mxid('lisa'), roomId = f.dm('lisa');
+  assert.deepEqual(await client.inviteUser(sender, roomId, ownerMxid), { invited: true });
+  f.hs.control.invite = () => [403, { errcode: 'M_FORBIDDEN', error: 'User is ALREADY in the room.' }];
+  assert.deepEqual(await client.inviteUser(sender, roomId, ownerMxid), { invited: false, alreadyJoined: true });
+  f.hs.control.invite = () => [403, { errcode: 'M_FORBIDDEN', error: 'No invite permission' }];
+  await assert.rejects(client.inviteUser(sender, roomId, ownerMxid), /^Error: Matrix homeserver returned HTTP 403$/);
+  f.hs.control.invite = () => [403, { errcode: 'M_UNKNOWN', error: 'User already in the room' }];
+  await assert.rejects(client.inviteUser(sender, roomId, ownerMxid), /HTTP 403/);
+  assert.deepEqual(await client.leaveRoom(sender, roomId), { left: true });
+  for (const [status, body] of alreadyLeftResponses) {
+    f.hs.control.leave = () => [status, body];
+    assert.deepEqual(await client.leaveRoom(sender, roomId), { left: false, alreadyLeft: true });
+  }
+  for (const [status, body] of [[403, {}], [404, {}], [403, { errcode: 'M_UNKNOWN_TOKEN' }], [404, { errcode: 'M_UNKNOWN_TOKEN' }],
+    [403, { errcode: 'M_FORBIDDEN', error: 'No leave permission' }], [403, { errcode: 'M_FORBIDDEN', error: ['not a member'] }],
+    [500, { errcode: 'M_NOT_FOUND' }]]) {
+    f.hs.control.leave = () => [status, body];
+    await assert.rejects(client.leaveRoom(sender, roomId), new RegExp(`HTTP ${status}`));
+  }
+});
+
+test('only an owner self-leave in a direct room disables the agent, and replay cannot undo re-enable', async t => {
+  const f = await fixture(t, ['smithers', 'lisa']);
+  const dm = f.dm('lisa'), inbox = f.dm('inbox'), group = `!leave-test:${serverName}`;
+  const leave = (roomId, fields) => f.event('m.room.member', roomId, { membership: 'leave' }, { state_key: ownerMxid, ...fields });
+  await f.txn([f.invite(group, 'smithers'), f.invite(group, 'lisa'), leave(group), f.message(group, 'Shared room still works'),
+    leave(inbox), f.message(inbox, '/mute'), leave(dm, { sender: mxid('lisa') }), leave(dm, { state_key: mxid('lisa') }),
+    f.message(dm, 'Direct room still works')]);
+  await until(() => f.flag('[inbox muted]', inbox) && f.actions.some(action => action.body === 'Shared room still works') &&
+    f.actions.some(action => action.body === 'Direct room still works'));
+  assert.equal(f.store.get('agent', 'lisa').remote, true);
+  assert.equal(f.store.get('agent', 'smithers').remote, true);
+
+  const ownerLeave = leave(dm, { event_id: `$${'long '.repeat(100)}` });
+  await f.txn([ownerLeave]);
+  await until(() => f.store.get('agent', 'lisa').remote === false);
+  assert.ok(f.actions.some(action => action.type === 'agent.stop' && action.agentId === 'lisa' && !action.roomId));
+  f.command('agent.remote', { id: 'lisa', enabled: true });
+  await until(() => f.hs.calls.some(call => call.route === `/rooms/${encodeURIComponent(dm)}/invite`));
+  await f.txn([ownerLeave, f.message(dm, 'Wake after replay')]);
+  await until(() => f.actions.some(action => action.body === 'Wake after replay'));
+  assert.equal(f.store.get('agent', 'lisa').remote, true);
+  assert.equal(f.store.get('agent', 'smithers').remote, true);
+  assert.equal(f.hs.rooms.filter(room => room.user === mxid('lisa')).length, 1);
+});
+
+test('/disconnect disables immediately even when the quiet notice fails', async t => {
+  const f = await fixture(t, ['lisa']);
+  const dm = f.dm('lisa');
+  let finish, attemptingNotice = false;
+  const notice = new Promise(resolve => { finish = resolve; });
+  f.hs.control.before = async ({ body }) => {
+    if (body?.body !== '[disconnected from Matrix]') return;
+    attemptingNotice = true;
+    await notice;
+    throw Error('Fixture failed notice');
+  };
+  try {
+    await f.txn([f.message(dm, '/disconnect')]);
+    await until(() => attemptingNotice && f.store.get('agent', 'lisa').remote === false);
+    assert.deepEqual(f.actions.map(action => [action.type, action.agentId]), [['agent.stop', 'lisa']]);
+  } finally { finish(); }
+});
+
+test('disable, delete and archive prune shared rooms and never leave any saved DM', async t => {
+  const f = await fixture(t, ['smithers', 'lisa', 'bart']);
+  const shared = `!shared:${serverName}`, secondary = `!secondary:${serverName}`;
+  const routing = () => new MatrixState(f.stateFile).data;
+  const leaves = () => f.hs.calls.filter(call => call.route.endsWith('/leave')).map(({ user, route, method, body }) =>
+    [user, decodeURIComponent(route), method, body]);
+  await f.txn([f.invite(shared, 'smithers'), f.invite(shared, 'lisa'), f.invite(shared, 'bart'), f.invite(secondary, 'smithers')]);
+  await until(() => routing().rooms[shared]?.agents.length === 3 && routing().rooms[secondary]?.agents.length === 1);
+  f.command('agent.remote', { id: 'smithers', enabled: false });
+  assert.deepEqual(routing().rooms[shared].agents, ['lisa', 'bart']);
+  assert.equal(routing().rooms[secondary], undefined);
+  await until(() => leaves().length === 2);
+  assert.deepEqual(leaves().map(([, path]) => path).sort(), [`/rooms/${secondary}/leave`, `/rooms/${shared}/leave`]);
+  f.command('agent.delete', { id: 'lisa', expectedRevision: f.store.get('agent', 'lisa').revision, reason: 'Fixture deletion' });
+  assert.deepEqual(routing().rooms[shared].agents, ['bart']);
+  await until(() => leaves().length === 3);
+  f.command('agent.lifecycle', { id: 'bart', archive: true });
+  assert.equal(routing().rooms[shared], undefined);
+  await until(() => leaves().length === 4);
+  assert.deepEqual(leaves().slice(2), ['lisa', 'bart'].map(id => [mxid(id), `/rooms/${shared}/leave`, 'POST', {}]));
+  await until(() => routing().pendingLeaves.length === 0);
+  for (const id of ['smithers', 'lisa', 'bart']) assert.equal(routing().agents[id].dmRoomId, f.dm(id));
+});
+
+for (const recovery of ['timer', 'restart', 're-enable', 'fresh invite']) {
+  test(`failed shared-room leave is retained across ${recovery} until retried or cancelled`, async t => {
+    const f = await fixture(t, ['lisa', 'smithers']);
+    const roomId = `!leave-recovery:${serverName}`, user = mxid('lisa'), membership = new Map();
+    const routing = () => new MatrixState(f.stateFile).data;
+    const entry = { agentId: 'lisa', mxid: user, roomId };
+    f.hs.control.inviteOnly.set(roomId, membership);
+    await f.txn([f.invite(roomId, 'lisa'), f.invite(roomId, 'smithers')]);
+    await until(() => routing().rooms[roomId]?.agents.length === 2);
+    let attempts = 0;
+    const observedIntents = [];
+    f.hs.control.leave = call => {
+      assert.equal(call.roomId, roomId); assert.equal(call.user, user);
+      observedIntents.push(routing().pendingLeaves);
+      return ++attempts === 1 ? [500, {}] : [200, {}];
+    };
+    f.command('agent.remote', { id: 'lisa', enabled: false });
+    assert.deepEqual(routing().pendingLeaves, [entry]);
+    assert.deepEqual(routing().rooms[roomId].agents, ['smithers']);
+    await until(() => attempts === 1);
+    assert.deepEqual(routing().pendingLeaves, [entry]);
+    assert.equal(membership.get(user), 'joined', 'HTTP 500 leaves membership unchanged');
+
+    if (recovery === 're-enable') f.command('agent.remote', { id: 'lisa', enabled: true });
+    if (recovery === 'fresh invite') await f.txn([f.invite(roomId, 'lisa')]);
+    const cancelled = ['re-enable', 'fresh invite'].includes(recovery);
+    if (cancelled) await until(() => routing().pendingLeaves.length === 0, 'durable cancellation before restart');
+    if (recovery !== 'timer') await f.restart();
+    await until(() => routing().pendingLeaves.length === 0, 'resolved shared-room leave', 8500);
+    assert.equal(attempts, cancelled ? 1 : 2);
+    assert.deepEqual(observedIntents, cancelled ? [[entry]] : [[entry], [entry]], 'each HTTP attempt starts with durable intent');
+    assert.equal(membership.get(user), recovery === 're-enable' ? 'joined' : recovery === 'fresh invite' ? 'invited' : undefined);
+    assert.equal(membership.get(mxid('smithers')), 'joined');
+  });
+}
+
+test('a plain-text proxy 403 retains the shared-room leave until a homeserver retry succeeds', async t => {
+  const f = await fixture(t, ['lisa', 'smithers']);
+  const roomId = `!proxy-denied:${serverName}`, user = mxid('lisa'), membership = new Map();
+  const routing = () => new MatrixState(f.stateFile).data;
+  const entry = { agentId: 'lisa', mxid: user, roomId };
+  f.hs.control.inviteOnly.set(roomId, membership);
+  await f.txn([f.invite(roomId, 'lisa')]);
+  await until(() => routing().rooms[roomId]?.agents.includes('lisa'));
+  let attempts = 0;
+  f.hs.control.leave = () => ++attempts === 1 ? [403, 'Access denied by proxy'] : [200, {}];
+  f.command('agent.remote', { id: 'lisa', enabled: false });
+  await until(() => attempts === 1);
+  // The room queue serialises this join after the denied leave has settled.
+  await f.txn([f.invite(roomId, 'smithers')]);
+  await until(() => routing().rooms[roomId]?.agents.includes('smithers'));
+  assert.deepEqual(routing().pendingLeaves, [entry]);
+  assert.equal(membership.get(user), 'joined');
+  await f.restart();
+  assert.equal(attempts, 2);
+  assert.equal(membership.has(user), false);
+  assert.deepEqual(routing().pendingLeaves, []);
+});
+
+for (const [status, body] of alreadyLeftResponses) {
+  test(`structured Matrix HTTP ${status} confirms an already-complete shared-room leave`, async t => {
+    const f = await fixture(t, ['lisa']);
+    const roomId = `!already-left:${serverName}`, membership = new Map();
+    const routing = () => new MatrixState(f.stateFile).data;
+    f.hs.control.inviteOnly.set(roomId, membership);
+    await f.txn([f.invite(roomId, 'lisa')]);
+    await until(() => routing().rooms[roomId]?.agents.includes('lisa'));
+    if (status === 404) f.hs.control.inviteOnly.delete(roomId);
+    else membership.delete(mxid('lisa'));
+    let attempts = 0;
+    f.hs.control.leave = () => { attempts++; return [status, body]; };
+    f.command('agent.remote', { id: 'lisa', enabled: false });
+    assert.equal(routing().pendingLeaves.length, 1);
+    await until(() => routing().pendingLeaves.length === 0);
+    await f.restart();
+    assert.equal(attempts, 1);
+  });
+}
+
+test('a queued shared-room leave cannot cancel an invitation after rapid re-enable', async t => {
+  const f = await fixture(t, ['lisa', 'smithers']);
+  const group = `!queued-leave:${serverName}`, roomPath = `/rooms/${encodeURIComponent(group)}`;
+  const membership = new Map(), routing = () => new MatrixState(f.stateFile).data.rooms[group]?.agents;
+  f.hs.control.inviteOnly.set(group, membership);
+  await f.txn([f.invite(group, 'lisa'), f.invite(group, 'smithers')]);
+  await until(() => routing()?.length === 2);
+  let finish, reading = false;
+  const held = new Promise(resolve => { finish = resolve; });
+  f.hs.control.before = ({ route }) => {
+    if (route === `${roomPath}/messages`) { reading = true; return held; }
+  };
+  try {
+    await f.txn([f.message(group, 'Hold the room queue')]);
+    await until(() => reading);
+    f.command('agent.remote', { id: 'lisa', enabled: false });
+    assert.deepEqual(routing(), ['smithers']);
+    f.command('agent.remote', { id: 'lisa', enabled: true });
+    await f.txn([f.invite(group, 'lisa')]);
+    assert.equal(membership.get(mxid('lisa')), 'invited');
+  } finally { finish(); }
+  await until(() => routing()?.includes('lisa'));
+  assert.equal(membership.get(mxid('lisa')), 'joined');
+  assert.ok(!f.hs.calls.some(call => call.route === `${roomPath}/leave`));
+});
+
+test('a shared-room join refused after an in-flight leave does not save ghost membership', async t => {
+  const f = await fixture(t, ['lisa', 'smithers']);
+  const group = `!rejoin:${serverName}`, route = `/rooms/${encodeURIComponent(group)}/leave`;
+  const membership = new Map(), routing = () => new MatrixState(f.stateFile).data.rooms[group]?.agents;
+  f.hs.control.inviteOnly.set(group, membership);
+  await f.txn([f.invite(group, 'lisa')]);
+  await until(() => routing()?.includes('lisa'));
+  let finish, leaving = false;
+  const held = new Promise(resolve => { finish = resolve; });
+  f.hs.control.before = ({ route: path }) => {
+    if (path === route) { leaving = true; return held; }
+  };
+  const joins = () => f.hs.calls.filter(call => call.route === `/join/${encodeURIComponent(group)}` && call.user === mxid('lisa'));
+  try {
+    f.command('agent.remote', { id: 'lisa', enabled: false });
+    await until(() => leaving);
+    f.command('agent.remote', { id: 'lisa', enabled: true });
+    await f.txn([f.invite(group, 'lisa'), f.invite(group, 'smithers')]);
+    assert.equal(membership.get(mxid('lisa')), 'invited');
+    assert.equal(joins().length, 1, 'the new join has not passed the in-flight leave');
+  } finally { finish(); }
+  await until(() => routing()?.includes('smithers'));
+  assert.equal(joins().length, 2, 'Lisa attempted to join after the leave cancelled her invite');
+  assert.equal(membership.has(mxid('lisa')), false);
+  assert.deepEqual(routing(), ['smithers'], 'a rejected join must not write a room binding');
+
+  const echo = f.event('m.room.member', group, { membership: 'leave' }, { sender: mxid('lisa'), state_key: mxid('lisa') });
+  await f.txn([f.invite(group, 'lisa'), echo, f.message(group, 'Wake after fresh invite')]);
+  await until(() => f.actions.some(action => action.body === 'Wake after fresh invite'));
+  assert.deepEqual(routing(), ['smithers', 'lisa'], 'a delayed leave echo must not undo a successful rejoin');
+});
+
+test('a failed re-invite retries the saved DM and tolerates the owner already in the room', async t => {
+  const f = await fixture(t, ['lisa']);
+  const dm = f.dm('lisa'), attempts = [];
+  f.hs.control.invite = call => {
+    attempts.push(call);
+    return attempts.length === 1 ? [500, {}] : [403, { errcode: 'M_FORBIDDEN', error: 'User is already in the room' }];
+  };
+  f.command('agent.remote', { id: 'lisa', enabled: false });
+  f.command('agent.remote', { id: 'lisa', enabled: true });
+  await until(() => attempts.length === 2, 'homeserver retry', 8500);
+  assert.deepEqual(attempts, Array.from({ length: 2 }, () => ({ roomId: dm, user: mxid('lisa'), body: { user_id: ownerMxid } })));
+  f.command('agent.rename', { id: 'lisa', expectedNameRevision: 0, name: 'Lisa Simpson' });
+  await until(() => new MatrixState(f.stateFile).data.agents.lisa.displayName === 'Lisa Simpson');
+  assert.equal(attempts.length, 2, 'already-joined completed the pending re-invite');
+  assert.deepEqual(f.hs.rooms.filter(room => room.user === mxid('lisa')).map(room => room.id), [dm]);
+});
+
+test('a gateway restart retries only saved pending DM re-invites, then clears the intent', async t => {
+  const f = await fixture(t, ['lisa', 'smithers']);
+  const routing = () => new MatrixState(f.stateFile).data.agents;
+  const attempts = [], dm = f.dm('lisa');
+  f.hs.control.invite = call => {
+    attempts.push(call);
+    return attempts.length === 1 ? [500, {}] : [200, {}];
+  };
+  f.command('agent.remote', { id: 'lisa', enabled: false });
+  f.command('agent.remote', { id: 'lisa', enabled: true });
+  assert.equal(routing().lisa.needsInvite, true, 'enable saves intent before any homeserver request');
+  assert.equal(attempts.length, 0);
+  assert.equal(routing().smithers.needsInvite, undefined);
+  await until(() => attempts.length === 1);
+  assert.equal(routing().lisa.needsInvite, true, 'a failed invite leaves durable intent');
+  await f.restart();
+  assert.deepEqual(attempts, Array.from({ length: 2 }, () => ({ roomId: dm, user: mxid('lisa'), body: { user_id: ownerMxid } })));
+  assert.equal(routing().lisa.needsInvite, undefined);
+  await f.restart();
+  assert.equal(attempts.length, 2, 'a further restart sends no invites');
+  assert.deepEqual(f.hs.rooms.filter(room => room.user === mxid('lisa')).map(room => room.id), [dm]);
+});
+
+test('a re-invite overtaken by disable cannot clear the next enable’s pending re-invite', async t => {
+  const f = await fixture(t, ['lisa']);
+  const dm = f.dm('lisa'), route = `/rooms/${encodeURIComponent(dm)}/invite`;
+  const inviteCalls = () => f.hs.calls.filter(call => call.route === route);
+  let finish, inviting = false;
+  const held = new Promise(resolve => { finish = resolve; });
+  f.hs.control.before = ({ route: path }) => {
+    if (path === route && !inviting) { inviting = true; return held; }
+  };
+  const setRemote = enabled => f.command('agent.remote', { id: 'lisa', enabled });
+  try {
+    setRemote(false);
+    setRemote(true);
+    await until(() => inviting);
+    setRemote(false);
+    setRemote(true);
+    assert.equal(inviteCalls().length, 1);
+  } finally { finish(); }
+  await until(() => inviteCalls().length === 2);
+  assert.deepEqual(f.hs.rooms.filter(room => room.user === mxid('lisa')).map(room => room.id), [dm]);
 });
 
 test('remote enrol, enable, rename, disconnect, stop and deletion keep DM routing consistent', async t => {

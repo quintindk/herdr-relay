@@ -48,7 +48,7 @@ export function autoAttachmentCandidate({ created, selected, previous, enrolment
 // Human-only terminal commands. The owner credential stays in the local CLI.
 // No RPC method or model tool can enrol an agent or claim a receiving chat.
 export function registerEnrolmentCommands(ctx, { selectedSession, record = () => {}, runCli = runEnrolmentCli,
-  interval = setInterval, clear = clearInterval, observeSelection, renameWorkspace = renameHerdrWorkspace }) {
+  interval = setInterval, clear = clearInterval, observeSelection, renameWorkspace = renameHerdrWorkspace, refreshSidebar = () => {} }) {
   if (!ctx.options.ownerContextFile) return () => {};
   const configFile = ctx.options.nativeNodeConfigFile ?? join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'herdr-relay-native/node.json');
   const common = ['--context', ctx.options.ownerContextFile, '--config', configFile];
@@ -178,6 +178,28 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
     return withPluginOperation(kind === 'enrol' ? 'tui.command.enrol' : 'tui.command.attach',
       { attributes: { 'relay.operation.kind': automatic ? 'auto_attach' : kind } }, fail => runAttachment(kind, automatic, fail),
       { metricName: kind === 'enrol' ? 'tui.enrol' : 'tui.attach' });
+  };
+  const toggleMatrix = async () => {
+    if (closed || busy) return;
+    busy = true;
+    const origin = { session: selectedSession(), generation };
+    try {
+      await refresh(); check(origin);
+      const attached = origin.session && enrolments.find(e => e.receiver?.state === 'active' && e.receiver.conversationId === origin.session);
+      if (!attached) return toast('This chat is not attached to a Relay agent. Use /attach or /enrol first.');
+      if (!attached.matrixAvailable && !attached.remote) return toast('Matrix gateway is not enabled on the Relay backend.');
+      const remote = attached.remote !== true;
+      const action = remote ? 'enable' : 'disable';
+      await runCli(['agent', 'remote', action, attached.id, '--context', ctx.options.ownerContextFile]);
+      record({ type: 'matrix_toggled', sessionId: origin.session, agentId: attached.id, remote });
+      if (closed) return;
+      await refresh().catch(() => {}); // The backend has already confirmed the change.
+      if (closed) return;
+      refreshSidebar();
+      ctx.ui.toast.show({ message: `Matrix ${action}d for ${attached.name}.`, variant: 'success', sessionID: origin.session });
+    } catch (error) {
+      if (!closed && origin.session === selectedSession()) toast(error.message, 'error');
+    } finally { busy = false; }
   };
   const runAttachment = async (kind, automatic, fail) => {
     const origin = { session: selectedSession(), generation };
@@ -309,13 +331,13 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
   }, 500);
   timer.unref?.();
   void refresh().then(() => {
-    if (closed || !enrolments.length || !selectedSession()) return;
+    if (closed || busy || !enrolments.length || !selectedSession()) return;
     const selected = selectedSession();
     return ctx.client.session.get({ sessionID: selected }).then(session => {
-      if (closed || selectedSession() !== selected) return;
+      if (closed || busy || selectedSession() !== selected) return;
       const scoped = enrolments.filter(e => e.directory === session.location?.directory || e.receiver?.conversationId === selected);
       if (!scoped.length) return;
-      const attached = scoped.find(e => e.receiver?.conversationId === selected);
+      const attached = scoped.find(e => e.receiver?.state === 'active' && e.receiver.conversationId === selected);
       toast(attached?.directory !== session.location?.directory && attached ?
         `${attached.name}: workspace moved. Use /attach to review moving the existing enrolment.` :
         attached ? `${attached.name}: receiving here. ${attached.installedSchedules} installed schedules.` :
@@ -325,6 +347,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
   const commands = [
     { id: 'herdr.relay.enrol', title: 'Relay: enrol durable agent', palette: true, slash: { name: 'enrol' }, run: () => run('enrol') },
     { id: 'herdr.relay.attach', title: 'Relay: attach this chat', palette: true, slash: { name: 'attach' }, run: () => run('attach') },
+    { id: 'herdr.relay.matrix', title: 'Relay: toggle Matrix remote access', palette: true, slash: { name: 'matrix' }, run: () => toggleMatrix() },
   ];
   ctx.keymap.layer(() => ({ mode: 'global', commands }));
   record({ type: 'enrolment_commands_registered', commands: commands.map(command => command.slash.name) });

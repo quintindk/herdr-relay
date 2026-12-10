@@ -17,15 +17,28 @@ test('sidebar status is exact-chat, read-only and distinguishes an active receiv
   const ctx = { options: {}, location: { directory: '/work' }, session: { get: async () => ({ id: 'a', location: { directory: '/work' } }) } };
   const options = { connection: () => ({ sessionId: 'a', agentId: 'agent' }), request: async (_connection, method, path, body) => {
     assert.equal(method, 'POST'); assert.equal(path, '/agent/status'); assert.deepEqual(body, {});
-    return { sessionId: 'a', agentId: 'agent', agentName: 'Mason', receivingHere: true, receiver: { state: 'active', generation: 2 }, obligations: [] };
+    return { sessionId: 'a', agentId: 'agent', agentName: 'Mason', receivingHere: true, receiver: { state: 'active', generation: 2 }, obligations: [],
+      remote: true, matrixUsername: 'mason', matrixAvailable: true };
   } };
   const status = await readAttachmentStatus(ctx, { sessionId: 'a' }, options);
   assert.equal(status.state, 'attached'); assert.equal(status.agentName, 'Mason');
+  assert.equal(status.matrixAvailable, true);
   assert.match(attachmentView(status, 'a').label, /Attached/);
+  assert.equal(attachmentView(status, 'a').detail, '0 outstanding · Matrix: @mason');
   assert.doesNotMatch(attachmentView(status, 'b').label, /Attached/);
   assert.equal((await readAttachmentStatus(ctx, { sessionId: 'a' }, { ...options, request: async () => { throw Error('offline'); } })).state, 'unavailable');
   assert.equal((await readAttachmentStatus(ctx, { sessionId: 'a' }, { ...options, connection: () => { throw Object.assign(Error('none'), { code: 'relay_not_attached' }); } })).state, 'not_attached');
   await assert.rejects(readAttachmentStatus(ctx, { sessionId: 'b' }, options), /another workspace/);
+});
+
+test('an explicit sidebar refresh queues behind an outstanding poll', async t => {
+  const f = watcher(t);
+  f.watcher.refresh(); f.watcher.refresh();
+  assert.equal(f.loads.length, 1);
+  f.loads[0].resolve({ sessionId: 'a', state: 'attached', remote: false }); await setImmediate();
+  assert.equal(f.loads.length, 2);
+  f.loads[1].resolve({ sessionId: 'a', state: 'attached', remote: true }); await setImmediate();
+  assert.equal(f.updates.at(-1).remote, true);
 });
 
 for (const transition of ['switch', 'roundtrip', 'reconnect', 'dispose']) test(`late sidebar replies cannot claim attachment after ${transition}`, async t => {

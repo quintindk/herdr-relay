@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { recordOperationMetric, withSpan } from './telemetry.mjs';
-import { digest, requireValue } from './protocol.mjs';
+import { digest, requireValue, validKey } from './protocol.mjs';
+import { validateMatrixUsername } from './matrix-identity.mjs';
 import { previewCron } from './cron-schedule.mjs';
 import { nativeAgentLabel, nativeAttention } from './native-board-attention.mjs';
 import { buildGrantsView } from './grants-view.mjs';
@@ -107,7 +108,8 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
     const at = Date.now(), fresh = presenceFresh(node?.lastSeenAt, at) && presenceFresh(agent.lastSeenAt, at);
     const reported = agent.availability ?? 'unknown';
     const local = localNode(nodes, info);
-    return { ...agent, companyId: 'native', rawName: agent.name, displayName: nativeAgentLabel(agent),
+    return { ...agent, remote: Boolean(agent.remote), matrixUsername: agent.matrixUsername ?? null,
+      companyId: 'native', rawName: agent.name, displayName: nativeAgentLabel(agent),
       locality: local ? agent.nodeId === local.id ? 'local' : 'remote' : 'unknown',
       name: `${nativeAgentLabel(agent)} @ ${node?.name ?? 'Unknown node'} / ${node?.machine?.hostname ?? 'machine not advertised'}`,
       nodeName: node?.name ?? 'Unknown node', nodeLastSeenAt: node?.lastSeenAt ?? null,
@@ -147,6 +149,7 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
   const readBoard = async signal => {
     const { tasks, agents, nodes, schedules, inbox, attention, info, grants, nodePolicies, headless_setups } = await load(signal);
     return { companies: [{ id: 'native', name: 'Relay' }], projects: [], nodes, routines: schedules.map(s => routine(s, agents, headless_setups)),
+      info: { features: { matrixGateway: Boolean(info.features?.matrixGateway) } },
       inbox, grants, grantsAvailable: !!info.features?.grantsManagement, collaborationAvailable: !!info.features?.boundedCollaboration,
       interactiveRecoveryAvailable: !!info.features?.interactiveRecovery, agentRenamingAvailable: !!info.features?.agentRename,
       agentDeletionAvailable: !!info.features?.agentDeletion, scheduleManagementAvailable: !!info.features?.humanScheduleManagement, nodePolicies,
@@ -178,6 +181,27 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
           !['completed', 'cancelled', 'failed', 'rejected'].includes(e.state)).map(e => ({ id: e.id, state: e.state, conversationId: e.targetConversationId })) };
     },
     pendingDecisions: publicationItems,
+    async setAgentRemote({ agentId, enabled, username, key = randomUUID() }) {
+      requireValue(typeof agentId === 'string' && agentId.length > 0 && agentId.length <= 256 && !/[\s\x00-\x1f]/.test(agentId) &&
+        typeof enabled === 'boolean' && (enabled || username === undefined),
+        'invalid_request', 'An exact agent ID and boolean enabled flag are required. Username is only valid when enabling');
+      requireValue(validKey(key), 'invalid_key', 'Use a bounded non-empty idempotency key');
+      if (username !== undefined) validateMatrixUsername(username);
+      const [info, agents, identity] = await Promise.all([api('GET', '/v1/info'),
+        all('agents', undefined, { includeArchived: 'true' }), api('GET', '/v1/identity')]);
+      requireValue(identity.type === 'user' && identity.id === info.userId, 'forbidden', 'Human operator context required', 403);
+      // Collection lookup preserves dot IDs. The detail route is only safe for
+      // other IDs and can still distinguish a tombstone from a missing agent.
+      const agent = agents.find(item => item.id === agentId) ?? (agentId === '.' || agentId === '..' ? null :
+        await api('GET', `/v1/agents/${encodeURIComponent(agentId)}`));
+      requireValue(agent, 'not_found', 'Unknown agent', 404);
+      requireValue(!agent.deletedAt, 'agent_deleted', 'Deleted agents cannot change Matrix access', 410);
+      requireValue(agent.mode === 'interactive', 'invalid_agent_mode', 'Only interactive agents can change Matrix access');
+      if (identity.scope) requireValue(identity.scope.kind === 'node_operator' &&
+        (identity.scope.nodeId !== agent.nodeId || identity.scope.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, identity.scope.roots ?? [])),
+        'operator_scope_mismatch', 'Agent is outside this operator workspace scope', 403);
+      return api('POST', '/v1/commands', { key, action: 'agent.remote', payload: { id: agentId, enabled, ...(username !== undefined && { username }) } });
+    },
     async prepareAgentRename({ agentId }) {
       const [info, agent, identity] = await Promise.all([api('GET', '/v1/info'), api('GET', `/v1/agents/${encodeURIComponent(agentId)}`), api('GET', '/v1/identity')]);
       requireValue(info.features?.agentRename, 'backend_upgrade_required', 'Upgrade the backend to rename agents');
