@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.4 — 10 December 2026
+
+- Disable Matrix access and stop node streaming when the owner leaves an
+  agent's direct chat in Element or sends `/disconnect`. Retry shared-room exits
+  after disablement, archival or deletion without removing direct chat history.
+  Re-enabling Matrix access re-invites the owner to the existing chat, even
+  after a restart.
+- Add `/matrix` to toggle access for the attached OpenCode agent. The attachment
+  sidebar shows `Matrix: @<slug>` or `Matrix: off` when Matrix is configured.
+- Add Matrix controls to both Web Console views through
+  `POST /api/agents/:id/remote`, and add an `m` toggle to the Relay Board Agents
+  tab. Matrix toggles look up exact `.` and `..` agent IDs in the Board, CLI and
+  Web API.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.0.3 — 10 December 2026
 
 - Hide thinking and reasoning messages in Matrix by default. Hidden commentary

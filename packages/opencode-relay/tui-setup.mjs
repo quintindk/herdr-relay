@@ -28,7 +28,7 @@ export async function setupTui(ctx, { renderAttachment, renderClock, runEnrolmen
       record({ type: 'attachment_sidebar_unavailable', sessionId: sessionId() });
       ctx.ui.toast.show({ title: 'Relay sidebar unavailable', message: 'Relay commands remain available. Check the plugin log before re-enabling the sidebar.', variant: 'error' });
     }
-    const stopEnrolment = registerEnrolmentCommands(ctx, { selectedSession: sessionId, record, runCli: runEnrolmentCli });
+    const stopEnrolment = registerEnrolmentCommands(ctx, { selectedSession: sessionId, record, runCli: runEnrolmentCli, refreshSidebar: stopAttachment.refresh });
     const stopHerdr = registerHerdrSession(ctx, { selectedSession: sessionId, record });
     record({ type: 'loaded', sessionId: sessionId(), enrolmentCommandsVersion: 4 });
     return () => {

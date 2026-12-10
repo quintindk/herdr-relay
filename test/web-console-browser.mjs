@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.RELAY_PLAYWRIGHT_MODULE || 'playwright');
 const output = process.env.RELAY_BROWSER_OUTPUT || '/tmp/opencode';
 await mkdir(output, { recursive: true });
-const f = await webUiFixture({ activeTask: true, pendingRepair: true, largeAttachments: true, taskIdentityCollision: true });
+const f = await webUiFixture({ activeTask: true, pendingRepair: true, largeAttachments: true, taskIdentityCollision: true, matrixGateway: true });
 let browser;
 try {
   browser = await chromium.launch({ headless: true });
@@ -197,6 +197,17 @@ try {
   assert.equal(await search.inputValue(), '');
   assert.equal(await rows.locator('[data-selected]').getAttribute('data-id'), 'milhouse');
   assert.equal(await fleet.getByRole('button', { name: /^Milhouse/ }).getAttribute('aria-current'), 'true');
+  await inspector.getByText('Matrix: off', { exact: true }).waitFor();
+  const matrixMutation = enabled => page.waitForRequest(req => {
+    if (req.method() !== 'POST' || new URL(req.url()).pathname !== '/api/agents/milhouse/remote') return false;
+    assert.equal(req.postDataJSON().enabled, enabled);
+    assert.match(req.postDataJSON().key, /^[0-9a-f-]{36}$/);
+    return true;
+  });
+  await Promise.all([matrixMutation(true), button('Enable Matrix', inspector).click()]);
+  await inspector.getByText('Matrix: @milhouse', { exact: true }).waitFor();
+  await Promise.all([matrixMutation(false), button('Disable Matrix', inspector).click()]);
+  await inspector.getByText('Matrix: off', { exact: true }).waitFor();
   await inspector.getByLabel('Message body').fill('Fleet rail routes the owner message to Milhouse.');
   await button('Send message to Milhouse', inspector).click();
   await inspector.getByText('Fleet rail routes the owner message to Milhouse.', { exact: true }).waitFor();

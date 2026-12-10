@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { RelayError, requireValue, validKey } from './protocol.mjs';
 import { canPreviewAttachment, decodeWebSegment } from './web-api.mjs';
 import { encodeEntitySegment } from './web/entity-path.js';
-import { agentName, canMessage, canonicalMarkdown, closed, parentTaskOptions, ref, sast, statuses } from './web/ui-format.js';
+import { agentName, canMessage, canToggleMatrix, canonicalMarkdown, closed, matrixStatus, parentTaskOptions, ref, sast, statuses } from './web/ui-format.js';
 
 export const agentCsp = "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -11,7 +11,8 @@ const json = value => JSON.stringify(value).replaceAll('</', '<\\/').replaceAll(
 const enc = encodeURIComponent;
 // Keep the literal /new route for the creation form, not a task with that ID.
 const taskPath = task => `/agent/tasks/${task.id === 'new' ? '%6Eew' : encodeEntitySegment(task.id)}`;
-const agentMessages = id => `/agent/agents/${encodeEntitySegment(id)}/messages`;
+const agentPath = id => `/agent/agents/${encodeEntitySegment(id)}`;
+const agentMessages = id => `${agentPath(id)}/messages`;
 const link = (url, label) => `<a href="${esc(url)}">${esc(label)}</a>`;
 const button = label => `<button type="submit">${esc(label)}</button>`;
 const hidden = (name, value) => `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`;
@@ -23,6 +24,12 @@ const select = (id, name, label, choices, value) => `<label for="${esc(id)}">${e
   return `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(text)}</option>`;
 }).join('')}</select>`;
 const form = (method, action, html, inline = false) => `<form method="${method}" action="${esc(action)}"${inline ? ' class="inline"' : ''}>${html}</form>`;
+const matrixLabel = (agent, gateway) => {
+  const status = matrixStatus(agent, gateway);
+  return status ? `Matrix: ${status}` : '';
+};
+const matrixForm = (agent, gateway, values) => canToggleMatrix(agent, gateway) ?
+  form('POST', `${agentPath(agent.id)}/remote`, key(values) + hidden('enabled', !agent.remote) + button(agent.remote ? 'Disable Matrix' : 'Enable Matrix'), true) : '';
 function table(head, rows, className) {
   if (!rows.length) return '<p>No matching records.</p>';
   const stacked = className === 'attachments' || className === 'subtasks';
@@ -171,8 +178,18 @@ async function view(api, req, pathname, params, values = {}, operation, failedId
       select('mode', 'mode', 'Mode', [['', 'All'], 'interactive', 'headless'], query.get('mode') ?? '') +
       select('availability', 'availability', 'Availability', [['', 'All'], 'available', 'busy', 'present', 'offline', 'unknown'], query.get('availability') ?? '') + button('Apply filters'), true) +
       table(['Agent ID', 'Name', 'Node', 'Workspace', 'Mode', 'Availability', 'Last seen (SAST)', 'Active tasks', 'Actions'], state.items.map(agent => [
-        esc(agent.id), esc(agentName(agent)), esc(`${agent.nodeName} (${agent.locality})`), esc(agent.directory), esc(agent.mode), esc(agent.availabilityLabel), esc(sast(agent.lastSeenAt)),
-        esc(agent.activeTaskIds.length), `${link(agentMessages(agent.id), `Messages (${agentName(agent)}) · ${agent.id}`)} · ${link(`/agent/tasks?assignee=${enc(agent.id)}`, `Tasks (${agentName(agent)}) · ${agent.id}`)}`])) };
+        link(agentPath(agent.id), agent.id), esc(agentName(agent)), esc(`${agent.nodeName} (${agent.locality})`), esc(agent.directory), esc(agent.mode), esc(agent.availabilityLabel), esc(sast(agent.lastSeenAt)),
+        esc(agent.activeTaskIds.length), `${link(agentMessages(agent.id), `Messages (${agentName(agent)}) · ${agent.id}`)} · ${link(`/agent/tasks?assignee=${enc(agent.id)}`, `Tasks (${agentName(agent)}) · ${agent.id}`)}${
+          matrixLabel(agent, state.matrixGateway) ? `<p>${esc(matrixLabel(agent, state.matrixGateway))}</p>` : ''}${matrixForm(agent, state.matrixGateway)}`])) };
+  }
+  if (section === 'agents' && id && !sub && !extra.length) {
+    const path = `agents/${encodeEntitySegment(id)}`, state = await read(path);
+    const { agent, matrixGateway } = state;
+    const matrix = matrixLabel(agent, matrixGateway);
+    const retry = operation === 'remote' && failedId === id && values.enabled === String(!agent.remote) && validKey(values.key) ? values : {};
+    return { ...base, title: agentName(agent), endpoint: `/api/${path}`, state, content: `${link('/agent/agents', 'Back to agents')}${
+      dl([['Agent ID', agent.id], ['Node', agent.nodeName], ['Workspace', agent.directory], ['Mode', agent.mode], ['Availability', agent.availabilityLabel]])}${
+      matrix ? `<p>${esc(matrix)}</p>` : ''}${matrixForm(agent, matrixGateway, retry)}<p>${link(agentMessages(id), 'Messages')}</p>` };
   }
   if ((section === 'messages' && !id && !sub || section === 'agents' && id && sub === 'messages') && !extra.length) {
     const specific = section === 'agents', order = params.get('order') === 'asc' ? 'asc' : 'desc';
@@ -238,7 +255,7 @@ export async function handleAgentHtml(req, res, url, api) {
     if (req.method === 'GET') return page(req, res, url, 200, await view(api, req, url.pathname, url.searchParams));
     requireValue(req.method === 'POST', 'method_not_allowed', 'Use GET or POST', 405);
     const task = /^\/agent\/tasks\/([^/]+)\/(assign|handback|status|comments)$/.exec(url.pathname);
-    const agent = /^\/agent\/agents\/([^/]+)\/messages$/.exec(url.pathname);
+    const agent = /^\/agent\/agents\/([^/]+)\/(messages|remote)$/.exec(url.pathname);
     const item = /^\/agent\/inbox\/([^/]+)\/(read|decide)$/.exec(url.pathname);
     let endpoint, body, result, receiptEntity;
     if (url.pathname === '/agent/tasks/new') {
@@ -265,10 +282,14 @@ export async function handleAgentHtml(req, res, url, api) {
       }
       if (operation === 'comments') body = { key: requireKey(values), body: values.body };
     } else if (agent) {
-      operation = 'message'; entityId = decodeWebSegment(agent[1]);
-      returnTo = agentMessages(entityId); endpoint = `agents/${encodeEntitySegment(entityId)}/messages`;
+      operation = agent[2] === 'remote' ? 'remote' : 'message'; entityId = decodeWebSegment(agent[1]);
+      returnTo = operation === 'remote' ? agentPath(entityId) : agentMessages(entityId); endpoint = `agents/${encodeEntitySegment(entityId)}/${agent[2]}`;
       values = await readForm(req);
-      body = { key: requireKey(values), body: values.body, ...(values.subject?.trim() && { subject: values.subject }), kind: values.kind || 'message', replyPolicy: values.replyPolicy || 'none' };
+      if (operation === 'remote') {
+        requireValue(Object.keys(values).every(field => ['key', 'enabled'].includes(field)) && ['true', 'false'].includes(values.enabled),
+          'invalid_form', 'Matrix access requires a boolean enabled value');
+        body = { key: requireKey(values), enabled: values.enabled === 'true' };
+      } else body = { key: requireKey(values), body: values.body, ...(values.subject?.trim() && { subject: values.subject }), kind: values.kind || 'message', replyPolicy: values.replyPolicy || 'none' };
     } else if (item) {
       operation = item[2]; entityId = decodeWebSegment(item[1]);
       endpoint = `inbox/${encodeEntitySegment(entityId)}/${operation}`; returnTo = '/agent/inbox';
@@ -281,7 +302,7 @@ export async function handleAgentHtml(req, res, url, api) {
     else if (operation === 'comments') returnTo = taskPath({ id: result.taskId });
     receiptEntity = result.task ?? result.execution ?? result;
     const target = new URL(returnTo, 'http://relay');
-    const receipt = [operation, String(receiptEntity.entityId ?? receiptEntity.id ?? entityId), String(receiptEntity.revision), String(result.message ?? ({ create: 'Task created.', status: 'Task status updated.', comments: 'Comment added.', message: 'Message queued.', assign: 'Task is already with you.', handback: 'Task is already with you.' })[operation])];
+    const receipt = [operation, String(receiptEntity.entityId ?? receiptEntity.id ?? entityId), String(receiptEntity.revision), String(result.message ?? ({ create: 'Task created.', status: 'Task status updated.', comments: 'Comment added.', message: 'Message queued.', assign: 'Task is already with you.', handback: 'Task is already with you.', remote: result.remote ? 'Matrix enabled.' : 'Matrix disabled.' })[operation])];
     ['status', 'entityId', 'revision', 'message'].forEach((name, index) => target.searchParams.set(name, receipt[index]));
     target.searchParams.set('receipt', receiptProof(target.pathname, receipt));
     res.writeHead(303, { Location: target.pathname + target.search, 'Cache-Control': 'no-store', 'Content-Security-Policy': agentCsp });

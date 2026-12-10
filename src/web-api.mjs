@@ -68,9 +68,10 @@ async function readJson(req) {
 // These calls never leave the process. In particular the Grants transport uses
 // the store's root-owner authority directly. There is no browser or synthetic
 // parent credential to mint a grant_approval token against.
-export function createBoardTransport(store) {
+export function createBoardTransport(store, { matrixGateway = false } = {}) {
   const owner = { type: 'user', id: store.owner };
-  const info = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner, version: releaseVersion, features };
+  const info = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner, version: releaseVersion,
+    features: { ...features, matrixGateway: Boolean(matrixGateway) } };
   const api = async (method, path, body) => {
     // Native board calls are trusted, in-process native paths, not web URLs.
     // Split without WHATWG normalisation and use the native URI encoding here.
@@ -184,8 +185,8 @@ async function downloadAttachment(store, res, attachment, inline) {
   await pipeAttachmentDownload(Readable.from(chunks), res);
 }
 
-export function createWebApi({ store, maintenanceFile }) {
-  const { board, owner } = createBoardTransport(store);
+export function createWebApi({ store, maintenanceFile, matrixGateway }) {
+  const { board, owner } = createBoardTransport(store, { matrixGateway });
   let downloadsInFlight = 0;
   const send = (action, payload, key = randomUUID()) => store.command(owner, { key, action, payload });
   const getTask = value => {
@@ -227,7 +228,8 @@ export function createWebApi({ store, maintenanceFile }) {
     const localHost = hostname().toLowerCase();
     const nodes = data.nodes.map(node => ({ ...node, locality: node.machine?.hostname ? node.machine.hostname.toLowerCase() === localHost ? 'local' : 'remote' : 'unknown' }));
     const localities = new Map(nodes.map(node => [node.id, node.locality]));
-    return { ...data, nodes, agents: data.agents.map(agent => ({ ...agent, locality: localities.get(agent.nodeId) ?? 'unknown', activeTaskIds: agentTasks.get(agent.id) ?? [] })),
+    return { ...data, matrixGateway: Boolean(data.info?.features?.matrixGateway), nodes,
+      agents: data.agents.map(agent => ({ ...agent, locality: localities.get(agent.nodeId) ?? 'unknown', activeTaskIds: agentTasks.get(agent.id) ?? [] })),
       tasks: data.tasks.map(task => taskAssignment(task, executions.get(task.id))) };
   };
   const taskAssignment = (task, execution) => ({ ...task, assignee: execution?.targetAgentId ?? task.responsibleUserId,
@@ -300,9 +302,9 @@ export function createWebApi({ store, maintenanceFile }) {
         if (id) {
           const agent = data.agents.find(agent => agent.id === id);
           requireValue(agent, 'not_found', 'Unknown agent', 404);
-          result = { agent, tasks: data.tasks.filter(task => task.assigneeAgentId === id),
+          result = { agent, matrixGateway: data.matrixGateway, tasks: data.tasks.filter(task => task.assigneeAgentId === id),
             schedules: data.routines.filter(schedule => schedule.targetAgentId === id), deletePreview: await board.prepareAgentDelete({ agentId: id }) };
-        } else result = { items: data.agents.filter(agent => ['nodeId', 'mode', 'availability'].every(field => !params.get(field) ||
+        } else result = { matrixGateway: data.matrixGateway, items: data.agents.filter(agent => ['nodeId', 'mode', 'availability'].every(field => !params.get(field) ||
           agent[field] === params.get(field) || field === 'availability' && agent.reportedAvailability === params.get(field))) };
       } else if (collection === 'messages' && !id) result = { items: messageFeed(store, params.get('agentId'), params.get('order')) };
       else if (collection === 'inbox' && !id) result = { items: (await board.read()).inbox };
@@ -364,6 +366,11 @@ export function createWebApi({ store, maintenanceFile }) {
           const preview = await board.prepareAgentDelete({ agentId: id });
           result = await board.deleteAgent({ ...preview, expectedRevision: body.expectedRevision ?? preview.expectedRevision,
             key, reason: body.reason ?? 'Deleted from the web console' });
+        } else if (operation === 'remote') {
+          requireValue(Object.keys(body).every(field => ['enabled', 'username', 'key'].includes(field)),
+            'invalid_request', 'Only enabled, username and key are accepted');
+          const identity = mutationIdentity('remote', ['agent.remote', id], body.key);
+          result = await board.setAgentRemote({ agentId: id, enabled: body.enabled, username: body.username, key: identity.key });
         } else if (operation === 'messages') {
           const identity = mutationIdentity('message', ['message.send', id], body.key);
           result = send('message.send', { id: identity.id, recipientAgentId: id, ...pick(body, ['subject', 'body', 'kind', 'replyPolicy']) }, identity.key);

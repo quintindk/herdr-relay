@@ -53,7 +53,7 @@ try {
   const events = readFileSync(evidenceFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   for (const type of ['loaded', 'attachment_sidebar_rendered']) assert.ok(events.some(event => event.type === type && event.sessionId === session.id), `Missing ${type}`);
   const sessionClientId = events.find(event => event.type === 'loaded' && event.sessionId === session.id).clientId;
-  assert.deepEqual(events.find(event => event.type === 'enrolment_commands_registered' && event.clientId === sessionClientId)?.commands, ['enrol', 'attach']);
+  assert.deepEqual(events.find(event => event.type === 'enrolment_commands_registered' && event.clientId === sessionClientId)?.commands, ['enrol', 'attach', 'matrix']);
   assert.ok(events.some(event => event.type === 'attachment_sidebar' && event.sessionId === session.id && event.state === 'not_attached'));
   assert.equal(events.some(event => event.type === 'attachment_sidebar_unavailable'), false);
   const log = readFileSync(join(clientHome, '.local/share/opencode/log/opencode.log'), 'utf8');

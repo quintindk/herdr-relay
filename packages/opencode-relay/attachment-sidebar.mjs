@@ -21,5 +21,5 @@ export async function registerAttachmentSidebar(ctx, { selectedSession, record =
     record({ type: 'attachment_sidebar_rendered', sessionId: props.sessionID });
     return renderAttachment({ get sessionID() { return props.sessionID; }, status, get theme() { return ctx.theme; } });
   } }); } catch (error) { watcher.stop(); throw error; }
-  return () => { watcher.stop(); remove(); };
+  return Object.assign(() => { watcher.stop(); remove(); }, { refresh: watcher.refresh });
 }

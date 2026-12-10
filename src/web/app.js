@@ -1,4 +1,4 @@
-import { agentName, canMessage, canonicalMarkdown, closed, parentTaskOptions, ref, sast, statuses } from './ui-format.js';
+import { agentName, canMessage, canToggleMatrix, canonicalMarkdown, closed, matrixStatus, parentTaskOptions, ref, sast, statuses } from './ui-format.js';
 import { encodeEntitySegment } from './entity-path.js';
 
 const $ = id => document.getElementById(id);
@@ -367,14 +367,37 @@ function taskInspector(detail) {
     e('strong', { className: 't-active' }, comment.sender.name), e('time', {}, sast(comment.createdAt))), p(comment.body))),
   form([field('body', 'Comment body', { textarea: true, required: true, max: 16000 })], 'Add comment', data => request(`${taskUrl(id)}/comments`, { key: commentKey, body: data.body }), [button('Copy Markdown', copy)]))];
 }
-function agentInspector({ agent, tasks, deletePreview }, messages) {
+const matrixRequests = new Map();
+function matrixButton(agent) {
+  const enabled = !agent.remote;
+  return button(enabled ? 'Enable Matrix' : 'Disable Matrix', async event => {
+    const control = event.currentTarget;
+    const pending = matrixRequests.get(agent.id);
+    if (pending?.busy) return;
+    const key = pending?.enabled === enabled && pending.revision === agent.revision ? pending.key : crypto.randomUUID();
+    matrixRequests.set(agent.id, { enabled, key, revision: agent.revision, busy: true });
+    control.disabled = true;
+    try {
+      await request(`${agentUrl(agent.id)}/remote`, { enabled, key });
+      matrixRequests.delete(agent.id);
+      feedback(`Matrix ${enabled ? 'enabled' : 'disabled'} for ${agentName(agent)}.`);
+      await reload(true);
+    } catch (error) {
+      matrixRequests.get(agent.id).busy = false;
+      feedback(error.message, true);
+    } finally { control.disabled = false; }
+  });
+}
+function agentInspector({ agent, tasks, deletePreview, matrixGateway }, messages) {
   const id = agent.id;
+  const matrix = matrixStatus(agent, matrixGateway);
   return [e('div', { className: 'inspector-top' }, pill(agent.mode), e('div', { className: 'inline' }, button('Rename n', () => setPanel('rename')),
+    canToggleMatrix(agent, matrixGateway) && matrixButton(agent),
     deletePreview.eligible && button('Delete x', () => setPanel('agentDelete')))), e('h1', {}, agentName(agent)),
   record(meta([['Agent ID', id], ['Node', `${agent.nodeName} · ${agent.machineName}`], ['Workspace', agent.directory],
     ['Availability', e('span', { 'data-presence': 'availability' }, agent.availabilityLabel)],
     ['Last seen', e('span', { 'data-presence': 'last-seen' }, sast(agent.lastSeenAt))],
-    ['Revision', agent.revision], ['Binding', agent.bindingId], ['Conversation', agent.conversationId]])),
+    ['Revision', agent.revision], ['Binding', agent.bindingId], ['Conversation', agent.conversationId]]), matrix && p(`Matrix: ${matrix}`)),
   state.panel === 'rename' && form([field('name', 'New name', { value: agent.rawName, required: true, max: 256 })], 'Confirm rename', data => request(`${agentUrl(id)}/rename`, { name: data.name, expectedNameRevision: agent.nameRevision ?? 0 })),
   state.panel === 'agentDelete' && deletePreview.eligible && form([field('reason', 'Deletion reason', { required: true, max: 2000 })], 'Confirm delete', data => request(`${agentUrl(id)}/delete`, { ...data, expectedRevision: deletePreview.expectedRevision })),
   section('Active tasks', tasks.length ? tasks.map(task => record(button(`${ref(task)} ${task.title}`, () => select('Tasks', task.id)))) : p('No active tasks.')),

@@ -9,6 +9,7 @@ import { startWebConsole } from '../src/web-server.mjs';
 import { bootstrapNode } from '../src/node-bootstrap.mjs';
 import { backendProtocol } from '../src/backend-store.mjs';
 import { releaseVersion } from '../src/release-info.mjs';
+import { encodeEntitySegment } from '../src/web/entity-path.js';
 import { webUiFixture } from './web-ui-fixture.mjs';
 
 function http(origin, path, { method = 'GET', body, headers = {}, setHost = true } = {}) {
@@ -376,6 +377,53 @@ test('attachments are exact downloads, safely previewed, still available in main
   f.command('task.detach', { id: attachment.id, taskId: task.id, expectedRevision: attachment.revision });
   refused(await f.get(path), 410, 'attachment_detached');
   assert.equal(ok(await f.get(`/api/tasks/${task.id}`)).attachments[0].state, 'detached');
+});
+
+test('Matrix API returns native receipts, scopes replay to the exact agent and validates requests', async t => {
+  const f = await fixture(t, { matrixGateway: true });
+  const id = 'agent/opaque%#id', path = `/api/agents/${encodeURIComponent(id)}`;
+  f.enrol(id, 'Remote worker');
+  f.enrol('retired');
+  f.command('agent.register', { id: 'headless', nodeId: 'node', name: 'Headless', directory: '/headless', mode: 'headless' }, f.node);
+  const remote = (body, headers) => f.post(`${path}/remote`, body, headers);
+  assert.equal(ok(await f.get('/api/board')).matrixGateway, true);
+  assert.equal(ok(await f.get('/api/agents')).matrixGateway, true);
+  const initial = ok(await f.get(path));
+  assert.equal(initial.matrixGateway, true);
+  assert.equal(initial.agent.remote, false);
+  assert.equal(initial.agent.matrixUsername, null);
+  for (const [body, code] of [[{}, 'invalid_request'], [{ enabled: 'true' }, 'invalid_request'],
+    [{ enabled: true, unexpected: 1 }, 'invalid_request'], [{ enabled: false, username: 'slug' }, 'invalid_request'],
+    [{ enabled: true, username: 42 }, 'invalid_matrix_username'], [{ enabled: true, username: null }, 'invalid_matrix_username'],
+    [{ enabled: true, key: 'contains space' }, 'invalid_key']]) refused(await remote(body), 400, code);
+  assert.equal((await remote({ enabled: true }, { Origin: 'https://not-allowed.example' })).status, 403);
+  const enable = { enabled: true, username: 'remote-worker-alias', key: 'remote-op' };
+  const on = ok(await remote(enable));
+  assert.equal(on.id, id); assert.equal(on.remote, true); assert.equal(on.matrixUsername, enable.username);
+  assert.deepEqual(ok(await remote(enable)), on);
+  refused(await remote({ enabled: false, key: enable.key }), 409, 'operation_conflict');
+  assert.equal(ok(await f.get(path)).agent.matrixUsername, enable.username);
+  assert.equal(ok(await f.post('/api/agents/retired/remote', { enabled: true, key: enable.key })).remote, true, 'The same key is independent on another agent');
+  const off = ok(await remote({ enabled: false, key: 'disable-op' }));
+  assert.equal(off.remote, false); assert.equal(off.revision, on.revision + 1);
+  assert.deepEqual(ok(await remote(enable)), on, 'Replay cannot undo a later toggle');
+  assert.equal(ok(await f.get(path)).agent.remote, false);
+  refused(await f.post('/api/agents/headless/remote', { enabled: true }), 400, 'invalid_agent_mode');
+  ok(await f.post('/api/agents/retired/delete', { reason: 'Retired fixture' }));
+  refused(await f.post('/api/agents/retired/remote', { enabled: false }), 410, 'agent_deleted');
+});
+
+test('Matrix API preserves opaque dot-segment agent IDs end to end', async t => {
+  const f = await fixture(t, { matrixGateway: true });
+  for (const [id, name] of [['.', 'Single Dot'], ['..', 'Double Dot']]) {
+    f.command('agent.enrol', { id, name, nodeId: 'node', directory: `/work/${name.replace(' ', '-').toLowerCase()}` });
+    const path = `/api/agents/${encodeEntitySegment(id)}/remote`;
+    for (const enabled of [true, false]) {
+      const receipt = ok(await f.post(path, { enabled }));
+      assert.equal(receipt.id, id); assert.equal(receipt.remote, enabled);
+      assert.equal(f.store.get('agent', id).remote, enabled);
+    }
+  }
 });
 
 test('agent actions, combined message history and inbox decisions use native operations', async t => {

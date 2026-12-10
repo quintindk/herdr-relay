@@ -294,7 +294,8 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       server.once('error', reject);
       server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
     });
-    if (webPort != null && webPort !== false) webConsole = await startWebConsole({ port: webPort, webAllowedHosts, store, streamHub, maintenanceFile });
+    if (webPort != null && webPort !== false) webConsole = await startWebConsole({ port: webPort, webAllowedHosts, store, streamHub, maintenanceFile,
+      matrixGateway: Boolean(matrixGateway) });
   } catch (error) {
     streamHub.close();
     try { await Promise.allSettled([matrixGateway?.close(), webConsole?.close(), server.listening && closeApi()]); }

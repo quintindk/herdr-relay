@@ -158,6 +158,31 @@ test('a receiver replacement racing backend admission retries only after a defin
   assert.equal(f.journal.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state='superseded'").get().n, 1);
 });
 
+test('attachment status follows synced Matrix changes even when the enrolment retains stale flags', async t => {
+  const f = fixture(t);
+  const binding = f.attach('ses_matrix', 0);
+  const token = 'matrix-status-fixture', socketPath = join(f.root, 'node.sock');
+  const workers = [{ agentId: f.agentId, bindingId: binding.id, bindingRevision: binding.receiverGeneration, sessionId: 'ses_matrix', token }];
+  let featureReads = 0;
+  const service = await startNodeService({ journal: f.journal, socketPath, workers, api: f.api,
+    getBackendFeatures: async () => { featureReads++; return { matrixGateway: true }; } });
+  t.after(() => service.close());
+  const status = () => call({ socketPath, token }, 'POST', '/agent/status', {});
+  const local = f.receivers.get(`enrolment:${f.agentId}`);
+  f.receivers.put(`enrolment:${f.agentId}`, { ...local, remote: true, matrixUsername: 'old-slug' });
+  assert.equal((await status()).matrixUsername, 'old-slug');
+  f.command(f.owner, 'matrix-enabled', 'agent.remote', { id: f.agentId, enabled: true, username: 'wright' });
+  await f.journal.poll(f.api);
+  assert.equal((await status()).remote, true);
+  assert.equal((await status()).matrixUsername, 'wright');
+  f.command(f.owner, 'matrix-disabled', 'agent.remote', { id: f.agentId, enabled: false });
+  await f.journal.poll(f.api);
+  assert.equal((await status()).remote, false);
+  assert.equal((await status()).matrixUsername, 'wright');
+  assert.equal((await status()).matrixAvailable, true);
+  assert.equal(featureReads, 1, 'Sidebar polling shares the node’s cached backend feature flag');
+});
+
 test('replacement chats manage the same persistent cron with scoped credentials, while stale/foreign credentials cannot take over schedules or executions', async t => {
   const f = fixture(t);
   const first = f.attach('ses_first', 0);

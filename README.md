@@ -47,7 +47,7 @@ for managed skills and local Herdr panel setup.
 - **Browser use:** [Web console](docs/web-console.md) for humans and browser agents.
 - **Matrix remote chat:** [Gateway setup and use](docs/matrix-gateway.md). Configure with
   `herdr-relay matrix init` and inspect with `herdr-relay matrix status`. Opt in through
-  `/enrol` or `/attach`, the two Relay commands in OpenCode, or use `native agent remote`.
+  `/enrol` or `/attach` in OpenCode, and toggle it later with `/matrix` or `native agent remote`.
 - **Two-agent work:** [Bounded collaboration](docs/collaboration.md).
 - **Commands:** `herdr-relay --help`, `herdr-relay native --help` and
   [CLI usage](docs/native-cli.md).

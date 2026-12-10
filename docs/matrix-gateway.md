@@ -46,7 +46,17 @@ Relay can expose selected OpenCode chats to one Matrix owner. Each opted-in agen
 
 ## Opt in and switch chats
 
-The OpenCode TUI has two Relay commands: `/enrol` creates a durable agent and `/attach` binds an existing one to the selected chat. Both offer Matrix remote access if it is not already enabled. An opted-in agent gets an `@<slug>:<server>` account, a private DM, a greeting and an invitation for the owner. Attaching a new OpenCode session keeps the same DM. Renaming the agent updates its display name, not its Matrix address or room.
+In OpenCode, `/enrol` creates a durable agent and `/attach` binds an existing one to the selected chat. Both can offer Matrix remote access. On first enablement, the owner receives an invitation to a private DM with the agent's `@<slug>:<server>` account. Attaching a new OpenCode session keeps the same DM. Renaming the agent updates its display name, not its Matrix address or room.
+
+| Surface | Matrix access control |
+| --- | --- |
+| OpenCode TUI | Run `/matrix` in the receiving chat to enable or disable access. The attachment sidebar shows `Matrix: @<slug>` when enabled. |
+| Element | Leave the agent's 1:1 DM or send `/disconnect` as the owner to disable access. `/disconnect` posts a quiet confirmation. Use another surface to enable access again. |
+| [Web Console](web-console.md#choose-a-surface) | Select an interactive agent and choose **Enable Matrix** or **Disable Matrix**. |
+| Relay Board TUI | On **Agents**, select an active interactive agent and press `m` to toggle access. |
+| [Native CLI](native-cli.md#enrolment-and-receiving-chats) | Run `native agent remote enable` or `disable` with the agent ID or a unique active name. |
+
+Disabling access stops Matrix routing and streaming without deleting DM history. The virtual user leaves any shared rooms when disabled, archived or deleted. Re-enabling a disabled agent reuses the existing DM and re-invites the owner if needed. It does not rejoin shared rooms automatically. Invite the agent again to restore it to a shared room.
 
 In 1:1 DMs, replies, tool results and approvals stream into the main timeline by default. If you prompt the agent in a Matrix thread, it replies there. Set `"threadPerSession": true` in `matrix.json` to use one dedicated thread per OpenCode session for `heddle` instead.
 
@@ -57,7 +67,7 @@ herdr-relay native agent remote enable AGENT [--username SLUG]
 herdr-relay native agent remote disable AGENT
 ```
 
-Use an exact agent ID or a unique active name. For CLI enrolment, use `native agent enrol --remote` and optionally `--matrix-username SLUG`. Disabling remote access stops routing but does not erase Matrix history. See the [native CLI reference](native-cli.md#enrolment-and-receiving-chats).
+For CLI enrolment, use `native agent enrol --remote` and optionally `--matrix-username SLUG`.
 
 ## Inbox, shared rooms and approvals
 
