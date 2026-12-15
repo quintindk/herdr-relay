@@ -77,7 +77,7 @@ export class MatrixClient {
     if (mxid === this.#config.ownerMxid) throw Error('Matrix appservice cannot masquerade as the owner');
   }
 
-  async #request(method, path, { mxid, body, query, tolerate, notFound = false, timeoutMs = 10_000, signal } = {}) {
+  async #request(method, path, { mxid, body, query, tolerate, notFound = false, timeoutMs = 10_000, signal, ignoreShutdown = false } = {}) {
     this.#guard(mxid);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw Error('Invalid Matrix request timeout');
     const url = new URL(`${this.#config.homeserverUrl}/_matrix/client/v3${path}`);
@@ -86,7 +86,7 @@ export class MatrixClient {
     let response, data;
     try {
       response = await this.#fetch(url, { method, redirect: 'error',
-        signal: this.#combinedSignal(timeoutMs, signal),
+        signal: this.#combinedSignal(timeoutMs, signal, ignoreShutdown),
         headers: { Authorization: `Bearer ${this.#config.asToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body) });
       if (notFound && response.status === 404) {
@@ -183,9 +183,15 @@ export class MatrixClient {
     return (await this.sendMessage(mxid, roomId, { msgtype: 'm.text', body: title })).event_id;
   }
 
-  async setTyping(mxid, roomId, typing, timeoutMs = 30000) {
+  async setTyping(mxid, roomId, typing, timeoutMs = 30000, { requestTimeoutMs, signal } = {}) {
     this.#guard(mxid);
-    try { await this.#request('PUT', `${room(roomId)}/typing/${segment(mxid)}`, { mxid, body: { typing, ...(typing ? { timeout: timeoutMs } : {}) } }); }
+    try {
+      // Clearing typing is cleanup and must still reach the homeserver during shutdown.
+      await this.#request('PUT', `${room(roomId)}/typing/${segment(mxid)}`, {
+        mxid, body: { typing, ...(typing ? { timeout: timeoutMs } : {}) },
+        timeoutMs: requestTimeoutMs, signal, ignoreShutdown: !typing,
+      });
+    }
     catch { /* Typing is cosmetic. */ }
   }
 
@@ -208,9 +214,9 @@ export class MatrixClient {
     return Object.keys(joined);
   }
 
-  #combinedSignal(timeoutMs, signal) {
+  #combinedSignal(timeoutMs, signal, ignoreShutdown = false) {
     const signals = [AbortSignal.timeout(timeoutMs)];
-    if (this.#signal) signals.push(this.#signal);
+    if (this.#signal && !ignoreShutdown) signals.push(this.#signal);
     if (signal) signals.push(signal);
     return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
   }

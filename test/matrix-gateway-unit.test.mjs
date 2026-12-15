@@ -43,7 +43,8 @@ async function until(read, label = 'expected Matrix side effect', timeoutMs = 30
 
 async function homeserver(t, config) {
   const calls = [], sent = [], rooms = [], users = new Set(), media = new Map(), uploaded = [];
-  const control = { recent: null, before: null, afterCreate: null, invite: null, leave: null, inviteOnly: new Map(), upload: null, download: null, joinedMembers: null };
+  const control = { recent: null, before: null, afterCreate: null, beforeSendResponse: null, invite: null, leave: null,
+    inviteOnly: new Map(), upload: null, download: null, joinedMembers: null };
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://matrix.test');
@@ -131,7 +132,9 @@ async function homeserver(t, config) {
           return reply(...result);
         }
         const eventId = `$event${sent.length + 1}`;
-        sent.push({ roomId, sender: user, eventId, content: body });
+        const event = { roomId, sender: user, eventId, content: body };
+        sent.push(event);
+        if (control.beforeSendResponse) await control.beforeSendResponse(event);
         return reply(200, { event_id: eventId });
       }
       if (route.startsWith('/join/')) {
@@ -1456,6 +1459,89 @@ test('Inbox posts text and voice for execution failures, including settle and sc
     assert.equal(f.flag(`Execution failed: ${id}`, room).content.msgtype, 'm.text');
     assert.deepEqual(audio.content['org.matrix.msc3245.voice'], {});
     assert.equal(voice.ttsCalls[index].body.voice, 'lisa');
+  }
+});
+
+for (const kind of ['text', 'voice']) test(`Inbox accepts a ${kind} reply before the question voice send responds`, async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('inbox'), sendResponse = Promise.withResolvers();
+  f.hs.control.beforeSendResponse = event => event.roomId === room && event.content.msgtype === 'm.audio' ? sendResponse.promise : undefined;
+  const asked = inboxQuestion(f, inboxAgentBinding(f, 'lisa'), 'answer-early', 'Is the send response delayed?');
+  let audio;
+  try {
+    audio = await until(() => roomVoiceNotes(f, room)[0]);
+    assert.equal(new MatrixState(f.stateFile).getInboxQuestion(audio.eventId), undefined);
+    const reply = { 'm.relates_to': directReply(audio.eventId) };
+    await f.txn([
+      kind === 'voice' ? f.audio(room, { url: registerVoiceClip(f), ...reply }) : f.message(room, 'Yes, hold it', reply),
+      f.message(f.dm('lisa'), 'Early reply transaction reached the gateway'),
+    ]);
+    await until(() => f.actions.some(action => action.body === 'Early reply transaction reached the gateway'));
+    assert.equal(f.store.get('question', asked.id).status, 'open');
+    assert.equal(voice.sttCalls.length, 0);
+  } finally { sendResponse.resolve(); }
+  const confirmed = await until(() => f.flag('✓ Answered', room));
+  assert.equal(confirmed.content['m.relates_to'].event_id, audio.eventId);
+  assert.equal(f.store.get('question', asked.id).answer.body, kind === 'voice' ? voice.state.sttText : 'Yes, hold it');
+});
+
+test('Inbox retains typing across overlapping synthesis and awaits the final reset on close', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('inbox'), agent = inboxAgentBinding(f, 'lisa');
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), reset = Promise.withResolvers();
+  const typingCalls = () => f.hs.calls.filter(call => call.route.includes('/typing/') && call.user === mxid('inbox'));
+  voice.state.ttsDelay = entry => (entry === voice.ttsCalls[0] ? first : second).promise;
+  f.hs.control.before = call => call.route.includes('/typing/') && call.body?.typing === false ? reset.promise : undefined;
+  let close, closed = false;
+  try {
+    inboxAlert(f, agent, 'first-typing', 'First Inbox synthesis');
+    await until(() => voice.ttsCalls[0]);
+    inboxAlert(f, agent, 'second-typing', 'Second Inbox synthesis');
+    const active = await until(() => voice.ttsCalls[1]);
+    first.resolve();
+    await until(() => roomVoiceNotes(f, room)[0]);
+    // Let the first send finish before checking that the other job still owns typing.
+    await f.txn([f.message(room, '/unmute')]);
+    await until(() => f.flag('[inbox unmuted]', room));
+    assert.deepEqual(typingCalls().map(call => call.body.typing), [true, true]);
+
+    close = f.gateway.close().then(() => { closed = true; });
+    await until(() => active.aborted);
+    await until(() => typingCalls().at(-1)?.body.typing === false);
+    assert.equal(closed, false, 'closing must wait for the reset response');
+    reset.resolve();
+    await close;
+    assert.deepEqual(typingCalls().map(call => call.body.typing), [true, true, false]);
+    assert.equal(roomVoiceNotes(f, room).length, 1);
+  } finally {
+    first.resolve();
+    second.resolve();
+    reset.resolve();
+    await close;
+  }
+});
+
+test('a stalled Inbox typing reset cannot hold shutdown open', { timeout: 5000 }, async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const synthesis = Promise.withResolvers(), reset = Promise.withResolvers(), resetReceived = Promise.withResolvers();
+  voice.state.ttsDelay = () => synthesis.promise;
+  f.hs.control.before = call => {
+    if (!call.route.includes('/typing/') || call.body.typing !== false) return;
+    resetReceived.resolve();
+    return reset.promise;
+  };
+  try {
+    inboxAlert(f, inboxAgentBinding(f, 'lisa'), 'stalled-reset', 'Stall the typing reset');
+    await until(() => voice.ttsCalls[0]);
+    const close = f.gateway.close();
+    await Promise.race([resetReceived.promise, close.then(() => assert.fail('shutdown skipped the typing reset'))]);
+    await close;
+  } finally {
+    synthesis.resolve();
+    reset.resolve();
   }
 });
 

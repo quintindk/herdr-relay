@@ -24,6 +24,9 @@ function boundedEventKey(prefix, eventId) {
 const active = agent => agent?.remote === true && !agent.deletedAt && !agent.archivedAt;
 const threadRelation = root => root && { rel_type: 'm.thread', event_id: root, is_falling_back: true,
   'm.in_reply_to': { event_id: root } };
+const inboxQuestionRoots = relation => [relation?.rel_type === 'm.thread' && relation.event_id, relation?.['m.in_reply_to']?.event_id].filter(text);
+const typingKey = (sender, roomId) => JSON.stringify([sender, roomId]);
+const shutdownTypingTimeoutMs = 2000;
 
 function fitTranscript(rawText, threadRoot, { maxChars = 10_000, includeMarker = false } = {}) {
   const noticeBytes = body => Buffer.byteLength(JSON.stringify({
@@ -104,6 +107,9 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   const dispatchedChats = new Map();
   const rooms = new Map(), outbound = new Map(), lifecycle = new Map();
   const voiceControllers = new Map(), voiceTasks = new Set();
+  const activeVoiceTyping = new Map(), pendingTypingResets = new Map();
+  const typingResetController = new AbortController();
+  const pendingInboxQuestionVoiceSends = new Set();
   const transactions = new Set(), retryAgents = new Set(), sharedLeavesInFlight = new Set();
   const sharedLeaveConcurrency = 16;
   const MAX_PENDING_VOICE = 64;
@@ -173,6 +179,32 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       jobController.abort();
     }
     if (!jobs.size) voiceControllers.delete(roomId);
+  }
+
+  async function startVoiceTyping(sender, roomId, durationMs) {
+    const key = typingKey(sender, roomId);
+    const entry = activeVoiceTyping.get(key) ?? { sender, roomId, count: 0 };
+    entry.count++;
+    activeVoiceTyping.set(key, entry);
+    // Let an earlier reset finish before announcing typing again for the same sender and room.
+    await pendingTypingResets.get(key);
+    if (!closed) await client.setTyping(sender, roomId, true, durationMs);
+  }
+
+  function resetVoiceTyping(key, { sender, roomId }) {
+    activeVoiceTyping.delete(key);
+    const reset = Promise.resolve().then(() => client.setTyping(sender, roomId, false, undefined, closed
+      ? { requestTimeoutMs: shutdownTypingTimeoutMs }
+      : { requestTimeoutMs: 10_000, signal: typingResetController.signal })).catch(() => {}).finally(() => {
+      pendingTypingResets.delete(key);
+    });
+    pendingTypingResets.set(key, reset);
+  }
+
+  function stopVoiceTyping(sender, roomId) {
+    const key = typingKey(sender, roomId);
+    const entry = activeVoiceTyping.get(key);
+    if (entry && --entry.count === 0) resetVoiceTyping(key, entry);
   }
 
   async function isStrictDirectRoom(agentMxid, roomId, signal) {
@@ -507,8 +539,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       Boolean(voiceGeneration) && roomVoiceGenerations.get(roomId) === voiceGeneration && state.data.inboxRoomId === roomId;
     trackVoiceTask(async () => {
       try {
-        const voiceSent = await sendSpokenReply({ sender: inboxMxid, roomId, rawText, speakerVoice, agentUsername, agentName, combined, stillActive });
-        if (questionId && text(voiceSent?.event_id) && !closed) state.setInboxQuestion(voiceSent.event_id, questionId);
+        await sendSpokenReply({ sender: inboxMxid, roomId, rawText, speakerVoice, agentUsername, agentName, combined, stillActive, questionId });
       } finally { cleanup(); }
     });
   }
@@ -524,7 +555,16 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     voiceTasks.add(tracked);
   }
 
-  async function sendSpokenReply({ sender, roomId, threadRoot, rawText, speakerVoice, agentUsername, agentName, combined, stillActive }) {
+  async function sendInboxQuestionVoice(roomId, content, questionId) {
+    const pending = client.sendMessage(inboxMxid, roomId, content).then(voiceSent => {
+      if (text(voiceSent?.event_id) && !closed) state.setInboxQuestion(voiceSent.event_id, questionId);
+    });
+    pendingInboxQuestionVoiceSends.add(pending);
+    try { await pending; }
+    finally { pendingInboxQuestionVoiceSends.delete(pending); }
+  }
+
+  async function sendSpokenReply({ sender, roomId, threadRoot, rawText, speakerVoice, agentUsername, agentName, combined, stillActive, questionId }) {
     let typingStarted = false;
     try {
       if (!stillActive()) return;
@@ -532,7 +572,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       const format = config.vox?.ttsFormat ?? 'ogg';
       if (!await isStrictDirectRoom(sender, roomId, combined) || !stillActive()) return;
       typingStarted = true;
-      await client.setTyping(sender, roomId, true, Math.max(timeoutMs, config.vox?.style?.timeoutMs ?? 300_000));
+      await startVoiceTyping(sender, roomId, Math.max(timeoutMs, config.vox?.style?.timeoutMs ?? 300_000));
       if (!stillActive()) return;
       const { text: spoken } = await voice.summariseForSpeech({ text: rawText, agentUsername, agentName, signal: combined });
       if (!stillActive() || !spoken) return;
@@ -545,15 +585,17 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         signal: combined,
       });
       if (!stillActive() || !await isStrictDirectRoom(sender, roomId, combined) || !stillActive()) return;
-      return await client.sendMessage(sender, roomId, buildVoiceNoteContent({
+      const content = buildVoiceNoteContent({
         mxcUrl: contentUri,
         size: audio.buffer.length,
         durationMs: audio.durationMs,
         mimetype: audio.contentType,
         threadRoot,
-      }));
+      });
+      if (questionId) await sendInboxQuestionVoice(roomId, content, questionId);
+      else await client.sendMessage(sender, roomId, content);
     } finally {
-      if (typingStarted && !closed) void client.setTyping(sender, roomId, false);
+      if (typingStarted) stopVoiceTyping(sender, roomId);
     }
   }
 
@@ -584,11 +626,18 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   }
 
   function findInboxQuestionTarget(relation) {
-    const candidates = [relation?.rel_type === 'm.thread' && relation.event_id, relation?.['m.in_reply_to']?.event_id];
-    for (const root of candidates.filter(text)) {
+    for (const root of inboxQuestionRoots(relation)) {
       const id = state.getInboxQuestion(root);
       if (id) return { root, id };
     }
+  }
+
+  async function resolveInboxQuestionTarget(relation) {
+    const target = findInboxQuestionTarget(relation);
+    if (target || !pendingInboxQuestionVoiceSends.size || !inboxQuestionRoots(relation).length) return target;
+    // The homeserver can deliver a reply to the voice note before returning its event ID to us.
+    await Promise.allSettled([...pendingInboxQuestionVoiceSends]);
+    if (!closed) return findInboxQuestionTarget(relation);
   }
 
   function answerInboxQuestion(eventId, id, body) {
@@ -613,8 +662,8 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       await send(inboxMxid, roomId, mute ? '[inbox muted]' : '[inbox unmuted]', { notice: mute });
       return;
     }
-    const target = findInboxQuestionTarget(content['m.relates_to']);
-    if (!target) return;
+    const target = await resolveInboxQuestionTarget(content['m.relates_to']);
+    if (!target || closed) return;
     const reply = answerInboxQuestion(event.event_id, target.id, body);
     await send(inboxMxid, roomId, reply, { thread: target.root, notice: state.data.inboxMuted });
   }
@@ -710,7 +759,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     if (!text(content.url)) return { error: cannotTranscribe };
     const timeoutMs = config.vox?.timeoutMs ?? 300_000;
     try {
-      await client.setTyping(sender, roomId, true, timeoutMs);
+      await startVoiceTyping(sender, roomId, timeoutMs);
       if (!stillActive()) return null;
       const downloaded = await client.downloadMedia(sender, content.url, { maxBytes: maxInputBytes, timeoutMs, signal: combined });
       if (!stillActive()) return null;
@@ -723,17 +772,17 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       if (!stillActive() || error?.code === 'voice_aborted') return null;
       return { error: error?.code === 'media_too_large' ? audioTooLarge : cannotTranscribe };
     } finally {
-      if (!closed) void client.setTyping(sender, roomId, false);
+      stopVoiceTyping(sender, roomId);
     }
   }
 
   async function handleInboxAudioMessage(event, relation) {
     if (!voice || config.vox?.inboxVoice === false) return;
-    const target = findInboxQuestionTarget(relation);
-    if (!target) return;
     const { content, room_id: roomId } = event;
-    const thread = target.root;
     const voiceGeneration = voiceGenerationFor(roomId);
+    const target = await resolveInboxQuestionTarget(relation);
+    if (!target || closed || roomVoiceGenerations.get(roomId) !== voiceGeneration) return;
+    const thread = target.root;
     const { jobController, combined, cleanup } = registerVoiceController(roomId);
     const stillActive = () => !closed && !jobController.signal.aborted &&
       roomVoiceGenerations.get(roomId) === voiceGeneration && state.data.inboxRoomId === roomId;
@@ -1038,6 +1087,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
   return { address, url: `http://${host}:${address.port}`, ready, close: () => closing ??= (async () => {
     closed = true;
+    const typingResetDeadline = setTimeout(() => typingResetController.abort(), shutdownTypingTimeoutMs).unref();
     removeStoreListener();
     removeDisconnect();
     removeOutbound();
@@ -1049,5 +1099,8 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     dispatchedChats.clear();
     await Promise.allSettled([new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }), ready, inboxPending,
       ...rooms.values(), ...outbound.values(), ...lifecycle.values(), ...voiceTasks]);
+    for (const [key, entry] of activeVoiceTyping) resetVoiceTyping(key, entry);
+    await Promise.allSettled([...pendingTypingResets.values()]);
+    clearTimeout(typingResetDeadline);
   })() };
 }
