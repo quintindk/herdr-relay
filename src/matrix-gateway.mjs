@@ -925,6 +925,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
 
   // A /stop is applied before asynchronous context reads can dispatch old work.
   // Earlier owner messages in the same room queue also carry this stop fence.
+  // Third-party membership changes fence earlier queued audio without fencing text.
   const stopFences = new Map();
   function routeEvent(event) {
     const roomId = event.room_id;
@@ -933,16 +934,18 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         state.removePendingLeave(entry);
       }
     }
+    const entry = stopFences.get(roomId) ?? { token: null, voiceToken: null, pending: 0 };
     if (isThirdPartyInboxMembership(event)) {
       abortRoomVoice(roomId);
+      entry.voiceToken = Symbol();
     } else if (event.type === 'm.room.member' && text(event.state_key) && ['invite', 'join'].includes(event.content?.membership)) {
       const directId = directAgent(roomId);
       if (directId && event.state_key !== ownerMxid && event.state_key !== state.data.agents[directId]?.mxid) {
         abortRoomVoice(roomId);
+        entry.voiceToken = Symbol();
       }
     }
     let stopped;
-    const entry = stopFences.get(roomId) ?? { token: null, pending: 0 };
     const directDisconnect = isDirectDisconnect(event);
     const inboxMute = isInboxMute(event);
     if (inboxMute) {
@@ -959,10 +962,12 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       abortRoomVoice(roomId);
     }
     const fence = entry.token;
+    const voiceFence = entry.voiceToken;
     entry.pending++;
     stopFences.set(roomId, entry);
     pendingEvents++;
     return enqueue(rooms, roomId === state.data.inboxRoomId ? inboxQueue : roomId, () => {
+      if (event.type === 'm.room.message' && event.content?.msgtype === 'm.audio' && voiceFence !== entry.voiceToken) return;
       if (event.type !== 'm.room.message' || fence === entry.token || isStop(event) || directDisconnect) return handleEvent(event, stopped);
     }).catch(() => {}).finally(() => {
       if (inboxMute) pendingInboxMutes--;

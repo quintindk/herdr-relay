@@ -1670,6 +1670,39 @@ test('Inbox third-party invite cancels both voice directions and non-1:1 members
   assert.equal(roomVoiceNotes(f, room).length, 1);
 });
 
+test('third-party invites fence audio queued earlier in the same Matrix transaction', async t => {
+  await t.test('Inbox question reply', async t => {
+    const voice = await mockVoiceServices(t);
+    const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+    const room = f.dm('inbox'), url = registerVoiceClip(f);
+    const asked = inboxQuestion(f, inboxAgentBinding(f, 'lisa'), 'queued-invite', 'Keep this question open?');
+    const written = await until(() => f.flag('Keep this question open?', room));
+
+    await f.txn([f.audio(room, { url, 'm.relates_to': directReply(written.eventId) }), f.invite(room, 'third-party')]);
+    await f.txn([f.message(room, '/unmute')]);
+    await until(() => f.flag('[inbox unmuted]', room));
+
+    assert.equal(voice.sttCalls.length, 0);
+    assert.equal(f.flag('🎙️', room), undefined);
+    assert.equal(f.store.get('question', asked.id).status, 'open');
+  });
+
+  await t.test('agent DM prompt', async t => {
+    const voice = await mockVoiceServices(t);
+    const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+    const room = f.dm('lisa'), url = registerVoiceClip(f);
+
+    await f.txn([f.audio(room, { url }), f.invite(room, 'third-party')]);
+    // The rejection notice proves the queue drained without dispatching a sentinel prompt or pre-empting queued audio.
+    await f.txn([f.audio(room, { file: { url } })]);
+    await until(() => f.flag('Encrypted voice notes are not supported', room));
+
+    assert.equal(voice.sttCalls.length, 0);
+    assert.equal(f.flag('🎙️', room), undefined);
+    assert.equal(f.attempts.filter(action => action.type === 'agent.chat').length, 0);
+  });
+});
+
 test('shared rooms ignore all audio and Inbox ignores flat audio unrelated to a question', async t => {
   const voice = await mockVoiceServices(t);
   const f = await fixture(t, ['lisa', 'smithers'], undefined, { vox: voice.voxConfig() });
