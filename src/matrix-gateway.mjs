@@ -5,7 +5,8 @@ import { MatrixState } from './matrix-state.mjs';
 import { loadMatrixConfig } from './matrix-config.mjs';
 import { MatrixAgentBridge } from './matrix-bridge.mjs';
 import { MatrixV2Adapter } from './matrix-v2-adapter.mjs';
-import { buildEditContent, buildInboxContent, buildMessageContent } from './matrix-protocol.mjs';
+import { DEFAULT_MAX_CONTENT_BYTES, buildEditContent, buildInboxContent, buildMessageContent, buildVoiceNoteContent, clipText } from './matrix-protocol.mjs';
+import { MatrixVoice, audioFilenameFor } from './matrix-voice.mjs';
 import { ROUTE_ACTIVATED, ROUTE_CANCELLED } from './node-stream.mjs';
 
 const capMessage = '[turn cap reached — @mention an agent to continue]';
@@ -19,6 +20,32 @@ function boundedEventKey(prefix, eventId) {
 const active = agent => agent?.remote === true && !agent.deletedAt && !agent.archivedAt;
 const threadRelation = root => root && { rel_type: 'm.thread', event_id: root, is_falling_back: true,
   'm.in_reply_to': { event_id: root } };
+
+function fitTranscript(rawText, threadRoot, maxChars = 10_000, maxBytes = DEFAULT_MAX_CONTENT_BYTES) {
+  const noticeBytes = body => Buffer.byteLength(JSON.stringify({
+    msgtype: 'm.notice',
+    body,
+    ...(threadRoot ? { 'm.relates_to': threadRelation(threadRoot) } : {}),
+  }), 'utf8');
+  const fullEcho = `🎙️ ${rawText}`;
+  if (rawText.length <= maxChars && noticeBytes(fullEcho) <= maxBytes) {
+    return { dispatched: rawText, echoBody: fullEcho, truncated: false };
+  }
+  const suffix = '… [truncated]';
+  const cap = Math.min(rawText.length, maxChars);
+  let low = 0, high = cap, best = '';
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const prefix = clipText(rawText, mid);
+    if (noticeBytes(`🎙️ ${prefix}${suffix}`) <= maxBytes) {
+      best = prefix;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return { dispatched: best, echoBody: `🎙️ ${best}${suffix}`, truncated: true };
+}
 
 function messageBody(event) {
   const body = event.content?.body;
@@ -56,11 +83,12 @@ function enqueue(queues, key, work) {
   return result;
 }
 
-export async function startMatrixGateway({ config: input, store, streamHub, stateFile, client: providedClient }) {
+export async function startMatrixGateway({ config: input, store, streamHub, stateFile, client: providedClient, voice: providedVoice }) {
   const config = loadMatrixConfig(input);
   if (!config.enabled) return null;
   const controller = new AbortController();
   const client = providedClient ?? new MatrixClient(config, { signal: controller.signal });
+  const voice = providedVoice ?? (config.vox?.enabled ? new MatrixVoice(config.vox, { signal: controller.signal }) : null);
   const state = new MatrixState(stateFile);
   const { ownerMxid, serverName } = config;
   const mxid = username => `@${username}:${serverName}`;
@@ -68,14 +96,17 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   const senderMxid = mxid(config.senderLocalpart);
   const tokenHash = hash(config.hsToken);
   const agents = new Map(), provisioningEpochs = new Map(), routeEpochs = new Map(), roomGenerations = new Map();
+  const roomVoiceGenerations = new Map();
   const dispatchedChats = new Map();
   const rooms = new Map(), outbound = new Map(), lifecycle = new Map();
+  const voiceControllers = new Map(), voiceTasks = new Set();
   const transactions = new Set(), retryAgents = new Set(), sharedLeavesInFlight = new Set();
   const sharedLeaveConcurrency = 16;
+  const MAX_PENDING_VOICE = 64;
   let sharedLeaveCursor = 0;
   const inboxQueue = Symbol('inbox');
   let closed = false, closing, inboxPending, retryInbox = false;
-  let pendingEvents = 0, pendingBytes = 0, pendingBatches = 0, pendingNotices = 0;
+  let pendingEvents = 0, pendingBytes = 0, pendingBatches = 0, pendingNotices = 0, pendingVoice = 0;
 
   const current = id => store.get('agent', id, false);
   const usable = agent => active(agent) && text(agent.matrixUsername) &&
@@ -100,6 +131,51 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         return state.data.inboxRoomId;
       } catch { retryInbox = !closed; return null; }
     })().finally(() => { inboxPending = null; });
+  }
+
+  function voiceGenerationFor(roomId) {
+    let token = roomVoiceGenerations.get(roomId);
+    if (!token) {
+      token = Symbol();
+      roomVoiceGenerations.set(roomId, token);
+    }
+    return token;
+  }
+
+  function registerVoiceController(roomId) {
+    const jobController = new AbortController();
+    let set = voiceControllers.get(roomId);
+    if (!set) {
+      set = new Set();
+      voiceControllers.set(roomId, set);
+    }
+    set.add(jobController);
+    const combined = AbortSignal.any([controller.signal, jobController.signal]);
+    const cleanup = () => {
+      const currentSet = voiceControllers.get(roomId);
+      if (!currentSet) return;
+      currentSet.delete(jobController);
+      if (!currentSet.size) voiceControllers.delete(roomId);
+    };
+    return { jobController, combined, cleanup };
+  }
+
+  function abortRoomVoice(roomId) {
+    if (!roomId) return;
+    roomVoiceGenerations.delete(roomId);
+    const set = voiceControllers.get(roomId);
+    if (!set) return;
+    voiceControllers.delete(roomId);
+    for (const jobController of set) jobController.abort();
+  }
+
+  async function isStrictDirectRoom(agentMxid, roomId, signal) {
+    try {
+      const members = await client.getJoinedMembers(agentMxid, roomId, { signal });
+      return members.length === 2 && members.includes(ownerMxid) && members.includes(agentMxid);
+    } catch {
+      return false;
+    }
   }
 
   function dispose(id) {
@@ -136,10 +212,17 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
           agentId: agent.id, sessionId: permission.sessionID, requestId: permission.id, decision });
       },
       onTurnComplete: completed => {
-        if (!closed && completed.final && completed.routeMetadata && pendingEvents < 2048) {
+        if (!closed && completed.final && completed.routeMetadata?.generation && pendingEvents < 2048) {
           pendingEvents++;
           // Do not wait on a room queue from inside the agent's outbound queue.
-          void enqueue(rooms, completed.roomId, () => completeHop(completed)).catch(() => {}).finally(() => { pendingEvents--; });
+          void enqueue(rooms, completed.roomId, () => completeHop({ ...completed, routeMetadata: completed.routeMetadata.generation }))
+            .catch(() => {}).finally(() => { pendingEvents--; });
+        }
+        if (!closed && completed.final && completed.routeMetadata?.voiceReply === true && voice &&
+          Boolean(completed.routeMetadata.voiceGeneration) &&
+          roomVoiceGenerations.get(completed.roomId) === completed.routeMetadata.voiceGeneration &&
+          pendingVoice < MAX_PENDING_VOICE) {
+          scheduleVoiceReply(completed);
         }
       },
     });
@@ -308,10 +391,12 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     }
     if (type === 'agent.attach' && usable(data)) {
       if (agents.has(data.id)) resetRoutes(data.id);
+      abortRoomVoice(state.data.agents[data.id]?.dmRoomId);
     } else if (type === 'agent.delete' || type === 'agent.remote' && data.remote === false ||
       ['agent.lifecycle', 'agent.archive'].includes(type) && data.archivedAt) {
       provisioningEpochs.set(data.id, Symbol());
       routeEpochs.set(data.id, Symbol());
+      abortRoomVoice(state.data.agents[data.id]?.dmRoomId);
       retryAgents.delete(data.id);
       dispose(data.id);
       if (type === 'agent.delete' || type === 'agent.remote' || data.remote) stopAgent(data);
@@ -340,13 +425,20 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     for (const [chatId, chat] of dispatchedChats) if (chat.agentId === id) dispatchedChats.delete(chatId);
   }
 
-  function dispatch(agent, { roomId, body, sender, thread, context, generation }) {
+  function dispatch(agent, { roomId, body, sender, thread, context, generation, voiceReply = false, voiceGeneration }) {
     if (closed || !usable(agent) || !streamHub.isNodeConnected(agent.nodeId)) return false;
     if (!ensureBridge(agent)) return false;
     const id = randomUUID();
     // This is validation metadata, not an active route. The node may discard
     // the action before submitting a native prompt. Bound such unused IDs.
-    dispatchedChats.set(id, { agentId: agent.id, roomId, thread: thread ?? null, generation });
+    dispatchedChats.set(id, {
+      agentId: agent.id,
+      roomId,
+      thread: thread ?? null,
+      generation,
+      voiceReply: Boolean(voiceReply),
+      voiceGeneration: voiceReply ? (voiceGeneration ?? voiceGenerationFor(roomId)) : undefined,
+    });
     if (dispatchedChats.size > 4096) dispatchedChats.delete(dispatchedChats.keys().next().value);
     let delivered = false;
     try {
@@ -354,6 +446,79 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         roomId, sender, body: body.slice(0, 10000), ...(thread ? { threadRootId: thread } : {}), ...(context ? { context } : {}) }));
     } finally { if (!delivered) dispatchedChats.delete(id); }
     return delivered;
+  }
+
+  function scheduleVoiceReply(completed) {
+    const { agentId, roomId, threadRoot, finalText, executionTexts, routeMetadata } = completed;
+    const voiceGeneration = routeMetadata?.voiceGeneration;
+    const rawText = Array.isArray(executionTexts) && executionTexts.length
+      ? executionTexts.join('\n\n')
+      : (finalText ?? '');
+    if (!rawText.trim()) return;
+    const epoch = routeEpochs.get(agentId);
+    const { jobController, combined, cleanup } = registerVoiceController(roomId);
+    const stillActive = () => !closed && !jobController.signal.aborted && routeEpochs.get(agentId) === epoch &&
+      Boolean(voiceGeneration) && roomVoiceGenerations.get(roomId) === voiceGeneration &&
+      usable(current(agentId)) && state.data.agents[agentId]?.dmRoomId === roomId;
+    if (!stillActive()) {
+      cleanup();
+      return;
+    }
+    pendingVoice++;
+    const task = (async () => {
+      let sender = null;
+      let typingStarted = false;
+      try {
+        if (!stillActive()) return;
+        const agent = current(agentId);
+        sender = mxid(agent.matrixUsername);
+        const timeoutMs = config.vox?.timeoutMs ?? 90_000;
+        const format = config.vox?.ttsFormat ?? 'ogg';
+        if (!await isStrictDirectRoom(sender, roomId, combined) || !stillActive()) return;
+        typingStarted = true;
+        await client.setTyping(sender, roomId, true, timeoutMs);
+        if (!stillActive()) return;
+        const { text: spoken } = await voice.summariseForSpeech({
+          text: rawText,
+          agentUsername: agent.matrixUsername,
+          agentName: agent.name,
+          signal: combined,
+        });
+        if (!stillActive() || !spoken) return;
+        const audio = await voice.synthesise({
+          text: spoken,
+          voice: agent.matrixUsername,
+          signal: combined,
+        });
+        if (!stillActive()) return;
+        if (!await isStrictDirectRoom(sender, roomId, combined) || !stillActive()) return;
+        const { contentUri } = await client.uploadMedia(sender, audio.buffer, {
+          contentType: audio.contentType,
+          filename: `voice.${format}`,
+          timeoutMs,
+          signal: combined,
+        });
+        if (!stillActive()) return;
+        if (!await isStrictDirectRoom(sender, roomId, combined) || !stillActive()) return;
+        await client.sendMessage(sender, roomId, buildVoiceNoteContent({
+          mxcUrl: contentUri,
+          size: audio.buffer.length,
+          durationMs: audio.durationMs,
+          mimetype: audio.contentType,
+          threadRoot,
+        }));
+      } catch {
+        // Degrade silently: the m.text reply is already delivered. Never log secrets or transcripts.
+      } finally {
+        cleanup();
+        if (typingStarted && sender && !closed) void client.setTyping(sender, roomId, false);
+      }
+    })();
+    const tracked = task.finally(() => {
+      pendingVoice--;
+      voiceTasks.delete(tracked);
+    });
+    voiceTasks.add(tracked);
   }
 
   const recent = async (sender, roomId) => (await client.getRecentMessages(sender, roomId, 20))
@@ -415,6 +580,12 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   async function membership(event) {
     const { room_id: roomId, state_key: target, sender, content } = event;
     if (!text(target) || roomId === state.data.inboxRoomId) return;
+    const directId = directAgent(roomId);
+    if (directId && ['invite', 'join'].includes(content?.membership) &&
+      target !== ownerMxid && target !== state.data.agents[directId]?.mxid) {
+      abortRoomVoice(roomId);
+      return;
+    }
     const binding = state.data.rooms[roomId];
     if (['leave', 'ban'].includes(content?.membership)) {
       if (target === ownerMxid) {
@@ -464,13 +635,111 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     ['m.text', 'm.notice'].includes(event.content?.msgtype) && event.content?.['m.relates_to']?.rel_type !== 'm.replace' &&
     messageBody(event).trim() === '/stop';
 
+  const isDirectDisconnect = event => event.type === 'm.room.message' && event.sender === ownerMxid &&
+    ['m.text', 'm.notice'].includes(event.content?.msgtype) && event.content?.['m.relates_to']?.rel_type !== 'm.replace' &&
+    Boolean(directAgent(event.room_id)) && messageBody(event).trim() === '/disconnect';
+
   function stopRoom(roomId) {
+    abortRoomVoice(roomId);
     const id = directAgent(roomId);
     if (id) { const agent = current(id); stopAgent(agent, roomId); return { body: '[stopped queued messages]', sender: mxid(agent.matrixUsername) }; }
     const members = roomAgents(roomId);
     if (!members.length) return null;
     for (const agent of members) stopAgent(agent, roomId);
     return { body: '[stopped]', sender: mxid(members[0].matrixUsername) };
+  }
+
+  async function handleAudioMessage(event, relation) {
+    const { sender, content, room_id: roomId } = event;
+    if (roomId === state.data.inboxRoomId) return;
+    const id = directAgent(roomId);
+    if (!id || !voice) return;
+    const thread = relation?.rel_type === 'm.thread' && text(relation.event_id) ? relation.event_id : undefined;
+    const agent = current(id);
+    if (!usable(agent)) return;
+    const agentMxid = mxid(agent.matrixUsername);
+    const epoch = routeEpochs.get(id);
+    const voiceGeneration = voiceGenerationFor(roomId);
+    const { jobController, combined, cleanup } = registerVoiceController(roomId);
+    const stillActive = () => !closed && !jobController.signal.aborted && routeEpochs.get(id) === epoch &&
+      Boolean(voiceGeneration) && roomVoiceGenerations.get(roomId) === voiceGeneration &&
+      usable(current(id)) && state.data.agents[id]?.dmRoomId === roomId;
+    let typingStarted = false;
+    try {
+      if (!await isStrictDirectRoom(agentMxid, roomId, combined) || !stillActive()) return;
+      if (!streamHub.isNodeConnected(agent.nodeId)) {
+        await send(agentMxid, roomId, `${agent.name} is currently offline (node disconnected).`, { thread });
+        return;
+      }
+      if (content.file && !content.url) {
+        await send(agentMxid, roomId, 'Encrypted voice notes are not supported — please send text.', { thread, notice: true });
+        return;
+      }
+      const maxInputBytes = config.vox?.maxInputBytes ?? 25 * 1024 * 1024;
+      const timeoutMs = config.vox?.timeoutMs ?? 90_000;
+      if (typeof content.info?.size === 'number' && content.info.size > maxInputBytes) {
+        await send(agentMxid, roomId, 'Voice note is too large to transcribe — please send text.', { thread, notice: true });
+        return;
+      }
+      if (!text(content.url)) {
+        await send(agentMxid, roomId, 'Could not transcribe that voice note — please send it as text.', { thread, notice: true });
+        return;
+      }
+      let transcript;
+      try {
+        typingStarted = true;
+        await client.setTyping(agentMxid, roomId, true, timeoutMs);
+        if (!stillActive()) return;
+        const downloaded = await client.downloadMedia(agentMxid, content.url, {
+          maxBytes: maxInputBytes,
+          timeoutMs,
+          signal: combined,
+        });
+        if (!stillActive()) return;
+        const mimeType = downloaded.contentType.toLowerCase().startsWith('audio/')
+          ? downloaded.contentType
+          : (typeof content.info?.mimetype === 'string' && content.info.mimetype.trim()
+            ? content.info.mimetype.trim()
+            : downloaded.contentType);
+        const filename = audioFilenameFor(mimeType, content.filename ?? content['org.matrix.msc1767.file']?.name, content.body);
+        transcript = await voice.transcribe({
+          buffer: downloaded.buffer,
+          contentType: mimeType,
+          filename,
+          signal: combined,
+        });
+      } catch (error) {
+        if (!stillActive() || error?.code === 'voice_aborted') return;
+        const notice = error?.code === 'media_too_large'
+          ? 'Voice note is too large to transcribe — please send text.'
+          : 'Could not transcribe that voice note — please send it as text.';
+        await send(agentMxid, roomId, notice, { thread, notice: true }).catch(() => {});
+        return;
+      }
+      if (!stillActive()) return;
+      if (!await isStrictDirectRoom(agentMxid, roomId, combined) || !stillActive()) return;
+      if (!transcript?.text) {
+        await send(agentMxid, roomId, 'Could not transcribe that voice note — please send it as text.', { thread, notice: true });
+        return;
+      }
+      const { dispatched, echoBody } = fitTranscript(transcript.text, thread);
+      if (!dispatched.trim()) {
+        await send(agentMxid, roomId, 'Could not transcribe that voice note — please send it as text.', { thread, notice: true });
+        return;
+      }
+      if (config.vox?.echoTranscript !== false) {
+        await send(agentMxid, roomId, echoBody, { thread, notice: true }).catch(() => {});
+      }
+      if (!stillActive()) return;
+      const latest = current(id);
+      if (!usable(latest)) return;
+      if (dispatch(latest, { roomId, body: dispatched, sender, thread, voiceReply: true, voiceGeneration }) !== true) {
+        await send(agentMxid, roomId, `${latest.name} is currently offline (node disconnected).`, { thread });
+      }
+    } finally {
+      cleanup();
+      if (typingStarted && !closed) void client.setTyping(agentMxid, roomId, false);
+    }
   }
 
   async function handleEvent(event, preempted) {
@@ -492,7 +761,9 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       return bridge?.handleReaction(relation.event_id, relation.key, sender);
     }
     const relation = content?.['m.relates_to'];
-    if (event.type !== 'm.room.message' || relation?.rel_type === 'm.replace' || !['m.text', 'm.notice'].includes(content?.msgtype)) return;
+    if (event.type !== 'm.room.message' || relation?.rel_type === 'm.replace') return;
+    if (content?.msgtype === 'm.audio') return handleAudioMessage(event, relation);
+    if (!['m.text', 'm.notice'].includes(content?.msgtype)) return;
     const body = messageBody(event).trim();
     if (!body) return;
     if (roomId === state.data.inboxRoomId) return inboxMessage(event, body);
@@ -538,19 +809,29 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         state.removePendingLeave(entry);
       }
     }
+    if (event.type === 'm.room.member' && text(event.state_key) && ['invite', 'join'].includes(event.content?.membership)) {
+      const directId = directAgent(roomId);
+      if (directId && event.state_key !== ownerMxid && event.state_key !== state.data.agents[directId]?.mxid) {
+        abortRoomVoice(roomId);
+      }
+    }
     let stopped;
     const entry = stopFences.get(roomId) ?? { token: null, pending: 0 };
+    const directDisconnect = isDirectDisconnect(event);
     if (isStop(event) && roomId !== state.data.inboxRoomId) {
       entry.token = Symbol();
       roomGenerations.delete(roomId);
       stopped = stopRoom(roomId);
+    } else if (directDisconnect) {
+      entry.token = Symbol();
+      abortRoomVoice(roomId);
     }
     const fence = entry.token;
     entry.pending++;
     stopFences.set(roomId, entry);
     pendingEvents++;
     return enqueue(rooms, roomId === state.data.inboxRoomId ? inboxQueue : roomId, () => {
-      if (event.type !== 'm.room.message' || fence === entry.token || isStop(event)) return handleEvent(event, stopped);
+      if (event.type !== 'm.room.message' || fence === entry.token || isStop(event) || directDisconnect) return handleEvent(event, stopped);
     }).catch(() => {}).finally(() => {
       if (!--entry.pending) stopFences.delete(roomId);
       pendingEvents--;
@@ -653,7 +934,13 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
             const chat = dispatchedChats.get(chatId);
             if (chat?.agentId !== agentId || chat.roomId !== roomId || chat.thread !== threadRoot) continue;
             dispatchedChats.delete(chatId);
-            await pair.adapter.onEvent({ ...event, routeMetadata: chat.generation });
+            const routeMetadata = chat.generation || chat.voiceReply
+              ? {
+                ...(chat.generation ? { generation: chat.generation } : {}),
+                ...(chat.voiceReply ? { voiceReply: true, voiceGeneration: chat.voiceGeneration } : {}),
+              }
+              : undefined;
+            await pair.adapter.onEvent({ ...event, ...(routeMetadata ? { routeMetadata } : {}) });
           } else {
             if (event.type === ROUTE_CANCELLED && dispatchedChats.get(event.data.chatId)?.agentId === agentId) dispatchedChats.delete(event.data.chatId);
             await pair.adapter.onEvent(event);
@@ -685,9 +972,11 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     removeOutbound();
     clearInterval(retryTimer);
     controller.abort();
+    for (const roomId of [...voiceControllers.keys()]) abortRoomVoice(roomId);
+    roomVoiceGenerations.clear();
     for (const id of agents.keys()) dispose(id);
     dispatchedChats.clear();
     await Promise.allSettled([new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }), ready, inboxPending,
-      ...rooms.values(), ...outbound.values(), ...lifecycle.values()]);
+      ...rooms.values(), ...outbound.values(), ...lifecycle.values(), ...voiceTasks]);
   })() };
 }

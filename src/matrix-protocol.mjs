@@ -155,3 +155,28 @@ export function buildInboxContent(body, muted, maxBytes = DEFAULT_MAX_CONTENT_BY
     ...(!plainOnly ? markdownFormat(body) : {}),
   }), body, {}, maxBytes);
 }
+
+export function buildVoiceNoteContent({ mxcUrl, size, durationMs, mimetype = 'audio/ogg', threadRoot }) {
+  const rounded = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs) : null;
+  const validDuration = rounded !== null && Number.isSafeInteger(rounded) && rounded > 0;
+  return {
+    msgtype: 'm.audio',
+    body: 'Voice message',
+    url: mxcUrl,
+    info: {
+      mimetype,
+      ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
+      ...(validDuration ? { duration: rounded } : {}),
+    },
+    'org.matrix.msc1767.audio': {
+      ...(validDuration ? { duration: rounded } : {}),
+    },
+    'org.matrix.msc3245.voice': {},
+    ...(threadRoot ? { 'm.relates_to': {
+      rel_type: 'm.thread',
+      event_id: threadRoot,
+      is_falling_back: true,
+      'm.in_reply_to': { event_id: threadRoot },
+    } } : {}),
+  };
+}

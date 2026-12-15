@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -59,22 +59,44 @@ async function listen(cleanups, handler) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function readJson(req) {
+async function readRaw(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
-  return JSON.parse(Buffer.concat(chunks));
+  return Buffer.concat(chunks);
+}
+
+async function readJson(req) {
+  return JSON.parse(await readRaw(req));
 }
 
 async function mockContinuwuity(cleanups, getConfig) {
   const users = new Set(), rooms = [], messages = [], profiles = [], joins = [], leaves = [], invites = [], historyReads = [];
-  const recent = [];
+  const recent = [], media = new Map(), uploaded = [], typing = [];
   const origin = await listen(cleanups, async (req, res) => {
     const url = new URL(req.url, 'http://mock-matrix');
     const user = url.searchParams.get('user_id');
     assert.ok(req.headers.authorization === `Bearer ${getConfig().asToken}`, 'uses the appservice credential');
     assert.notEqual(user, ownerMxid, 'the appservice never impersonates the owner');
     const [, ...segments] = url.pathname.split('/').filter(Boolean);
-    const [client, version, endpoint, ...args] = segments.map(decodeURIComponent);
+    const decoded = segments.map(decodeURIComponent);
+    if (req.method === 'POST' && decoded[0] === 'media' && decoded[1] === 'v3' && decoded[2] === 'upload') {
+      assert.ok(users.has(user), 'uploads use a registered virtual user');
+      const buffer = await readRaw(req);
+      const mxcUrl = `mxc://${serverName}/upload-${uploaded.length + 1}`;
+      const contentType = req.headers['content-type'] || 'application/octet-stream';
+      uploaded.push({ mxcUrl, user, filename: url.searchParams.get('filename'), contentType, buffer });
+      media.set(mxcUrl, { buffer, contentType });
+      return json(res, { content_uri: mxcUrl });
+    }
+    if (req.method === 'GET' && decoded[0] === 'client' && decoded[1] === 'v1' && decoded[2] === 'media' && decoded[3] === 'download') {
+      assert.ok(users.has(user), 'downloads use a registered virtual user');
+      const mxcUrl = `mxc://${decoded[4]}/${decoded[5]}`;
+      const item = media.get(mxcUrl);
+      if (!item) return json(res, { errcode: 'M_NOT_FOUND' }, 404);
+      res.writeHead(200, { 'Content-Type': item.contentType ?? 'audio/ogg' }).end(item.buffer);
+      return;
+    }
+    const [client, version, endpoint, ...args] = decoded;
     assert.deepEqual([client, version], ['client', 'v3']);
     if (req.method === 'POST' && endpoint === 'register') {
       const body = await readJson(req);
@@ -93,11 +115,12 @@ async function mockContinuwuity(cleanups, getConfig) {
     if (req.method === 'POST' && endpoint === 'createRoom') {
       const body = await readJson(req);
       const roomId = `!created-${rooms.length + 1}:${serverName}`;
-      rooms.push({ roomId, user, body });
+      rooms.push({ roomId, user, body, joined: new Set([user, ...(body.invite ?? [])]) });
       return json(res, { room_id: roomId });
     }
     if (req.method === 'POST' && endpoint === 'join') {
       joins.push({ user, roomId: args[0] });
+      rooms.find(room => room.roomId === args[0])?.joined.add(user);
       return json(res, { room_id: args[0] });
     }
     const [roomId, action, type] = args;
@@ -108,11 +131,21 @@ async function mockContinuwuity(cleanups, getConfig) {
     if (req.method === 'POST' && endpoint === 'rooms' && action === 'leave') {
       assert.deepEqual(await readJson(req), {});
       leaves.push({ roomId, user });
+      rooms.find(room => room.roomId === roomId)?.joined.delete(user);
       return json(res, {});
+    }
+    if (req.method === 'GET' && endpoint === 'rooms' && action === 'joined_members') {
+      const room = rooms.find(item => item.roomId === roomId);
+      const members = [...(room?.joined ?? [user])];
+      return json(res, { joined: Object.fromEntries(members.map(member => [member, {}])) });
     }
     if (req.method === 'GET' && endpoint === 'rooms' && action === 'messages') {
       historyReads.push({ roomId, user, query: Object.fromEntries(url.searchParams) });
       return json(res, { chunk: recent });
+    }
+    if (req.method === 'PUT' && endpoint === 'rooms' && action === 'typing') {
+      typing.push({ roomId, user, target: type, ...await readJson(req) });
+      return json(res, {});
     }
     if (req.method === 'PUT' && endpoint === 'rooms' && action === 'send' && type === 'm.room.message') {
       const content = await readJson(req);
@@ -122,7 +155,7 @@ async function mockContinuwuity(cleanups, getConfig) {
     }
     assert.fail(`Unexpected Matrix request: ${req.method} ${endpoint}/${args.join('/')}`);
   });
-  return { origin, users, rooms, messages, profiles, joins, leaves, invites, historyReads, recent,
+  return { origin, users, rooms, messages, profiles, joins, leaves, invites, historyReads, recent, media, uploaded, typing,
     dm: name => rooms.find(room => room.user === mxid(name))?.roomId };
 }
 
@@ -178,7 +211,7 @@ async function mockOpenCode(cleanups, sessions) {
   };
 }
 
-async function fixture(t) {
+async function fixture(t, { matrixOverrides } = {}) {
   const root = mkdtempSync('/tmp/opencode/matrix-gateway-e2e-');
   const cleanups = [() => rmSync(root, { recursive: true, force: true })];
   t.after(async () => {
@@ -191,6 +224,11 @@ async function fixture(t) {
   let config;
   const matrix = await mockContinuwuity(cleanups, () => config);
   initMatrixConfig({ stateDir: root, homeserverUrl: matrix.origin, serverName, ownerMxid, appservicePort: 0 });
+  if (matrixOverrides) {
+    const configPath = join(root, 'matrix.json');
+    const merged = { ...JSON.parse(readFileSync(configPath, 'utf8')), ...matrixOverrides };
+    writeFileSync(configPath, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
+  }
   config = loadMatrixConfig(join(root, 'matrix.json'));
   const storeFile = join(root, 'relay.sqlite'), stateFile = join(root, 'matrix-state.json');
   const backend = await startBackend({ database: storeFile, ageOutIntervalMs: 0 });
@@ -609,4 +647,136 @@ test('Matrix gateway: real Backend and NodeStreamClient with loopback Matrix and
     await assert.rejects(postV2(), { status: 403, code: 'remote_disabled' });
     assert.equal(openCode.prompts.length, nextPrompt + 1, '/disconnect is not forwarded as a prompt');
   });
+});
+
+test('Matrix gateway voice notes E2E: real Backend, NodeStreamClient, loopback OpenCode, mock Continuwuity and vox/style', { timeout: 60_000 }, async t => {
+  const voiceCleanups = [];
+  t.after(async () => {
+    const errors = [];
+    for (const close of voiceCleanups.reverse()) {
+      try { await close(); } catch (error) { errors.push(error); }
+    }
+    if (errors.length) throw new AggregateError(errors, 'Voice mock cleanup failed');
+  });
+  const sttCalls = [], ttsCalls = [], styleCalls = [];
+  const ttsPayload = Buffer.from('OggS-e2e-lisa-voice-reply');
+  const voxOrigin = await listen(voiceCleanups, async (req, res) => {
+    const raw = await readRaw(req);
+    if (req.method === 'POST' && req.url === '/v1/audio/transcriptions') {
+      sttCalls.push({ headers: req.headers, body: raw });
+      return json(res, { text: 'Check the build and report back', language: 'en', duration_s: 2.1 });
+    }
+    if (req.method === 'POST' && req.url === '/v1/audio/speech') {
+      const body = JSON.parse(raw.toString('utf8'));
+      ttsCalls.push({ headers: req.headers, body });
+      res.writeHead(200, { 'Content-Type': 'audio/ogg', 'X-Vox-Audio-Duration-S': '3.4' }).end(ttsPayload);
+      return;
+    }
+    assert.fail(`Unexpected vox request: ${req.method} ${req.url}`);
+  });
+  const styleOrigin = await listen(voiceCleanups, async (req, res) => {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/v1/chat/completions');
+    const body = await readJson(req);
+    styleCalls.push({ headers: req.headers, body });
+    return json(res, {
+      choices: [{ message: { content: 'Good news, the build compiled cleanly and every single integration test passed.' } }],
+    });
+  });
+
+  const f = await fixture(t, {
+    matrixOverrides: {
+      vox: {
+        enabled: true,
+        baseUrl: voxOrigin,
+        style: { baseUrl: `${styleOrigin}/v1` },
+      },
+    },
+  });
+  const { matrix, openCode, store, enrol, bind, refresh, txn, event, message, output, prompt, startTurn, turn } = f;
+
+  enrol('lisa', true);
+  bind('lisa');
+  const greeting = await until(() => matrix.messages.find(item => item.user === mxid('lisa') && item.content.body.startsWith('Hey Quintin')), 'Lisa greeting');
+  const dm = greeting.roomId;
+  await refresh();
+  await until(() => openCode.streams.size === 1 && f.streamHub.isNodeConnected(node.id), 'OpenCode and backend SSE');
+
+  const before = f.rows();
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+
+  // Real DM voice note round-trip: m.audio -> authenticated download -> STT -> OpenCode V2 multi-step -> m.text + styled m.audio.
+  const inboundMxc = `mxc://${serverName}/voice-in-1`;
+  const inboundBytes = Buffer.from('OggS-owner-voice-note');
+  matrix.media.set(inboundMxc, { buffer: inboundBytes, contentType: 'audio/ogg; codecs=opus' });
+
+  await txn(event(dm, 'm.room.message', {
+    msgtype: 'm.audio',
+    body: 'Voice message',
+    url: inboundMxc,
+    info: { mimetype: 'audio/ogg', size: inboundBytes.length },
+  }));
+
+  const voicePrompt = await prompt(0);
+  assert.equal(voicePrompt.sessionID, 'ses_lisa');
+  assert.equal(voicePrompt.text, 'Check the build and report back');
+  assert.equal(voicePrompt.metadata.matrixRoomId, dm);
+
+  const transcriptNotice = await output(dm, '🎙️ Check the build and report back');
+  assert.equal(transcriptNotice.content.msgtype, 'm.notice');
+  assert.equal(sttCalls.length, 1);
+
+  const emitStep1 = startTurn(voicePrompt);
+  emitStep1('session.text.delta', { ordinal: 0, delta: 'Step 1: build compiled cleanly.' });
+  emitStep1('session.step.ended', { finish: 'tool-calls', cost: 0.001, tokens: { input: 10, output: 6 } });
+  await output(dm, 'Step 1: build compiled cleanly.');
+
+  const step2MessageID = 'msg_fixture_step2';
+  openCode.emit('ses_lisa', 'session.step.started', { assistantMessageID: step2MessageID, model: { id: 'fixture-model' } });
+  openCode.emit('ses_lisa', 'session.text.delta', { assistantMessageID: step2MessageID, ordinal: 0, delta: 'Step 2: all 42 tests passed.' });
+  openCode.emit('ses_lisa', 'session.step.ended', { assistantMessageID: step2MessageID, finish: 'stop', cost: 0.001, tokens: { input: 12, output: 8 } });
+  await output(dm, 'Step 2: all 42 tests passed.');
+
+  const voiceReply = await until(() => matrix.messages.find(item => item.roomId === dm && item.content.msgtype === 'm.audio'), 'outbound MSC3245 m.audio reply');
+  assert.equal(styleCalls.length, 1);
+  assert.match(styleCalls[0].body.messages[0].content, /Lisa Simpson/);
+  assert.equal(styleCalls[0].body.messages[1].content, 'Step 1: build compiled cleanly.\n\nStep 2: all 42 tests passed.');
+  assert.equal(ttsCalls.length, 1);
+  assert.deepEqual(ttsCalls[0].body, {
+    input: 'Good news, the build compiled cleanly and every single integration test passed.',
+    voice: 'lisa',
+    response_format: 'ogg',
+  });
+  assert.equal('model' in ttsCalls[0].body, false);
+  assert.equal('emotion' in ttsCalls[0].body, false);
+  assert.equal(matrix.uploaded.length, 1);
+  assert.deepEqual(matrix.uploaded[0].buffer, ttsPayload);
+  assert.deepEqual(voiceReply.content, {
+    msgtype: 'm.audio',
+    body: 'Voice message',
+    url: matrix.uploaded[0].mxcUrl,
+    info: { mimetype: 'audio/ogg', size: ttsPayload.length, duration: 3400 },
+    'org.matrix.msc1767.audio': { duration: 3400 },
+    'org.matrix.msc3245.voice': {},
+  });
+
+  // Plain text prompt triggers zero additional voice calls.
+  await txn(message(dm, 'Text-only follow-up'));
+  const textPrompt = await prompt(1);
+  assert.equal(textPrompt.text, 'Text-only follow-up');
+  await turn(textPrompt, 'Text-only reply', dm);
+  await delay(40);
+  assert.equal(sttCalls.length, 1);
+  assert.equal(styleCalls.length, 1);
+  assert.equal(ttsCalls.length, 1);
+  assert.equal(matrix.uploaded.length, 1);
+  assert.equal(matrix.messages.filter(item => item.content.msgtype === 'm.audio').length, 1);
+
+  // Zero SQLite writes/schema changes and zero transcript leakage into matrix-state.json.
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.deepEqual(f.rows(), before, 'voice note and text turns stay ephemeral with zero SQLite writes');
+  const routing = JSON.stringify(f.routing());
+  for (const leak of ['Check the build and report back', 'Step 1: build compiled cleanly.', 'all 42 tests passed']) {
+    assert.equal(routing.includes(leak), false);
+  }
 });

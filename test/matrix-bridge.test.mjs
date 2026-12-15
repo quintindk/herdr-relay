@@ -581,7 +581,7 @@ test('group routes lock at step start, continue across non-final stops, and reve
   assert.equal(roots.length, 0);
   assert.ok(frames.every(f => f.roomId === group && !('m.relates_to' in f.content)));
   assert.deepEqual(completed.at(-1), { agentId: 'agent-1', roomId: group, threadRoot: null,
-    sessionId: sessionID, messageId: 'second', finalText: '@peer reply', final: true });
+    sessionId: sessionID, messageId: 'second', finalText: '@peer reply', executionTexts: ['Thinking', '@peer reply'], final: true });
   await emit('session.text.ended', { assistantMessageID: 'desktop', ordinal: 0, text: 'Desktop' });
   await emit('session.step.ended', { assistantMessageID: 'desktop', finish: 'stop' });
   assert.equal(frames.at(-1).roomId, dm);
@@ -697,12 +697,80 @@ test('empty final group step sends no frames and reports the preceding text, thr
   assert.equal(roots.length, 0);
   assert.equal(frames[0].content['m.relates_to'].event_id, threadRoot);
   assert.deepEqual(completed.at(-1), { agentId: 'agent-1', roomId: group, threadRoot,
-    sessionId: sessionID, messageId: 'empty', finalText: '@peer check this', final: true, routeMetadata });
+    sessionId: sessionID, messageId: 'empty', finalText: '@peer check this', executionTexts: ['@peer check this'], final: true, routeMetadata });
 
   await emit('session.step.started', { assistantMessageID: 'unrelated' });
   await emit('session.step.ended', { assistantMessageID: 'unrelated', finish: 'stop' });
   assert.equal(completed.length, 2, 'an entirely silent execution must not inherit the earlier group emission');
   assert.equal(roots.length, 0);
+});
+
+test('executionTexts accumulates non-empty multi-step text, survives an empty final step, bounds length and resets between executions', async t => {
+  const { bridge, emit, completed } = harness(t);
+  const routeMetadata = { voiceReply: true };
+  bridge.activateRoute(sessionID, { roomId: dm, threadRoot: '$voice-thread', chatId: 'voice-1', metadata: routeMetadata });
+  await emit('session.step.started', { assistantMessageID: 'step-1' });
+  await emit('session.text.ended', { assistantMessageID: 'step-1', ordinal: 0, text: 'Step one result.' });
+  await emit('session.step.ended', { assistantMessageID: 'step-1', finish: 'tool-calls' });
+  await emit('session.step.started', { assistantMessageID: 'step-2' });
+  await emit('session.text.ended', { assistantMessageID: 'step-2', ordinal: 0, text: '   ' });
+  await emit('session.step.ended', { assistantMessageID: 'step-2', finish: 'tool-calls' });
+  await emit('session.step.started', { assistantMessageID: 'step-3' });
+  await emit('session.text.ended', { assistantMessageID: 'step-3', ordinal: 0, text: 'Step three summary.' });
+  await emit('session.step.ended', { assistantMessageID: 'step-3', finish: 'tool-calls' });
+  await emit('session.step.started', { assistantMessageID: 'step-4' });
+  await emit('session.step.ended', { assistantMessageID: 'step-4', finish: 'stop' });
+
+  assert.deepEqual(completed.map(item => [item.final, item.finalText, item.executionTexts]), [
+    [false, 'Step one result.', ['Step one result.']],
+    [false, '   ', ['Step one result.']],
+    [false, 'Step three summary.', ['Step one result.', 'Step three summary.']],
+    [true, 'Step three summary.', ['Step one result.', 'Step three summary.']],
+  ]);
+  assert.deepEqual(completed.at(-1).routeMetadata, routeMetadata);
+
+  // Next execution starts with a fresh executionTexts list and caps at 32 entries.
+  for (let i = 1; i <= 35; i++) {
+    const id = `bound-${i}`;
+    await emit('session.step.started', { assistantMessageID: id });
+    await emit('session.text.ended', { assistantMessageID: id, ordinal: 0, text: `Part ${i}` });
+    await emit('session.step.ended', { assistantMessageID: id, finish: i === 35 ? 'stop' : 'tool-calls' });
+  }
+  const bounded = completed.at(-1);
+  assert.equal(bounded.final, true);
+  assert.equal(bounded.finalText, 'Part 35');
+  assert.equal(bounded.executionTexts.length, 32);
+  assert.equal(bounded.executionTexts[0], 'Part 4');
+  assert.equal(bounded.executionTexts.at(-1), 'Part 35');
+});
+
+test('executionTexts bounds aggregate character size at 32768 while preserving full finalText and streamed frames', async t => {
+  const { emit, frames, completed } = harness(t);
+  // 4 steps of 12,000 chars each: oldest entries are evicted so total <= 32,768 chars.
+  for (let i = 1; i <= 4; i++) {
+    const id = `chunk-${i}`;
+    const body = String(i).repeat(12_000);
+    await emit('session.step.started', { assistantMessageID: id });
+    await emit('session.text.ended', { assistantMessageID: id, ordinal: 0, text: body });
+    await emit('session.step.ended', { assistantMessageID: id, finish: i === 4 ? 'stop' : 'tool-calls' });
+  }
+  const multi = completed.at(-1);
+  assert.equal(multi.finalText, '4'.repeat(12_000));
+  assert.deepEqual(multi.executionTexts, ['3'.repeat(12_000), '4'.repeat(12_000)]);
+  assert.ok(multi.executionTexts.reduce((sum, item) => sum + item.length, 0) <= 32_768);
+  assert.deepEqual(frames.map(frame => frame.event.text), ['1', '2', '3', '4'].map(digit => digit.repeat(12_000)));
+
+  // A single 40,000-char step with a surrogate pair at the 32,768 boundary clips executionTexts cleanly
+  // without altering finalText.
+  const huge = `${'a'.repeat(32_767)}🚀${'b'.repeat(7_231)}`;
+  await emit('session.step.started', { assistantMessageID: 'huge-step' });
+  await emit('session.text.ended', { assistantMessageID: 'huge-step', ordinal: 0, text: huge });
+  await emit('session.step.ended', { assistantMessageID: 'huge-step', finish: 'stop' });
+  const single = completed.at(-1);
+  assert.equal(single.finalText, huge);
+  assert.equal(single.executionTexts.length, 1);
+  assert.equal(single.executionTexts[0], 'a'.repeat(32_767));
+  assert.equal(single.executionTexts[0].isWellFormed(), true);
 });
 
 test('all execution terminal envelopes flush text and release the active route without dropping queued wakes', async t => {

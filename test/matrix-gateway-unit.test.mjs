@@ -42,18 +42,50 @@ async function until(read, label = 'expected Matrix side effect', timeoutMs = 30
 }
 
 async function homeserver(t, config) {
-  const calls = [], sent = [], rooms = [], users = new Set();
-  const control = { recent: null, before: null, afterCreate: null, invite: null, leave: null, inviteOnly: new Map() };
+  const calls = [], sent = [], rooms = [], users = new Set(), media = new Map(), uploaded = [];
+  const control = { recent: null, before: null, afterCreate: null, invite: null, leave: null, inviteOnly: new Map(), upload: null, download: null, joinedMembers: null };
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://matrix.test');
-      const route = url.pathname.replace('/_matrix/client/v3', '');
       const user = url.searchParams.get('user_id');
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
-      calls.push({ route, user, body, query: url.searchParams, method: req.method });
+      const raw = Buffer.concat(chunks);
       const reply = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+      if (url.pathname === '/_matrix/media/v3/upload' && req.method === 'POST') {
+        calls.push({ route: url.pathname, user, body: raw, query: url.searchParams, method: req.method });
+        if (req.headers.authorization !== `Bearer ${config.asToken}` || user === ownerMxid) return reply(403, { errcode: 'M_FORBIDDEN' });
+        if (control.before) await control.before({ route: url.pathname, user, body: raw });
+        if (control.upload) {
+          const result = await control.upload({ user, filename: url.searchParams.get('filename'), contentType: req.headers['content-type'], buffer: raw });
+          return reply(...result);
+        }
+        const mxcUrl = `mxc://${serverName}/up${uploaded.length + 1}`;
+        const entry = { mxcUrl, user, filename: url.searchParams.get('filename'), contentType: req.headers['content-type'], buffer: raw };
+        uploaded.push(entry);
+        media.set(mxcUrl, { buffer: raw, contentType: entry.contentType || 'application/octet-stream' });
+        return reply(200, { content_uri: mxcUrl });
+      }
+      const downloadMatch = /^\/_matrix\/client\/v1\/media\/download\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+      if (downloadMatch && req.method === 'GET') {
+        const mxcUrl = `mxc://${decodeURIComponent(downloadMatch[1])}/${decodeURIComponent(downloadMatch[2])}`;
+        calls.push({ route: url.pathname, user, body: null, query: url.searchParams, method: req.method });
+        if (req.headers.authorization !== `Bearer ${config.asToken}` || user === ownerMxid) return reply(403, { errcode: 'M_FORBIDDEN' });
+        if (control.before) await control.before({ route: url.pathname, user, body: null });
+        if (control.download) {
+          const custom = await control.download({ mxcUrl, user, res });
+          if (custom === 'handled') return;
+        }
+        const item = media.get(mxcUrl);
+        if (!item) return reply(404, { errcode: 'M_NOT_FOUND' });
+        const headers = { 'Content-Type': item.contentType ?? 'audio/ogg' };
+        if (item.contentLength !== undefined) headers['Content-Length'] = String(item.contentLength);
+        res.writeHead(item.status ?? 200, headers).end(item.buffer);
+        return;
+      }
+      const route = url.pathname.replace('/_matrix/client/v3', '');
+      const body = raw.length ? JSON.parse(raw) : null;
+      calls.push({ route, user, body, query: url.searchParams, method: req.method });
       if (req.headers.authorization !== `Bearer ${config.asToken}` || user === ownerMxid) return reply(403, { errcode: 'M_FORBIDDEN' });
       if (control.before) await control.before({ route, user, body });
       if (route === '/register') {
@@ -66,7 +98,7 @@ async function homeserver(t, config) {
           return reply(400, { errcode: 'M_ROOM_IN_USE' });
         }
         const roomId = `!room${rooms.length + 1}:${serverName}`;
-        const created = { id: roomId, user, body };
+        const created = { id: roomId, user, body, joined: new Set([user, ...(body.invite ?? [])]) };
         rooms.push(created);
         if (control.afterCreate?.(created) === 'drop') return res.destroy();
         return reply(200, { room_id: roomId });
@@ -76,13 +108,25 @@ async function homeserver(t, config) {
         const existing = rooms.find(room => `#${room.body.room_alias_name}:${serverName}` === alias);
         return existing ? reply(200, { room_id: existing.id }) : reply(404, { errcode: 'M_NOT_FOUND' });
       }
-      const match = /^\/rooms\/([^/]+)\/(send\/m.room.message\/[^/]+|messages|invite|leave)$/.exec(route);
+      const match = /^\/rooms\/([^/]+)\/(send\/m.room.message\/[^/]+|messages|invite|leave|joined_members)$/.exec(route);
       if (match) {
         const roomId = decodeURIComponent(match[1]);
         if (match[2] === 'messages') return reply(200, { chunk: control.recent ?? [] });
+        if (match[2] === 'joined_members') {
+          if (control.joinedMembers) {
+            const result = await control.joinedMembers({ roomId, user });
+            return reply(...result);
+          }
+          const room = rooms.find(item => item.id === roomId);
+          const members = room ? [...room.joined] : [user];
+          return reply(200, { joined: Object.fromEntries(members.map(member => [member, {}])) });
+        }
         if (match[2] === 'invite' || match[2] === 'leave') {
           const result = control[match[2]]?.({ roomId, user, body }) ?? [200, {}];
-          if (match[2] === 'leave' && result[0] === 200) control.inviteOnly.get(roomId)?.delete(user);
+          if (match[2] === 'leave' && result[0] === 200) {
+            control.inviteOnly.get(roomId)?.delete(user);
+            rooms.find(item => item.id === roomId)?.joined.delete(user);
+          }
           if (typeof result[1] === 'string') return res.writeHead(result[0], { 'Content-Type': 'text/plain' }).end(result[1]);
           return reply(...result);
         }
@@ -96,6 +140,7 @@ async function homeserver(t, config) {
           return reply(403, { errcode: 'M_FORBIDDEN', error: 'An invitation is required' });
         }
         membership?.set(user, 'joined');
+        rooms.find(item => item.id === roomId)?.joined.add(user);
         return reply(200, { room_id: roomId });
       }
       if (route.startsWith('/profile/') || route.includes('/typing/')) return reply(200, {});
@@ -104,7 +149,9 @@ async function homeserver(t, config) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  return { url: `http://127.0.0.1:${server.address().port}`, calls, control, sent, rooms, users };
+  const addMember = (roomId, member) => rooms.find(item => item.id === roomId)?.joined.add(member);
+  const removeMember = (roomId, member) => rooms.find(item => item.id === roomId)?.joined.delete(member);
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, control, sent, rooms, users, media, uploaded, addMember, removeMember };
 }
 
 async function fixture(t, initialAgents = [], setup = () => {}, matrixOptions) {
@@ -160,6 +207,7 @@ async function fixture(t, initialAgents = [], setup = () => {}, matrixOptions) {
   };
   const event = (type, roomId, content, fields = {}) => ({ type, room_id: roomId, sender: ownerMxid, event_id: `$human${++next}`, content, ...fields });
   const message = (roomId, body, extra, fields) => event('m.room.message', roomId, { msgtype: 'm.text', body, ...extra }, fields);
+  const audio = (roomId, content, fields) => event('m.room.message', roomId, { msgtype: 'm.audio', body: 'Voice message', ...content }, fields);
   const invite = (roomId, name) => {
     hs.control.inviteOnly.get(roomId)?.set(mxid(name), 'invited');
     return event('m.room.member', roomId, { membership: 'invite' }, { state_key: mxid(name) });
@@ -170,24 +218,28 @@ async function fixture(t, initialAgents = [], setup = () => {}, matrixOptions) {
   const flag = (body, room) => hs.sent.find(item => item.content.body.includes(body) && (!room || item.roomId === room));
   const emit = (name, ...events) => streamHub.ingestOutbound(node.id, { agentId: name, sessionId: `ses_${name}`, events });
   const v2 = (name, type, data) => ({ type, data: { sessionID: `ses_${name}`, ...data } });
-  const turn = (name, body, { emptyFinal = false } = {}) => {
+  const turn = (name, body, { emptyFinal = false, steps = null } = {}) => {
     const prompt = nativeQueues.get(name)?.shift();
     if (prompt) {
       emit(name, v2(name, 'relay.route.activated', prompt));
       emit(name, v2(name, 'session.inbox.delivered', { inboxID: prompt.promptMessageID }));
     }
-    const assistantMessageID = `msg${++next}`;
-    emit(name, v2(name, 'session.step.started', { assistantMessageID }));
-    emit(name, v2(name, 'session.text.ended', { assistantMessageID, ordinal: 0, text: body }));
     const usage = { cost: 0.0012346, tokens: { input: 37, output: 12 } };
-    emit(name, v2(name, 'session.step.ended', { assistantMessageID, finish: emptyFinal ? 'tool-calls' : 'stop', ...usage }));
+    const list = steps ?? [body];
+    for (let i = 0; i < list.length; i++) {
+      const assistantMessageID = `msg${++next}`;
+      const isLast = i === list.length - 1;
+      emit(name, v2(name, 'session.step.started', { assistantMessageID }));
+      emit(name, v2(name, 'session.text.ended', { assistantMessageID, ordinal: 0, text: list[i] }));
+      emit(name, v2(name, 'session.step.ended', { assistantMessageID, finish: !isLast || emptyFinal ? 'tool-calls' : 'stop', ...usage }));
+    }
     if (emptyFinal) {
       const assistantMessageID = `msg${++next}`;
       emit(name, v2(name, 'session.step.started', { assistantMessageID }),
         v2(name, 'session.step.ended', { assistantMessageID, finish: 'stop', ...usage }));
     }
   };
-  return { stateFile, store, config, hs, streamHub, command, enrol, actions, attempts, transport, gateway, restart, txn, event, message, invite, reaction, dm, flag, turn, emit, v2 };
+  return { dir, stateFile, store, config, hs, streamHub, command, enrol, actions, attempts, transport, gateway, restart, txn, event, message, audio, invite, reaction, dm, flag, turn, emit, v2 };
 }
 
 test('Matrix init writes private configs, protects existing files and CLI never prints tokens', t => {
@@ -1062,4 +1114,743 @@ test('a homeserver outage does not block backend startup and later activity reco
   command('enrol', 'agent.enrol', { id: 'lisa', nodeId: node.id, name: 'Lisa', directory: '/trusted/lisa', remote: true });
   await until(() => hs.sent.find(item => item.content.body.startsWith('Hey Quintin — Lisa')));
   assert.equal(hs.rooms[0].user, mxid('lisa'));
+});
+
+async function mockVoiceServices(t) {
+  const sttCalls = [], ttsCalls = [], styleCalls = [];
+  const state = {
+    sttStatus: 200,
+    sttText: 'Check the deployment status',
+    sttDelay: null,
+    ttsStatus: 200,
+    ttsAudio: Buffer.from('OggS-synthesised-voice-note'),
+    ttsContentType: 'audio/ogg',
+    ttsDuration: '2.75',
+    ttsDelay: null,
+    styleStatus: 200,
+    styleContent: 'I checked the deployment and all twelve tests passed.',
+    styleDelay: null,
+  };
+  const readRaw = async req => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  };
+  const voxServer = createServer(async (req, res) => {
+    try {
+      const raw = await readRaw(req);
+      if (req.url === '/v1/audio/transcriptions' && req.method === 'POST') {
+        const entry = { headers: req.headers, body: raw, aborted: false };
+        res.once('close', () => { if (!res.writableEnded) entry.aborted = true; });
+        sttCalls.push(entry);
+        if (state.sttDelay) await state.sttDelay(entry);
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(state.sttStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(state.sttStatus === 200 ? { text: state.sttText, language: 'en', duration_s: 1.8 } : { error: 'stt unavailable' }));
+        return;
+      }
+      if (req.url === '/v1/audio/speech' && req.method === 'POST') {
+        const entry = { headers: req.headers, body: JSON.parse(raw.toString('utf8')), aborted: false };
+        res.once('close', () => { if (!res.writableEnded) entry.aborted = true; });
+        ttsCalls.push(entry);
+        if (state.ttsDelay) await state.ttsDelay(entry);
+        if (res.destroyed || res.writableEnded) return;
+        const headers = { 'Content-Type': state.ttsContentType };
+        if (state.ttsDuration !== null) headers['X-Vox-Audio-Duration-S'] = state.ttsDuration;
+        res.writeHead(state.ttsStatus, headers);
+        res.end(state.ttsStatus === 200 ? state.ttsAudio : JSON.stringify({ error: 'tts unavailable' }));
+        return;
+      }
+      res.writeHead(404).end();
+    } catch { if (!res.headersSent) res.writeHead(500); res.end(); }
+  });
+  const styleServer = createServer(async (req, res) => {
+    try {
+      const raw = await readRaw(req);
+      if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+        const entry = { headers: req.headers, body: JSON.parse(raw.toString('utf8')), aborted: false };
+        res.once('close', () => { if (!res.writableEnded) entry.aborted = true; });
+        styleCalls.push(entry);
+        if (state.styleDelay) await state.styleDelay(entry);
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(state.styleStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(state.styleStatus === 200
+          ? { choices: [{ message: { content: state.styleContent } }] }
+          : { error: 'llm unavailable' }));
+        return;
+      }
+      res.writeHead(404).end();
+    } catch { if (!res.headersSent) res.writeHead(500); res.end(); }
+  });
+  await Promise.all([
+    new Promise(resolve => voxServer.listen(0, '127.0.0.1', resolve)),
+    new Promise(resolve => styleServer.listen(0, '127.0.0.1', resolve)),
+  ]);
+  t.after(async () => {
+    await Promise.all([
+      new Promise(resolve => { voxServer.close(resolve); voxServer.closeAllConnections(); }),
+      new Promise(resolve => { styleServer.close(resolve); styleServer.closeAllConnections(); }),
+    ]);
+  });
+  const voxUrl = `http://127.0.0.1:${voxServer.address().port}`;
+  const styleUrl = `http://127.0.0.1:${styleServer.address().port}/v1`;
+  return {
+    voxUrl, styleUrl, sttCalls, ttsCalls, styleCalls, state,
+    voxConfig: (overrides = {}) => ({
+      enabled: true,
+      baseUrl: voxUrl,
+      ...overrides,
+      style: { baseUrl: styleUrl, ...(overrides.style ?? {}) },
+    }),
+  };
+}
+
+test('DM voice note round-trip handles multi-step text, persona styling, TTS, MSC3245 flat and threaded replies', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip1 = `mxc://${serverName}/clip1`;
+  const clip2 = `mxc://${serverName}/clip2`;
+  const oggInput = Buffer.from('OggS-inbound-voice-note');
+  f.hs.media.set(clip1, { buffer: oggInput, contentType: 'audio/ogg; codecs=opus' });
+  f.hs.media.set(clip2, { buffer: oggInput, contentType: 'application/octet-stream' });
+
+  // 1. Flat timeline DM voice note with multi-step reply (including empty final step).
+  await f.txn([f.audio(room, { url: clip1, info: { mimetype: 'audio/ogg', size: oggInput.length } })]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === 'Check the deployment status'));
+  const echo = await until(() => f.flag('🎙️ Check the deployment status', room));
+  assert.equal(echo.content.msgtype, 'm.notice');
+  assert.ok(!('m.relates_to' in echo.content));
+  assert.equal(f.hs.calls.filter(call => call.route === `/_matrix/client/v1/media/download/${serverName}/clip1`).length, 1);
+
+  f.turn('lisa', null, { steps: ['Step one: checked cluster health.', 'Step two: all 12 tests passed.'], emptyFinal: true });
+  await until(() => f.flag('Step two: all 12 tests passed.', room));
+  const voiceReply = await until(() => f.hs.sent.find(item => item.roomId === room && item.content.msgtype === 'm.audio'));
+
+  assert.equal(voice.styleCalls.length, 1);
+  assert.match(voice.styleCalls[0].body.messages[0].content, /Lisa Simpson/);
+  assert.equal(voice.styleCalls[0].body.messages[1].content, 'Step one: checked cluster health.\n\nStep two: all 12 tests passed.');
+  assert.equal(voice.ttsCalls.length, 1);
+  assert.deepEqual(voice.ttsCalls[0].body, {
+    input: 'I checked the deployment and all twelve tests passed.',
+    voice: 'lisa',
+    response_format: 'ogg',
+  });
+  assert.equal('model' in voice.ttsCalls[0].body, false);
+  assert.equal('emotion' in voice.ttsCalls[0].body, false);
+  assert.equal(f.hs.uploaded.length, 1);
+  assert.equal(f.hs.uploaded[0].filename, 'voice.ogg');
+  assert.equal(f.hs.uploaded[0].contentType, 'audio/ogg');
+  assert.deepEqual(f.hs.uploaded[0].buffer, voice.state.ttsAudio);
+  assert.deepEqual(voiceReply.content, {
+    msgtype: 'm.audio',
+    body: 'Voice message',
+    url: f.hs.uploaded[0].mxcUrl,
+    info: { mimetype: 'audio/ogg', size: voice.state.ttsAudio.length, duration: 2750 },
+    'org.matrix.msc1767.audio': { duration: 2750 },
+    'org.matrix.msc3245.voice': {},
+  });
+
+  // 2. Threaded DM voice note preserves thread on transcript notice, text reply and m.audio reply.
+  voice.state.sttText = 'Follow up inside this thread';
+  voice.state.styleContent = 'All good in the thread too.';
+  const threadRoot = '$thread-root-1';
+  await f.txn([f.audio(room, {
+    url: clip2,
+    info: { mimetype: 'audio/mp4', size: oggInput.length },
+    'm.relates_to': { rel_type: 'm.thread', event_id: threadRoot },
+  })]);
+  await until(() => f.actions.some(action => action.body === 'Follow up inside this thread'));
+  const threadedEcho = await until(() => f.flag('🎙️ Follow up inside this thread', room));
+  assert.equal(threadedEcho.content['m.relates_to'].rel_type, 'm.thread');
+  assert.equal(threadedEcho.content['m.relates_to'].event_id, threadRoot);
+  assert.match(voice.sttCalls[1].body.toString('utf8'), /filename="audio\.m4a"/);
+
+  f.turn('lisa', 'Threaded text reply');
+  const threadedAudio = await until(() => f.hs.sent.filter(item => item.roomId === room && item.content.msgtype === 'm.audio')[1]);
+  assert.equal(threadedAudio.content['m.relates_to'].rel_type, 'm.thread');
+  assert.equal(threadedAudio.content['m.relates_to'].event_id, threadRoot);
+});
+
+test('DM text prompt triggers zero voice calls and interleaved voice/text FIFO replies match exact prompts', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/fifo1`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-fifo'), contentType: 'audio/ogg' });
+
+  // Plain DM m.text -> zero voice calls.
+  await f.txn([f.message(room, 'Plain text prompt')]);
+  await until(() => f.actions.some(action => action.body === 'Plain text prompt'));
+  f.turn('lisa', 'Plain text reply');
+  await until(() => f.flag('Plain text reply', room));
+  await delay(30);
+  assert.equal(voice.sttCalls.length, 0);
+  assert.equal(voice.styleCalls.length, 0);
+  assert.equal(voice.ttsCalls.length, 0);
+  assert.equal(f.hs.uploaded.length, 0);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
+
+  // Interleaved FIFO: voice note followed immediately by text message.
+  voice.state.sttText = 'Voice prompt first';
+  voice.state.styleContent = 'Spoken answer for the voice prompt.';
+  await f.txn([f.audio(room, { url: clip }), f.message(room, 'Text prompt second')]);
+  await until(() => f.actions.filter(action => action.type === 'agent.chat').length === 3);
+  assert.deepEqual(f.actions.slice(-2).map(action => action.body), ['Voice prompt first', 'Text prompt second']);
+
+  f.turn('lisa', 'Reply to voice prompt');
+  f.turn('lisa', 'Reply to text prompt');
+  await until(() => f.flag('Reply to text prompt', room));
+  await until(() => f.hs.sent.filter(item => item.roomId === room && item.content.msgtype === 'm.audio').length === 1);
+  await delay(30);
+  assert.equal(voice.styleCalls.length, 1);
+  assert.equal(voice.styleCalls[0].body.messages[1].content, 'Reply to voice prompt');
+  assert.equal(voice.ttsCalls.length, 1);
+  assert.equal(f.hs.uploaded.length, 1);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 1);
+});
+
+test('shared rooms and #inbox ignore m.audio events completely', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa', 'smithers'], undefined, { vox: voice.voxConfig() });
+  const shared = `!shared-voice:${serverName}`;
+  const inbox = f.dm('inbox');
+  const clip = `mxc://${serverName}/ignored`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-ignored'), contentType: 'audio/ogg' });
+
+  await f.txn([
+    f.invite(shared, 'lisa'),
+    f.invite(shared, 'smithers'),
+    f.audio(shared, { url: clip }),
+    f.message(shared, 'Shared text sentinel'),
+    f.audio(inbox, { url: clip }),
+    f.message(inbox, '/mute'),
+  ]);
+  await until(() => f.actions.some(action => action.body === 'Shared text sentinel') && f.flag('[inbox muted]', inbox));
+  assert.equal(f.hs.calls.filter(call => call.route.startsWith('/_matrix/client/v1/media/download/')).length, 0);
+  assert.equal(voice.sttCalls.length, 0);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
+});
+
+test('inbound voice guards handle offline nodes, encrypted media, oversized clips, STT failures and empty transcripts', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig({ maxInputBytes: 64 }) });
+  const room = f.dm('lisa');
+  const smallClip = `mxc://${serverName}/small`;
+  const bigClip = `mxc://${serverName}/big`;
+  f.hs.media.set(smallClip, { buffer: Buffer.from('OggS-small'), contentType: 'audio/ogg' });
+  f.hs.media.set(bigClip, { buffer: Buffer.alloc(128, 0x41), contentType: 'audio/ogg' });
+
+  // Offline node short-circuits before media download or STT.
+  f.transport.connected = false;
+  await f.txn([f.audio(room, { url: smallClip, 'm.relates_to': { rel_type: 'm.thread', event_id: '$off-thread' } })]);
+  const offline = await until(() => f.flag('lisa is currently offline (node disconnected).', room));
+  assert.equal(offline.content['m.relates_to'].event_id, '$off-thread');
+  assert.equal(f.hs.calls.filter(call => call.route.startsWith('/_matrix/client/v1/media/download/')).length, 0);
+  assert.equal(voice.sttCalls.length, 0);
+  f.transport.connected = true;
+
+  // Encrypted media (content.file without content.url).
+  await f.txn([f.audio(room, { file: { url: smallClip, key: { k: 'secret' } } })]);
+  const encryptedNotice = await until(() => f.flag('Encrypted voice notes are not supported — please send text.', room));
+  assert.equal(encryptedNotice.content.msgtype, 'm.notice');
+
+  // Header size > maxInputBytes short-circuits before download.
+  await f.txn([f.audio(room, { url: smallClip, info: { size: 65, mimetype: 'audio/ogg' } })]);
+  const headerTooBig = await until(() => f.flag('Voice note is too large to transcribe — please send text.', room));
+  assert.equal(headerTooBig.content.msgtype, 'm.notice');
+  assert.equal(f.hs.calls.filter(call => call.route.startsWith('/_matrix/client/v1/media/download/')).length, 0);
+
+  // Actual downloaded size > maxInputBytes (no info.size header) triggers media_too_large.
+  await f.txn([f.audio(room, { url: bigClip })]);
+  await until(() => f.hs.sent.filter(item => item.content.body === 'Voice note is too large to transcribe — please send text.').length === 2);
+  assert.equal(voice.sttCalls.length, 0);
+
+  // Missing URL without encrypted file.
+  await f.txn([f.audio(room, {})]);
+  await until(() => f.hs.sent.filter(item => item.content.body === 'Could not transcribe that voice note — please send it as text.').length === 1);
+  assert.equal(voice.sttCalls.length, 0);
+
+  // STT HTTP 503 failure.
+  voice.state.sttStatus = 503;
+  await f.txn([f.audio(room, { url: smallClip })]);
+  await until(() => f.hs.sent.filter(item => item.content.body === 'Could not transcribe that voice note — please send it as text.').length === 2);
+  assert.equal(voice.sttCalls.length, 1);
+
+  // Empty/whitespace STT transcript.
+  voice.state.sttStatus = 200;
+  voice.state.sttText = '   \n\t  ';
+  await f.txn([f.audio(room, { url: smallClip })]);
+  await until(() => f.hs.sent.filter(item => item.content.body === 'Could not transcribe that voice note — please send it as text.').length === 3);
+  assert.equal(voice.sttCalls.length, 2);
+
+  // m.replace edit of an m.audio event is ignored completely (verified with a normal m.text sentinel, not /stop).
+  await f.txn([
+    f.audio(room, { url: smallClip, 'm.relates_to': { rel_type: 'm.replace', event_id: '$orig' } }),
+    f.message(room, 'Text sentinel after audio edit'),
+  ]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === 'Text sentinel after audio edit'));
+  assert.equal(voice.sttCalls.length, 2);
+  assert.deepEqual(f.actions.filter(action => action.type === 'agent.chat').map(action => action.body), ['Text sentinel after audio edit']);
+});
+
+test('/stop aborts in-flight STT without error notice, and transcribed slash commands dispatch as normal prompts', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/cmdclip`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-cmd'), contentType: 'audio/ogg' });
+
+  // /stop while STT is in flight aborts transcription, sends no error notice and does not dispatch.
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  voice.state.sttDelay = async () => { entered.resolve(); await release.promise; };
+  try {
+    await f.txn([f.audio(room, { url: clip })]);
+    await entered.promise;
+    await f.txn([f.message(room, '/stop')]);
+    await until(() => f.flag('[stopped queued messages]', room));
+    await until(() => voice.sttCalls[0].aborted);
+  } finally {
+    release.resolve();
+    voice.state.sttDelay = null;
+  }
+  await delay(30);
+  assert.equal(f.actions.filter(action => action.type === 'agent.chat').length, 0);
+  assert.equal(f.hs.sent.some(item => item.content.body.includes('Could not transcribe')), false);
+
+  // Transcribed /disconnect and /stop are dispatched as ordinary prompts, never disabling or stopping.
+  const stopsBefore = f.actions.filter(action => action.type === 'agent.stop').length;
+  voice.state.sttText = '/disconnect';
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === '/disconnect'));
+  assert.equal(f.store.get('agent', 'lisa').remote, true);
+  assert.equal(f.flag('[disconnected from Matrix]', room), undefined);
+
+  voice.state.sttText = '/stop';
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === '/stop'));
+  assert.equal(f.actions.filter(action => action.type === 'agent.stop').length, stopsBefore);
+});
+
+test('style LLM outage falls back to deterministic speech cleaning, while TTS and upload outages degrade silently', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/fallback`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-fb'), contentType: 'audio/ogg' });
+
+  // 1. Style LLM returns 500 -> deterministic sanitised text still synthesises and posts m.audio.
+  voice.state.styleStatus = 500;
+  voice.state.sttText = 'Summarise release';
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.body === 'Summarise release'));
+  f.turn('lisa', '# Release\n\n**All checks passed** *sighs* 🚀');
+  const fallbackAudio = await until(() => f.hs.sent.find(item => item.roomId === room && item.content.msgtype === 'm.audio'));
+  assert.equal(voice.ttsCalls.length, 1);
+  assert.equal(voice.ttsCalls[0].body.input, 'Release All checks passed');
+  assert.equal(fallbackAudio.content.url, f.hs.uploaded[0].mxcUrl);
+
+  // 2. TTS outage (503) degrades silently with full m.text intact.
+  voice.state.styleStatus = 200;
+  voice.state.ttsStatus = 503;
+  voice.state.sttText = 'Check TTS outage';
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.body === 'Check TTS outage'));
+  f.turn('lisa', 'Text reply during TTS outage');
+  await until(() => f.flag('Text reply during TTS outage', room));
+  await until(() => voice.ttsCalls.length === 2);
+  await delay(30);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 1);
+  assert.equal(f.hs.sent.some(item => item.content.body.includes('Could not transcribe')), false);
+
+  // 3. Matrix media upload outage (500) degrades silently with full m.text intact.
+  voice.state.ttsStatus = 200;
+  f.hs.control.upload = () => [500, { errcode: 'M_UNKNOWN' }];
+  voice.state.sttText = 'Check upload outage';
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.body === 'Check upload outage'));
+  f.turn('lisa', 'Text reply during upload outage');
+  await until(() => f.flag('Text reply during upload outage', room));
+  await until(() => f.hs.calls.filter(call => call.route === '/_matrix/media/v3/upload').length === 2);
+  await delay(30);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 1);
+  assert.equal(f.hs.sent.some(item => item.content.body.includes('Could not')), false);
+});
+
+test('disabling an agent or /disconnect cancels in-flight outbound voice synthesis so no late m.audio is posted', async t => {
+  for (const mode of ['disable', 'disconnect']) {
+    await t.test(mode, async t => {
+      const voice = await mockVoiceServices(t);
+      const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+      const room = f.dm('lisa');
+      const clip = `mxc://${serverName}/cancel-${mode}`;
+      f.hs.media.set(clip, { buffer: Buffer.from('OggS-cancel'), contentType: 'audio/ogg' });
+
+      const ttsStarted = Promise.withResolvers();
+      const releaseTts = Promise.withResolvers();
+      voice.state.ttsDelay = async () => { ttsStarted.resolve(); await releaseTts.promise; };
+      try {
+        await f.txn([f.audio(room, { url: clip })]);
+        await until(() => f.actions.some(action => action.type === 'agent.chat'));
+        f.turn('lisa', 'Written reply delivered before cancellation');
+        await until(() => f.flag('Written reply delivered before cancellation', room));
+        await ttsStarted.promise;
+        if (mode === 'disable') {
+          f.command('agent.remote', { id: 'lisa', enabled: false });
+        } else {
+          await f.txn([f.message(room, '/disconnect')]);
+          await until(() => f.store.get('agent', 'lisa').remote === false);
+        }
+        await until(() => voice.ttsCalls[0].aborted);
+      } finally {
+        releaseTts.resolve();
+        voice.state.ttsDelay = null;
+      }
+      await delay(30);
+      assert.equal(f.hs.uploaded.length, 0);
+      assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
+    });
+  }
+});
+
+test('Cloudflare Access credentials from cloudflareAccessFile are sent end-to-end to both vox and vox.style', async t => {
+  const voice = await mockVoiceServices(t);
+  const cfDir = temp(t);
+  const cfFile = join(cfDir, 'cf-access.env');
+  writeFileSync(cfFile, 'CF_ACCESS_CLIENT_ID=e2e-client-id.access\nCF_ACCESS_CLIENT_SECRET=e2e-client-secret\n', { mode: 0o600 });
+  const f = await fixture(t, ['smithers'], undefined, {
+    vox: voice.voxConfig({ cloudflareAccessFile: cfFile, echoTranscript: false }),
+  });
+  const room = f.dm('smithers');
+  const clip = `mxc://${serverName}/cfclip`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-cf'), contentType: 'audio/ogg' });
+
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat'));
+  f.turn('smithers', 'All contingencies prepared.');
+  await until(() => f.hs.sent.find(item => item.roomId === room && item.content.msgtype === 'm.audio'));
+
+  assert.equal(f.hs.sent.some(item => item.content.body.startsWith('🎙️')), false, 'echoTranscript: false suppresses transcript notice');
+  assert.equal(voice.sttCalls.length, 1);
+  assert.equal(voice.styleCalls.length, 1);
+  assert.equal(voice.ttsCalls.length, 1);
+  for (const call of [voice.sttCalls[0], voice.styleCalls[0], voice.ttsCalls[0]]) {
+    assert.equal(call.headers['cf-access-client-id'], 'e2e-client-id.access');
+    assert.equal(call.headers['cf-access-client-secret'], 'e2e-client-secret');
+  }
+});
+
+test('/stop invalidates voiceReply on an already-submitted OpenCode prompt while preserving streamed m.text', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/stop-active-turn`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-active'), contentType: 'audio/ogg' });
+
+  await f.txn([f.audio(room, { url: clip })]);
+  const chat = await until(() => f.actions.find(action => action.type === 'agent.chat'));
+  const promptMessageID = `msg_${chat.id}`;
+  f.emit('lisa',
+    f.v2('lisa', 'relay.route.activated', { chatId: chat.id, roomId: room, threadRoot: null, promptMessageID }),
+    f.v2('lisa', 'session.inbox.delivered', { inboxID: promptMessageID }),
+    f.v2('lisa', 'session.step.started', { assistantMessageID: 'msg-active' }));
+
+  // Owner sends /stop while OpenCode is already executing the voice prompt.
+  await f.txn([f.message(room, '/stop')]);
+  await until(() => f.flag('[stopped queued messages]', room));
+
+  // OpenCode finishes its already-started turn: m.text still lands, but voice reply is suppressed.
+  f.emit('lisa',
+    f.v2('lisa', 'session.text.ended', { assistantMessageID: 'msg-active', ordinal: 0, text: 'Streamed text still lands.' }),
+    f.v2('lisa', 'session.step.ended', { assistantMessageID: 'msg-active', finish: 'stop' }));
+  await until(() => f.flag('Streamed text still lands.', room));
+  await delay(40);
+  assert.equal(voice.styleCalls.length, 0);
+  assert.equal(voice.ttsCalls.length, 0);
+  assert.equal(f.hs.uploaded.length, 0);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
+
+  // A subsequent fresh voice note after /stop still produces a voice reply normally.
+  voice.state.sttText = 'Fresh prompt after stop';
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === 'Fresh prompt after stop'));
+  f.turn('lisa', 'Fresh reply after stop');
+  await until(() => f.hs.sent.filter(item => item.roomId === room && item.content.msgtype === 'm.audio').length === 1);
+});
+
+test('/disconnect in a DM pre-empts in-flight STT immediately before disabling and dispatches zero prompts', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/disconnect-preempt`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-preempt'), contentType: 'audio/ogg' });
+
+  const sttEntered = Promise.withResolvers();
+  const sttGate = Promise.withResolvers();
+  voice.state.sttDelay = async () => { sttEntered.resolve(); await sttGate.promise; };
+  try {
+    await f.txn([f.audio(room, { url: clip })]);
+    await sttEntered.promise;
+    await f.txn([f.message(room, '/disconnect')]);
+    // STT abort MUST fire before the mock gate is released.
+    await until(() => voice.sttCalls[0].aborted, 'in-flight STT aborted by /disconnect before gate release');
+    await until(() => f.store.get('agent', 'lisa').remote === false, 'agent disabled by /disconnect');
+  } finally {
+    sttGate.resolve();
+    voice.state.sttDelay = null;
+  }
+  assert.equal(f.actions.filter(action => action.type === 'agent.chat').length, 0);
+  assert.equal(f.hs.sent.some(item => item.content.body.includes('Could not transcribe')), false);
+});
+
+test('long transcripts budget echo notices within 56000 UTF-8 bytes and dispatch the exact echoed prefix', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/long-transcript`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-long'), contentType: 'audio/ogg' });
+
+  // 1. 24,000-character CJK transcript (hits 10,000-char prompt cap while keeping notice well under 56,000 UTF-8 bytes).
+  voice.state.sttText = '漢'.repeat(24_000);
+  const threadRoot = '$long-thread';
+  await f.txn([f.audio(room, { url: clip, 'm.relates_to': { rel_type: 'm.thread', event_id: threadRoot } })]);
+  const cjkChat = await until(() => f.actions.find(action => action.type === 'agent.chat'));
+  const cjkNotice = await until(() => f.hs.sent.find(item => item.roomId === room && item.content.msgtype === 'm.notice' && item.content.body.startsWith('🎙️ ')));
+  assert.ok(Buffer.byteLength(JSON.stringify(cjkNotice.content), 'utf8') <= 56_000);
+  assert.ok(cjkNotice.content.body.endsWith('… [truncated]'));
+  const cjkPrefix = cjkNotice.content.body.slice('🎙️ '.length, -'… [truncated]'.length);
+  assert.equal(cjkChat.body, cjkPrefix);
+  assert.equal(cjkChat.body.length, 10_000);
+  assert.equal(cjkChat.body.isWellFormed(), true);
+
+  // 2. 10,000 JSON-escaped control chars (~60,000 UTF-8 bytes serialized): hits 56,000-byte PDU budget before 10,000 chars.
+  voice.state.sttText = '\u0001'.repeat(10_000);
+  await f.txn([f.audio(room, { url: clip })]);
+  const byteChat = await until(() => f.actions.filter(action => action.type === 'agent.chat')[1]);
+  const byteNotice = await until(() => f.hs.sent.filter(item => item.roomId === room && item.content.msgtype === 'm.notice' && item.content.body.startsWith('🎙️ '))[1]);
+  assert.ok(Buffer.byteLength(JSON.stringify(byteNotice.content), 'utf8') <= 56_000);
+  assert.ok(byteNotice.content.body.endsWith('… [truncated]'));
+  const bytePrefix = byteNotice.content.body.slice('🎙️ '.length, -'… [truncated]'.length);
+  assert.equal(byteChat.body, bytePrefix);
+  assert.ok(byteChat.body.length > 0 && byteChat.body.length < 10_000);
+});
+
+test('strict 1:1 DM membership blocks inbound voice and suppresses outbound voice when a third user joins', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const guest = mxid('guest');
+  const clip = `mxc://${serverName}/strict-dm`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-strict'), contentType: 'audio/ogg' });
+
+  // 1a. Provisioned DM with a 3rd joined user ignores inbound m.audio completely.
+  f.hs.addMember(room, guest);
+  await f.txn([f.audio(room, { url: clip }), f.message(room, 'Text sentinel in 3-member DM')]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === 'Text sentinel in 3-member DM'));
+  assert.equal(f.hs.calls.filter(call => call.route.startsWith('/_matrix/client/v1/media/download/')).length, 0);
+  assert.equal(voice.sttCalls.length, 0);
+  assert.equal(f.hs.sent.some(item => item.content.body.startsWith('🎙️')), false);
+  assert.equal(f.hs.sent.some(item => item.content.body.includes('Could not transcribe')), false);
+  assert.equal(f.actions.filter(action => action.type === 'agent.chat').length, 1);
+
+  // 1b. Agent-only DM (owner not joined) also fails strict 1:1 membership check.
+  f.hs.removeMember(room, guest);
+  f.hs.removeMember(room, ownerMxid);
+  await f.txn([f.audio(room, { url: clip }), f.message(room, 'Text sentinel in agent-only DM')]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === 'Text sentinel in agent-only DM'));
+  assert.equal(f.hs.calls.filter(call => call.route.startsWith('/_matrix/client/v1/media/download/')).length, 0);
+  assert.equal(voice.sttCalls.length, 0);
+  assert.equal(f.hs.sent.some(item => item.content.body.startsWith('🎙️')), false);
+  assert.equal(f.actions.filter(action => action.type === 'agent.chat').length, 2);
+
+  // Restore strict 1:1 membership.
+  f.hs.addMember(room, ownerMxid);
+
+  // 2. Third user joining mid-turn (via m.room.member join + homeserver membership) cancels outbound voice while m.text lands.
+  voice.state.sttText = 'Voice prompt before third user joins';
+  await f.txn([f.audio(room, { url: clip })]);
+  const chat = await until(() => f.actions.find(action => action.type === 'agent.chat' && action.body === 'Voice prompt before third user joins'));
+  const promptMessageID = `msg_${chat.id}`;
+  f.emit('lisa',
+    f.v2('lisa', 'relay.route.activated', { chatId: chat.id, roomId: room, threadRoot: null, promptMessageID }),
+    f.v2('lisa', 'session.inbox.delivered', { inboxID: promptMessageID }),
+    f.v2('lisa', 'session.step.started', { assistantMessageID: 'msg-mid-join' }));
+
+  f.hs.addMember(room, guest);
+  await f.txn([f.event('m.room.member', room, { membership: 'join' }, { sender: guest, state_key: guest })]);
+
+  f.emit('lisa',
+    f.v2('lisa', 'session.text.ended', { assistantMessageID: 'msg-mid-join', ordinal: 0, text: 'Text still arrives after guest join' }),
+    f.v2('lisa', 'session.step.ended', { assistantMessageID: 'msg-mid-join', finish: 'stop' }));
+  await until(() => f.flag('Text still arrives after guest join', room));
+  await delay(40);
+  assert.equal(voice.styleCalls.length, 0);
+  assert.equal(voice.ttsCalls.length, 0);
+  assert.equal(f.hs.uploaded.length, 0);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
+
+  // 3. Even if a 3rd member joins silently between synthesise and uploadMedia (no member event yet), pre-upload check blocks upload/send.
+  f.hs.removeMember(room, guest);
+  voice.state.sttText = 'Voice prompt before silent third member';
+  const ttsEntered = Promise.withResolvers();
+  const ttsRelease = Promise.withResolvers();
+  voice.state.ttsDelay = async () => { ttsEntered.resolve(); await ttsRelease.promise; };
+  try {
+    await f.txn([f.audio(room, { url: clip })]);
+    const chat3 = await until(() => f.actions.find(action => action.type === 'agent.chat' && action.body === 'Voice prompt before silent third member'));
+    const typingOffBefore = f.hs.calls.filter(call => call.route.includes('/typing/') && call.body?.typing === false).length;
+    const prompt3 = `msg_${chat3.id}`;
+    f.emit('lisa',
+      f.v2('lisa', 'relay.route.activated', { chatId: chat3.id, roomId: room, threadRoot: null, promptMessageID: prompt3 }),
+      f.v2('lisa', 'session.inbox.delivered', { inboxID: prompt3 }),
+      f.v2('lisa', 'session.step.started', { assistantMessageID: 'msg-silent-join' }),
+      f.v2('lisa', 'session.text.ended', { assistantMessageID: 'msg-silent-join', ordinal: 0, text: 'Text arrives before silent third member' }),
+      f.v2('lisa', 'session.step.ended', { assistantMessageID: 'msg-silent-join', finish: 'stop' }));
+    await until(() => f.flag('Text arrives before silent third member', room));
+    await ttsEntered.promise;
+    f.hs.addMember(room, guest);
+    ttsRelease.resolve();
+    await until(() => f.hs.calls.filter(call => call.route.includes('/typing/') && call.body?.typing === false).length > typingOffBefore,
+      'voice reply task cleaned up after pre-upload membership rejection');
+  } finally {
+    ttsRelease.resolve();
+    voice.state.ttsDelay = null;
+  }
+  assert.equal(voice.ttsCalls.length, 1);
+  assert.equal(f.hs.uploaded.length, 0);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
+});
+
+test('silent third member added during in-flight STT blocks transcript echo and prompt dispatch', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const guest = mxid('guest');
+  const clip = `mxc://${serverName}/silent-stt`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-silent-stt'), contentType: 'audio/ogg' });
+
+  const sttEntered = Promise.withResolvers();
+  const sttRelease = Promise.withResolvers();
+  voice.state.sttDelay = async () => { sttEntered.resolve(); await sttRelease.promise; };
+  try {
+    await f.txn([f.audio(room, { url: clip })]);
+    await sttEntered.promise;
+    // Third member joins on the homeserver without delivering an appservice m.room.member event.
+    f.hs.addMember(room, guest);
+    sttRelease.resolve();
+    await f.txn([f.message(room, 'Post-STT sentinel')]);
+    await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === 'Post-STT sentinel'));
+  } finally {
+    sttRelease.resolve();
+    voice.state.sttDelay = null;
+  }
+  assert.equal(voice.sttCalls.length, 1);
+  assert.equal(f.hs.sent.some(item => item.content.body.startsWith('🎙️')), false);
+  assert.deepEqual(f.actions.filter(action => action.type === 'agent.chat').map(action => action.body), ['Post-STT sentinel']);
+});
+
+test('silent third member added during in-flight uploadMedia blocks outbound m.audio while keeping m.text', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const guest = mxid('guest');
+  const clip = `mxc://${serverName}/silent-upload`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-silent-up'), contentType: 'audio/ogg' });
+
+  const uploadEntered = Promise.withResolvers();
+  const uploadRelease = Promise.withResolvers();
+  f.hs.control.upload = async () => {
+    uploadEntered.resolve();
+    await uploadRelease.promise;
+    return [200, { content_uri: `mxc://${serverName}/silent-uploaded-1` }];
+  };
+  try {
+    await f.txn([f.audio(room, { url: clip })]);
+    await until(() => f.actions.some(action => action.type === 'agent.chat'));
+    const typingOffBefore = f.hs.calls.filter(call => call.route.includes('/typing/') && call.body?.typing === false).length;
+    f.turn('lisa', 'Text reply delivered before upload finishes');
+    await until(() => f.flag('Text reply delivered before upload finishes', room));
+    await uploadEntered.promise;
+    // Third member joins on the homeserver while uploadMedia is in flight (no appservice event).
+    f.hs.addMember(room, guest);
+    uploadRelease.resolve();
+    await until(() => f.hs.calls.filter(call => call.route.includes('/typing/') && call.body?.typing === false).length > typingOffBefore,
+      'outbound voice reply exited after pre-send membership re-check');
+  } finally {
+    uploadRelease.resolve();
+    f.hs.control.upload = null;
+  }
+  assert.equal(f.hs.calls.filter(call => call.route === '/_matrix/media/v3/upload').length, 1);
+  assert.ok(f.flag('Text reply delivered before upload finishes', room));
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
+});
+
+test('gateway.close() aborts in-flight downloadMedia cleanly without calling STT or dispatching', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/held-download`;
+
+  const downloadEntered = Promise.withResolvers();
+  const downloadGate = Promise.withResolvers();
+  let downloadAborted = false;
+  f.hs.control.download = async ({ res }) => {
+    res.once('close', () => { if (!res.writableEnded) downloadAborted = true; });
+    downloadEntered.resolve();
+    res.writeHead(200, { 'Content-Type': 'audio/ogg' });
+    res.flushHeaders();
+    await downloadGate.promise;
+    if (!res.destroyed && !res.writableEnded) res.end(Buffer.from('OggS-late'));
+    return 'handled';
+  };
+  try {
+    await f.txn([f.audio(room, { url: clip })]);
+    await downloadEntered.promise;
+    await f.gateway.close();
+    await until(() => downloadAborted, 'in-flight media download aborted on gateway close');
+  } finally {
+    downloadGate.resolve();
+    f.hs.control.download = null;
+  }
+  assert.equal(downloadAborted, true);
+  assert.equal(voice.sttCalls.length, 0);
+  assert.equal(f.actions.filter(action => action.type === 'agent.chat').length, 0);
+});
+
+test('node disconnect between synthesise and uploadMedia prevents media upload and m.audio send', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/node-disconnect`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-disc'), contentType: 'audio/ogg' });
+
+  const req = { setTimeout() {} };
+  const sse = Object.assign(new EventEmitter(), { setTimeout() {}, writeHead() {}, write() {}, end() { this.emit('finish'); } });
+  f.streamHub.attachNodeStream(node.id, req, sse);
+
+  const ttsEntered = Promise.withResolvers();
+  const ttsRelease = Promise.withResolvers();
+  voice.state.ttsDelay = async () => { ttsEntered.resolve(); await ttsRelease.promise; };
+  try {
+    await f.txn([f.audio(room, { url: clip })]);
+    await until(() => f.actions.some(action => action.type === 'agent.chat'));
+    const typingOffBefore = f.hs.calls.filter(call => call.route.includes('/typing/') && call.body?.typing === false).length;
+    f.turn('lisa', 'Written reply before node disconnect');
+    await until(() => f.flag('Written reply before node disconnect', room));
+    await ttsEntered.promise;
+    // Disconnect node SSE while TTS finishes so synthesise resolves right after disconnect.
+    sse.emit('close');
+    ttsRelease.resolve();
+    await until(() => f.hs.calls.filter(call => call.route.includes('/typing/') && call.body?.typing === false).length > typingOffBefore,
+      'outbound voice reply exited cleanly after node disconnect');
+  } finally {
+    ttsRelease.resolve();
+    voice.state.ttsDelay = null;
+  }
+  assert.equal(voice.ttsCalls.length, 1);
+  assert.equal(voice.ttsCalls[0].aborted, false);
+  assert.equal(f.hs.calls.filter(call => call.route === '/_matrix/media/v3/upload').length, 0);
+  assert.equal(f.hs.uploaded.length, 0);
+  assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 0);
 });

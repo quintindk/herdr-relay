@@ -4,6 +4,8 @@ import { APPROVAL_REACTIONS, SCHEMA_VERSION, clipText, mimeFor, previewOf, trunc
 const BASE32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const COMPLETED_ID_LIMIT = 64;
 const PENDING_ROUTE_LIMIT = 32;
+const EXECUTION_TEXT_LIMIT = 32;
+const EXECUTION_TEXT_CHAR_LIMIT = 32_768;
 const oneLine = text => String(text).replace(/[\s\u0085]+/g, ' ').trim();
 
 function newUlid() {
@@ -72,6 +74,8 @@ export class MatrixAgentBridge {
     session.executionRoute = null;
     session.executionEmitted = false;
     session.executionLastText = '';
+    session.executionTexts = [];
+    session.executionTextChars = 0;
     session.activeMessageId = null;
     session.expectingNextStep = false;
   }
@@ -96,8 +100,8 @@ export class MatrixAgentBridge {
     let session = this.#sessions.get(id);
     if (!session) {
       session = { id, title: null, threadRoot: null, opening: null, turns: new Map(), completed: new Set(), cleared: false,
-        executionRoute: null, executionEmitted: false, executionLastText: '', activeMessageId: null,
-        expectingNextStep: false, routes: [], deliveredPromptId: null, mixedDelivery: false };
+        executionRoute: null, executionEmitted: false, executionLastText: '', executionTexts: [], executionTextChars: 0,
+        activeMessageId: null, expectingNextStep: false, routes: [], deliveredPromptId: null, mixedDelivery: false };
       this.#sessions.set(id, session);
     }
     return session;
@@ -380,6 +384,18 @@ export class MatrixAgentBridge {
     const { route } = turn;
     const hadPriorOutput = session.executionRoute === route && session.executionEmitted;
     const priorText = session.executionRoute === route ? session.executionLastText : '';
+    if (session.executionRoute === route && turn.text.trim()) {
+      const clipped = clipText(turn.text, EXECUTION_TEXT_CHAR_LIMIT);
+      session.executionTexts.push(clipped);
+      session.executionTextChars += clipped.length;
+      while (session.executionTexts.length > EXECUTION_TEXT_LIMIT ||
+        (session.executionTexts.length > 1 && session.executionTextChars > EXECUTION_TEXT_CHAR_LIMIT)) {
+        session.executionTextChars -= session.executionTexts.shift().length;
+      }
+    }
+    const executionTexts = session.executionRoute === route
+      ? [...session.executionTexts]
+      : (turn.text.trim() ? [clipText(turn.text, EXECUTION_TEXT_CHAR_LIMIT)] : []);
     // The step has ended even if Matrix is slow to acknowledge it. Its queued
     // work uses turn.route; the next execution can claim its own route now.
     if (session.activeMessageId === messageId) {
@@ -414,7 +430,7 @@ export class MatrixAgentBridge {
       const canonicalDmThread = this.threadPerSession && completed.roomId === this.defaultRoomId;
       const threadRoot = turn.emitted ? turn.threadRoot : (canonicalDmThread ? session.threadRoot : route.threadRoot);
       await this.onTurnComplete?.({ agentId: this.agentId, roomId: completed.roomId, threadRoot,
-        sessionId, messageId, finalText: turn.text || priorText, final,
+        sessionId, messageId, finalText: turn.text || priorText, executionTexts, final,
         ...(route.metadata === undefined ? {} : { routeMetadata: route.metadata }) });
     }
   }
