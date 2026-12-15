@@ -79,7 +79,13 @@ async function matrixCommand(args) {
     const configured = existsSync(configPath);
     const config = configured ? loadMatrixConfig(configPath) : { enabled: false };
     status = { configPath, configured, enabled: config.enabled, ...(config.enabled ? { serverName: config.serverName, ownerMxid: config.ownerMxid,
-      homeserverUrl: config.homeserverUrl, appserviceUrl: config.appserviceUrl, appserviceBind: config.appserviceBind, appservicePort: config.appservicePort } : {}) };
+      homeserverUrl: config.homeserverUrl, appserviceUrl: config.appserviceUrl, appserviceBind: config.appserviceBind, appservicePort: config.appservicePort,
+      ...(config.vox?.enabled ? { vox: { enabled: true, baseUrl: config.vox.baseUrl, sttModel: config.vox.sttModel,
+        sttLanguage: config.vox.sttLanguage, ttsFormat: config.vox.ttsFormat, echoTranscript: config.vox.echoTranscript,
+        inboxVoice: config.vox.inboxVoice,
+        cloudflareAccess: Boolean(config.vox.cloudflareAccess),
+        style: { baseUrl: config.vox.style.baseUrl, model: config.vox.style.model, reasoningEffort: config.vox.style.reasoningEffort,
+          cloudflareAccess: Boolean(config.vox.style.cloudflareAccess) } } } : {}) } : {}) };
   }
   console.log(JSON.stringify(status, null, 2));
 }

@@ -2,11 +2,20 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { join, resolve } from 'node:path';
+import { cloudflareTransportFromFile } from './native-onboarding.mjs';
 import { requireValue } from './protocol.mjs';
 
 const localpart = /^[a-z0-9._=-]+$/;
+const personaSlug = /^[a-z0-9._-]{1,64}$/;
+const reservedKeys = new Set(['__proto__', 'constructor', 'prototype']);
+const ttsFormats = new Set(['ogg', 'wav', 'mp3', 'flac']);
 const bearerToken = value => typeof value === 'string' && value.length > 0 && !/[^\x21-\x7e]/.test(value);
 const check = (ok, field) => requireValue(ok, 'invalid_matrix_config', `Invalid Matrix configuration: ${field}`);
+const plainObject = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const safeInt = (value, min, max, field) => {
+  check(Number.isSafeInteger(value) && value >= min && value <= max, field);
+  return value;
+};
 
 function httpUrl(value, field) {
   let url;
@@ -14,6 +23,94 @@ function httpUrl(value, field) {
   check(typeof value === 'string' && url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
     !url.search && !url.hash, field);
   return url.href.replace(/\/$/, '');
+}
+
+function isSecureOrLoopback(urlString) {
+  const url = new URL(urlString);
+  return url.protocol === 'https:' ||
+    url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname.toLowerCase());
+}
+
+function optionalText(value, fallback, field, { allowControl = false } = {}) {
+  const resolved = value === undefined ? fallback : value;
+  if (resolved === null) return null;
+  check(typeof resolved === 'string' && resolved.trim().length > 0 && (allowControl || !/[\x00-\x1f\x7f]/.test(resolved)), field);
+  return resolved.trim();
+}
+
+function resolveCloudflareAccess(section, prefix, inherited = null) {
+  const hasInline = section.cloudflareAccess !== undefined;
+  const hasFile = section.cloudflareAccessFile !== undefined;
+  check(!(hasInline && hasFile), `${prefix}.cloudflareAccess and ${prefix}.cloudflareAccessFile cannot both be set`);
+  if (!hasInline && !hasFile) return inherited ? { ...inherited } : null;
+  if (hasFile) {
+    check(typeof section.cloudflareAccessFile === 'string' && section.cloudflareAccessFile.trim().length > 0, `${prefix}.cloudflareAccessFile`);
+    let loaded;
+    try { loaded = cloudflareTransportFromFile(section.cloudflareAccessFile).cloudflareAccess; }
+    catch { check(false, `${prefix}.cloudflareAccessFile`); }
+    check(bearerToken(loaded.clientId) && bearerToken(loaded.clientSecret), `${prefix}.cloudflareAccessFile`);
+    return { clientId: loaded.clientId, clientSecret: loaded.clientSecret };
+  }
+  if (section.cloudflareAccess === null) return null;
+  check(plainObject(section.cloudflareAccess) && bearerToken(section.cloudflareAccess.clientId) &&
+    bearerToken(section.cloudflareAccess.clientSecret), `${prefix}.cloudflareAccess`);
+  return { clientId: section.cloudflareAccess.clientId, clientSecret: section.cloudflareAccess.clientSecret };
+}
+
+function parseVoxConfig(vox) {
+  check(plainObject(vox), 'vox');
+  check(typeof vox.enabled === 'boolean', 'vox.enabled');
+  const { inboxVoice = true } = vox;
+  check(typeof inboxVoice === 'boolean', 'vox.inboxVoice');
+  if (!vox.enabled) return { enabled: false };
+  const baseUrl = httpUrl(vox.baseUrl ?? 'http://127.0.0.1:8795', 'vox.baseUrl');
+  const sttModel = optionalText(vox.sttModel, 'bark-3.0-pro', 'vox.sttModel');
+  const sttLanguage = optionalText(vox.sttLanguage, 'en', 'vox.sttLanguage');
+  const rawKeywords = vox.sttKeywords ?? [];
+  check(Array.isArray(rawKeywords) && rawKeywords.length <= 64 &&
+    rawKeywords.every(item => typeof item === 'string' && item.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(item)), 'vox.sttKeywords');
+  const sttKeywords = rawKeywords.map(item => item.trim());
+  const ttsFormat = vox.ttsFormat ?? 'ogg';
+  check(typeof ttsFormat === 'string' && ttsFormats.has(ttsFormat), 'vox.ttsFormat');
+  const maxInputBytes = safeInt(vox.maxInputBytes ?? 25 * 1024 * 1024, 1, 100 * 1024 * 1024, 'vox.maxInputBytes');
+  const maxTtsChars = safeInt(vox.maxTtsChars ?? 4000, 100, 16_000, 'vox.maxTtsChars');
+  const maxConcurrency = safeInt(vox.maxConcurrency ?? 2, 1, 4, 'vox.maxConcurrency');
+  const connectTimeoutMs = safeInt(vox.connectTimeoutMs ?? 15_000, 500, 120_000, 'vox.connectTimeoutMs');
+  const timeoutMs = safeInt(vox.timeoutMs ?? 300_000, 1000, 1_800_000, 'vox.timeoutMs');
+  const echoTranscript = vox.echoTranscript ?? true;
+  check(typeof echoTranscript === 'boolean', 'vox.echoTranscript');
+  const cloudflareAccess = resolveCloudflareAccess(vox, 'vox', null);
+  check(!cloudflareAccess || isSecureOrLoopback(baseUrl), 'vox.cloudflareAccess requires HTTPS or loopback vox.baseUrl');
+
+  const rawStyle = vox.style ?? {};
+  check(plainObject(rawStyle), 'vox.style');
+  const styleBaseUrl = httpUrl(rawStyle.baseUrl ?? 'http://127.0.0.1:1234/v1', 'vox.style.baseUrl');
+  const styleModel = optionalText(rawStyle.model, 'qwen4-35b-a3b-uncensored', 'vox.style.model');
+  check(styleModel !== null, 'vox.style.model');
+  const apiKey = rawStyle.apiKey === undefined || rawStyle.apiKey === null ? null : rawStyle.apiKey;
+  check(apiKey === null || bearerToken(apiKey), 'vox.style.apiKey');
+  check(!apiKey || isSecureOrLoopback(styleBaseUrl), 'vox.style.apiKey requires HTTPS or loopback vox.style.baseUrl');
+  const styleTimeoutMs = safeInt(rawStyle.timeoutMs ?? 300_000, 1000, 1_800_000, 'vox.style.timeoutMs');
+  const reasoningEffort = rawStyle.reasoningEffort === undefined ? 'medium' : rawStyle.reasoningEffort;
+  check([null, 'none', 'low', 'medium', 'high'].includes(reasoningEffort), 'vox.style.reasoningEffort');
+  const maxTokens = rawStyle.maxTokens ?? null;
+  if (maxTokens !== null) safeInt(maxTokens, 1, 1_000_000, 'vox.style.maxTokens');
+  const styleAccess = resolveCloudflareAccess(rawStyle, 'vox.style', cloudflareAccess);
+  check(!styleAccess || isSecureOrLoopback(styleBaseUrl), 'vox.style.cloudflareAccess requires HTTPS or loopback vox.style.baseUrl');
+  const defaultPrompt = optionalText(rawStyle.defaultPrompt, null, 'vox.style.defaultPrompt', { allowControl: true });
+  const rawPersonas = rawStyle.personas ?? {};
+  check(plainObject(rawPersonas), 'vox.style.personas');
+  const personas = Object.fromEntries(Object.entries(rawPersonas).map(([slug, prompt]) => {
+    check(personaSlug.test(slug) && !reservedKeys.has(slug) && typeof prompt === 'string' && prompt.trim().length > 0, 'vox.style.personas');
+    return [slug, prompt.trim()];
+  }));
+
+  return {
+    enabled: true, baseUrl, sttModel, sttLanguage, sttKeywords, ttsFormat, maxInputBytes, maxTtsChars,
+    maxConcurrency, connectTimeoutMs, timeoutMs, echoTranscript, inboxVoice, cloudflareAccess,
+    style: { baseUrl: styleBaseUrl, model: styleModel, apiKey, timeoutMs: styleTimeoutMs, reasoningEffort, maxTokens,
+      cloudflareAccess: styleAccess, defaultPrompt, personas },
+  };
 }
 
 export function loadMatrixConfig(pathOrObject) {
@@ -47,9 +144,11 @@ export function loadMatrixConfig(pathOrObject) {
   check(typeof inboxLocalpart === 'string' && localpart.test(inboxLocalpart) && inboxLocalpart !== owner && inboxLocalpart !== senderLocalpart, 'inboxLocalpart');
   check(Number.isSafeInteger(maxHops) && maxHops >= 0 && maxHops <= 4, 'maxHops must be between 0 and 4');
   const urlHost = isIP(appserviceBind) === 6 ? `[${appserviceBind}]` : appserviceBind;
+  const vox = input.vox === undefined ? undefined : parseVoxConfig(input.vox);
   return { enabled: true, homeserverUrl: httpUrl(input.homeserverUrl, 'homeserverUrl'), serverName, ownerMxid,
     appserviceBind, appservicePort, appserviceUrl: httpUrl(input.appserviceUrl ?? `http://${urlHost}:${appservicePort}`, 'appserviceUrl'),
-    asToken, hsToken, senderLocalpart, inboxLocalpart, maxHops, emitCommentary, emitUsage, emitTurnStop, threadPerSession };
+    asToken, hsToken, senderLocalpart, inboxLocalpart, maxHops, emitCommentary, emitUsage, emitTurnStop, threadPerSession,
+    ...(vox !== undefined ? { vox } : {}) };
 }
 
 export function renderRegistrationYaml(input) {

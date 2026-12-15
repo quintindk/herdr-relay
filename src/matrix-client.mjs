@@ -1,8 +1,65 @@
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 
 const segment = encodeURIComponent;
 const room = roomId => `/rooms/${segment(roomId)}`;
 const localpart = /^[a-z0-9._=-]+$/;
+const mediaIdPattern = /^[A-Za-z0-9_-]+$/;
+
+function parseMxcUrl(mxcUrl) {
+  if (typeof mxcUrl !== 'string' || mxcUrl.length > 2048 || !mxcUrl.startsWith('mxc://') || /[\s\x00-\x1f\x7f?#\\]/.test(mxcUrl)) {
+    throw Error('Invalid Matrix media URL');
+  }
+  const parts = mxcUrl.slice(6).split('/');
+  if (parts.length !== 2) throw Error('Invalid Matrix media URL');
+  const [server, mediaId] = parts;
+  const serverMatch = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?$/i.exec(server);
+  if (!serverMatch || serverMatch[2] && (Number(serverMatch[2]) < 1 || Number(serverMatch[2]) > 65535) ||
+    (serverMatch[1].startsWith('[') ? isIP(serverMatch[1].slice(1, -1)) !== 6 :
+      serverMatch[1].startsWith('.') || serverMatch[1].endsWith('.') || serverMatch[1].includes('..'))) {
+    throw Error('Invalid Matrix media URL');
+  }
+  if (!mediaIdPattern.test(mediaId)) {
+    throw Error('Invalid Matrix media URL');
+  }
+  return { server, mediaId };
+}
+
+function mediaTooLarge() {
+  const error = Error('Matrix media exceeds maximum size');
+  error.code = 'media_too_large';
+  return error;
+}
+
+async function readBoundedBytes(response, maxBytes) {
+  const lengthHeader = response.headers.get('content-length');
+  if (lengthHeader !== null && /^\d+$/.test(lengthHeader.trim()) && Number(lengthHeader.trim()) > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw mediaTooLarge();
+  }
+  const chunks = [];
+  let size = 0;
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw mediaTooLarge();
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } catch (error) {
+      if (error?.code === 'media_too_large') throw error;
+      await reader.cancel().catch(() => {});
+      throw Error('Matrix homeserver request failed');
+    }
+  }
+  return { buffer: Buffer.concat(chunks, size), size };
+}
 
 export class MatrixClient {
   #config;
@@ -20,16 +77,16 @@ export class MatrixClient {
     if (mxid === this.#config.ownerMxid) throw Error('Matrix appservice cannot masquerade as the owner');
   }
 
-  async #request(method, path, { mxid, body, query, tolerate, notFound = false } = {}) {
+  async #request(method, path, { mxid, body, query, tolerate, notFound = false, timeoutMs = 10_000, signal, ignoreShutdown = false } = {}) {
     this.#guard(mxid);
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw Error('Invalid Matrix request timeout');
     const url = new URL(`${this.#config.homeserverUrl}/_matrix/client/v3${path}`);
     for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
     if (mxid !== undefined) url.searchParams.set('user_id', mxid);
-    const signal = AbortSignal.timeout(10_000);
     let response, data;
     try {
       response = await this.#fetch(url, { method, redirect: 'error',
-        signal: this.#signal ? AbortSignal.any([signal, this.#signal]) : signal,
+        signal: this.#combinedSignal(timeoutMs, signal, ignoreShutdown),
         headers: { Authorization: `Bearer ${this.#config.asToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body) });
       if (notFound && response.status === 404) {
@@ -126,9 +183,15 @@ export class MatrixClient {
     return (await this.sendMessage(mxid, roomId, { msgtype: 'm.text', body: title })).event_id;
   }
 
-  async setTyping(mxid, roomId, typing, timeoutMs = 30000) {
+  async setTyping(mxid, roomId, typing, timeoutMs = 30000, { requestTimeoutMs } = {}) {
     this.#guard(mxid);
-    try { await this.#request('PUT', `${room(roomId)}/typing/${segment(mxid)}`, { mxid, body: { typing, ...(typing ? { timeout: timeoutMs } : {}) } }); }
+    try {
+      // Finish both sides of the typing update sequence during gateway shutdown.
+      await this.#request('PUT', `${room(roomId)}/typing/${segment(mxid)}`, {
+        mxid, body: { typing, ...(typing ? { timeout: timeoutMs } : {}) },
+        timeoutMs: requestTimeoutMs, ignoreShutdown: true,
+      });
+    }
     catch { /* Typing is cosmetic. */ }
   }
 
@@ -138,5 +201,87 @@ export class MatrixClient {
       typeof event.sender === 'string' && typeof event.event_id === 'string' && typeof event.content?.body === 'string' &&
       event.content.body.trim() && event.content['m.relates_to']?.rel_type !== 'm.replace')
       .slice(0, limit).reverse().map(event => ({ sender: event.sender, body: event.content.body, eventId: event.event_id }));
+  }
+
+  async getJoinedMembers(mxid, roomId, { timeoutMs = 10_000, signal } = {}) {
+    this.#guard(mxid);
+    if (!mxid) throw Error('Matrix sender must be a user ID');
+    const result = await this.#request('GET', `${room(roomId)}/joined_members`, { mxid, timeoutMs, signal });
+    const joined = result?.joined;
+    if (!joined || typeof joined !== 'object' || Array.isArray(joined)) {
+      throw Error('Matrix homeserver returned invalid room membership');
+    }
+    return Object.keys(joined);
+  }
+
+  #combinedSignal(timeoutMs, signal, ignoreShutdown = false) {
+    const signals = [AbortSignal.timeout(timeoutMs)];
+    if (this.#signal && !ignoreShutdown) signals.push(this.#signal);
+    if (signal) signals.push(signal);
+    return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  }
+
+  async downloadMedia(mxid, mxcUrl, { maxBytes = 25 * 1024 * 1024, timeoutMs = 30_000, signal } = {}) {
+    this.#guard(mxid);
+    if (!mxid) throw Error('Matrix sender must be a user ID');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw Error('Invalid media size limit');
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw Error('Invalid media timeout');
+    const { server, mediaId } = parseMxcUrl(mxcUrl);
+    const combined = this.#combinedSignal(timeoutMs, signal);
+    const fetchMedia = async prefix => {
+      const url = new URL(`${this.#config.homeserverUrl}${prefix}/${segment(server)}/${segment(mediaId)}?user_id=${segment(mxid)}`);
+      try {
+        return await this.#fetch(url, { method: 'GET', redirect: 'error', signal: combined,
+          headers: { Authorization: `Bearer ${this.#config.asToken}` } });
+      } catch { throw Error('Matrix homeserver request failed'); }
+    };
+    let response = await fetchMedia('/_matrix/client/v1/media/download');
+    if (response.status === 404) {
+      let data = null;
+      const type = response.headers.get('content-type')?.toLowerCase() ?? '';
+      if (!type || type.includes('json')) {
+        try {
+          const { buffer } = await readBoundedBytes(response, 64 * 1024);
+          data = JSON.parse(buffer.toString('utf8'));
+        } catch { /* Non-JSON or oversized 404 body is not an M_UNRECOGNIZED fallback. */ }
+      } else await response.body?.cancel().catch(() => {});
+      if (data?.errcode === 'M_UNRECOGNIZED') response = await fetchMedia('/_matrix/media/v3/download');
+      else throw Error('Matrix homeserver returned HTTP 404');
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw Error(`Matrix homeserver returned HTTP ${response.status}`);
+    }
+    const { buffer, size } = await readBoundedBytes(response, maxBytes);
+    const contentType = response.headers.get('content-type')?.trim() || 'application/octet-stream';
+    return { buffer, contentType, size };
+  }
+
+  async uploadMedia(mxid, buffer, { contentType = 'audio/ogg', filename = 'voice.ogg', timeoutMs = 30_000, signal } = {}) {
+    this.#guard(mxid);
+    if (!mxid) throw Error('Matrix sender must be a user ID');
+    if (!(buffer instanceof Uint8Array)) throw Error('Matrix media body must be binary data');
+    if (typeof contentType !== 'string' || !contentType.trim() || /[\r\n\x00-\x1f\x7f]/.test(contentType)) {
+      throw Error('Invalid media content type');
+    }
+    if (typeof filename !== 'string' || !filename.trim() || /[\r\n\x00-\x1f\x7f]/.test(filename)) {
+      throw Error('Invalid media filename');
+    }
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw Error('Invalid media timeout');
+    const url = new URL(`${this.#config.homeserverUrl}/_matrix/media/v3/upload?filename=${segment(filename)}&user_id=${segment(mxid)}`);
+    let response, data;
+    try {
+      response = await this.#fetch(url, { method: 'POST', redirect: 'error', signal: this.#combinedSignal(timeoutMs, signal),
+        headers: { Authorization: `Bearer ${this.#config.asToken}`, 'Content-Type': contentType }, body: buffer });
+      if (!response.ok) await response.body?.cancel().catch(() => {});
+      else {
+        const { buffer: jsonBuf } = await readBoundedBytes(response, 64 * 1024);
+        data = JSON.parse(jsonBuf.toString('utf8'));
+      }
+    } catch { throw Error('Matrix homeserver request failed'); }
+    if (!response.ok) throw Error(`Matrix homeserver returned HTTP ${response.status}`);
+    try { parseMxcUrl(data?.content_uri); }
+    catch { throw Error('Matrix homeserver did not return a valid media URI'); }
+    return { contentUri: data.content_uri };
   }
 }

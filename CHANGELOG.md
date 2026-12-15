@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.1.0 — 15 December 2026
+
+- Add Matrix voice notes in one-to-one direct messages (DMs) through the
+  OpenAI-compatible `vox` speech-to-text and text-to-speech endpoints.
+  Transcribe inbound `m.audio` with a quiet `🎙️` transcript echo by default.
+  Keep normal Markdown `m.text` streaming and send an MSC3245 Ogg/Opus voice
+  note only when the prompt was a voice note.
+- Add styled MSC3245 voice notes to Relay Inbox (`#inbox`) alerts, owner
+  messages, execution failures and owner questions when `vox` is enabled
+  (`vox.inboxVoice` defaults to `true`). Use the sending agent's voice and
+  persona where mapped. Unmapped senders, including headless workers, and
+  system failures use `default`, the British briefing persona with the
+  `UK_George` voice when mapped in `vox`.
+- Answer a durable Relay question by replying to its text or voice note.
+  Relay transcribes voice replies and saves the transcript as the answer.
+  `/mute` suppresses outbound Inbox voice notes and cancels in-flight synthesis
+  without interrupting voice answers.
+- Summarise written replies in character with `vox.style`, using a local or
+  Cloudflare Access-protected OpenAI-compatible language model. Default to
+  `qwen4-35b-a3b-uncensored` with `reasoning_effort: "medium"` and no Relay
+  `max_tokens` cap. Include built-in personas for `lisa`, `skinner`, `barney`,
+  `smithers`, `otto` and `lenny`, with per-slug overrides. Clean spoken text
+  deterministically for ZONOS3 and use the same cleaning on the written reply
+  if the style request fails.
+- Require strict one-to-one membership for voice notes in `#inbox` and agent
+  DMs. Shared rooms do not support voice notes. Abort in-flight agent voice
+  work on `/stop`, `/disconnect`, disablement, archival, deletion or rebinding.
+- Allow up to 256,000 input characters at both the bridge and style stages.
+  Limit speech synthesis to 4,000 characters by default, configurable up to
+  16,000. Default the voice read and style timeouts to 300 seconds, configurable
+  up to 1,800 seconds.
+- Include redacted `vox` settings and `vox.style.reasoningEffort` in
+  `herdr-relay matrix status`.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.0.4 — 10 December 2026
 
 - Disable Matrix access and stop node streaming when the owner leaves an
