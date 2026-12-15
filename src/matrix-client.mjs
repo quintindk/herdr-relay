@@ -183,13 +183,13 @@ export class MatrixClient {
     return (await this.sendMessage(mxid, roomId, { msgtype: 'm.text', body: title })).event_id;
   }
 
-  async setTyping(mxid, roomId, typing, timeoutMs = 30000, { requestTimeoutMs, signal } = {}) {
+  async setTyping(mxid, roomId, typing, timeoutMs = 30000, { requestTimeoutMs } = {}) {
     this.#guard(mxid);
     try {
-      // Clearing typing is cleanup and must still reach the homeserver during shutdown.
+      // Finish both sides of the typing update sequence during gateway shutdown.
       await this.#request('PUT', `${room(roomId)}/typing/${segment(mxid)}`, {
         mxid, body: { typing, ...(typing ? { timeout: timeoutMs } : {}) },
-        timeoutMs: requestTimeoutMs, signal, ignoreShutdown: !typing,
+        timeoutMs: requestTimeoutMs, ignoreShutdown: true,
       });
     }
     catch { /* Typing is cosmetic. */ }

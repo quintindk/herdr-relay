@@ -42,7 +42,7 @@ async function until(read, label = 'expected Matrix side effect', timeoutMs = 30
 }
 
 async function homeserver(t, config) {
-  const calls = [], sent = [], rooms = [], users = new Set(), media = new Map(), uploaded = [];
+  const calls = [], sent = [], rooms = [], users = new Set(), media = new Map(), uploaded = [], appliedTyping = new Map();
   const control = { recent: null, before: null, afterCreate: null, beforeSendResponse: null, invite: null, leave: null,
     inviteOnly: new Map(), upload: null, download: null, joinedMembers: null };
   const server = createServer(async (req, res) => {
@@ -146,7 +146,12 @@ async function homeserver(t, config) {
         rooms.find(item => item.id === roomId)?.joined.add(user);
         return reply(200, { room_id: roomId });
       }
-      if (route.startsWith('/profile/') || route.includes('/typing/')) return reply(200, {});
+      const typing = /^\/rooms\/([^/]+)\/typing\//.exec(route);
+      if (typing) {
+        appliedTyping.set(`${user}:${decodeURIComponent(typing[1])}`, body.typing);
+        return reply(200, {});
+      }
+      if (route.startsWith('/profile/')) return reply(200, {});
       return reply(404, { errcode: 'M_NOT_FOUND' });
     } catch { if (!res.headersSent) res.writeHead(500); res.end(); }
   });
@@ -154,7 +159,7 @@ async function homeserver(t, config) {
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const addMember = (roomId, member) => rooms.find(item => item.id === roomId)?.joined.add(member);
   const removeMember = (roomId, member) => rooms.find(item => item.id === roomId)?.joined.delete(member);
-  return { url: `http://127.0.0.1:${server.address().port}`, calls, control, sent, rooms, users, media, uploaded, addMember, removeMember };
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, control, sent, rooms, users, media, uploaded, appliedTyping, addMember, removeMember };
 }
 
 async function fixture(t, initialAgents = [], setup = () => {}, matrixOptions) {
@@ -1543,6 +1548,28 @@ test('a stalled Inbox typing reset cannot hold shutdown open', { timeout: 5000 }
     synthesis.resolve();
     reset.resolve();
   }
+});
+
+test('Inbox close resets applied typing after an already-issued start is applied', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('inbox'), sender = mxid('inbox');
+  const key = `${sender}:${room}`;
+  let close, startDelay;
+  f.hs.control.before = call => {
+    if (call.user !== sender || !call.route.includes('/typing/') || call.body.typing !== true) return;
+    close = f.gateway.close();
+    startDelay = delay(75);
+    return startDelay;
+  };
+  inboxAlert(f, inboxAgentBinding(f, 'lisa'), 'delayed-typing', 'Close before typing applies');
+  await until(() => close, 'close triggered by the typing request');
+  await close;
+  // The fake homeserver applies the start even if the caller cancelled its HTTP request.
+  await startDelay;
+  assert.equal(f.hs.appliedTyping.get(key), false);
+  assert.equal(voice.styleCalls.length, 0);
+  assert.equal(roomVoiceNotes(f, room).length, 0);
 });
 
 test('Inbox mute pre-empts outbound synthesis but lets in-flight owner replies finish, then unmute restores voice', async t => {
