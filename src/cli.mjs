@@ -82,6 +82,7 @@ async function matrixCommand(args) {
       homeserverUrl: config.homeserverUrl, appserviceUrl: config.appserviceUrl, appserviceBind: config.appserviceBind, appservicePort: config.appservicePort,
       ...(config.vox?.enabled ? { vox: { enabled: true, baseUrl: config.vox.baseUrl, sttModel: config.vox.sttModel,
         sttLanguage: config.vox.sttLanguage, ttsFormat: config.vox.ttsFormat, echoTranscript: config.vox.echoTranscript,
+        inboxVoice: config.vox.inboxVoice,
         cloudflareAccess: Boolean(config.vox.cloudflareAccess),
         style: { baseUrl: config.vox.style.baseUrl, model: config.vox.style.model, reasoningEffort: config.vox.style.reasoningEffort,
           cloudflareAccess: Boolean(config.vox.style.cloudflareAccess) } } } : {}) } : {}) };

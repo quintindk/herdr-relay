@@ -60,6 +60,8 @@ function resolveCloudflareAccess(section, prefix, inherited = null) {
 function parseVoxConfig(vox) {
   check(plainObject(vox), 'vox');
   check(typeof vox.enabled === 'boolean', 'vox.enabled');
+  const { inboxVoice = true } = vox;
+  check(typeof inboxVoice === 'boolean', 'vox.inboxVoice');
   if (!vox.enabled) return { enabled: false };
   const baseUrl = httpUrl(vox.baseUrl ?? 'http://127.0.0.1:8795', 'vox.baseUrl');
   const sttModel = optionalText(vox.sttModel, 'bark-3.0-pro', 'vox.sttModel');
@@ -105,7 +107,7 @@ function parseVoxConfig(vox) {
 
   return {
     enabled: true, baseUrl, sttModel, sttLanguage, sttKeywords, ttsFormat, maxInputBytes, maxTtsChars,
-    maxConcurrency, connectTimeoutMs, timeoutMs, echoTranscript, cloudflareAccess,
+    maxConcurrency, connectTimeoutMs, timeoutMs, echoTranscript, inboxVoice, cloudflareAccess,
     style: { baseUrl: styleBaseUrl, model: styleModel, apiKey, timeoutMs: styleTimeoutMs, reasoningEffort, maxTokens,
       cloudflareAccess: styleAccess, defaultPrompt, personas },
   };

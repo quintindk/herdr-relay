@@ -109,6 +109,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
     connectTimeoutMs: 15_000,
     timeoutMs: 300_000,
     echoTranscript: true,
+    inboxVoice: true,
     cloudflareAccess: null,
     style: {
       baseUrl: 'http://127.0.0.1:1234/v1',
@@ -143,6 +144,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
       connectTimeoutMs: 2500,
       timeoutMs: 45_000,
       echoTranscript: false,
+      inboxVoice: false,
       cloudflareAccessFile: cfFile,
       style: {
         baseUrl: 'https://lms.quintindk.co.za/v1/',
@@ -157,6 +159,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
   assert.equal(inherited.vox.baseUrl, 'https://voice.quintindk.co.za');
   assert.equal(inherited.vox.sttModel, null);
   assert.equal(inherited.vox.sttLanguage, null);
+  assert.equal(inherited.vox.inboxVoice, false);
   assert.deepEqual(inherited.vox.sttKeywords, ['Herdr', 'Continuwuity']);
   assert.deepEqual(inherited.vox.cloudflareAccess, { clientId: 'vox-client-id-secret.access', clientSecret: 'vox-client-secret-value' });
   assert.deepEqual(inherited.vox.style.cloudflareAccess, inherited.vox.cloudflareAccess, 'style inherits vox CF Access');
@@ -234,6 +237,10 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
   ]) {
     assert.throws(() => loadMatrixConfig(baseMatrixConfig({ vox: badVox })), { code: 'invalid_matrix_config' });
   }
+  for (const inboxVoice of ['yes', 1, null]) {
+    assert.throws(() => loadMatrixConfig(baseMatrixConfig({ vox: { enabled: true, inboxVoice } })),
+      { code: 'invalid_matrix_config', message: /vox\.inboxVoice/ });
+  }
 
   // CLI `matrix status` prints non-secret summary and redacts all secrets.
   const configPath = join(dir, 'matrix-vox.json');
@@ -257,6 +264,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
     sttLanguage: 'en',
     ttsFormat: 'ogg',
     echoTranscript: true,
+    inboxVoice: true,
     cloudflareAccess: true,
     style: {
       baseUrl: 'https://lms.quintindk.co.za/v1',

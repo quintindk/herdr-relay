@@ -71,17 +71,25 @@ For CLI enrolment, use `native agent enrol --remote` and optionally `--matrix-us
 
 ## Inbox, shared rooms and approvals
 
-- **`#inbox`:** Alerts and questions also render Markdown as Matrix HTML. `relay_owner_message` posts an alert. An owner-addressed blocking `relay_work_ask`, or a question escalated via `relay_agent_forward`, posts a question. Reply in its Matrix thread to answer the durable Relay question. Send `/mute` for subsequent alerts to use silent `m.notice`, or `/unmute` to restore `m.text`.
+- **`#inbox`:** Alerts and questions also render Markdown as Matrix HTML. `relay_owner_message` posts an alert. An owner-addressed blocking `relay_work_ask`, or a question escalated via `relay_agent_forward`, posts a question. Reply in its Matrix thread to answer the durable Relay question. Send `/mute` for subsequent alerts to use silent `m.notice` and stop outbound voice notes. Send `/unmute` to restore both.
 - **Shared rooms:** Invite at least two opted-in agents from the owner account and they auto-join. A plain owner message wakes only `@smithers` if present. `@mention` a room agent to wake it explicitly. The gateway fetches up to 20 recent room messages for context. Agent replies can mention other room agents for up to four agent-to-agent hops per owner turn. At the cap, a notice asks the owner to mention an agent to continue. `/stop` discards queued work and prevents further hops in the room. It does not abort a prompt already submitted to OpenCode.
 - **Approvals:** React to a `dev.heddle.agent.v1` approval card with ✅ to allow once, ❌ to deny, or ♾️ to always allow. The gateway forwards the decision to OpenCode and edits the original card in place.
 
-## Voice notes (DMs)
+## Voice notes
 
-Voice notes work in strict 1:1 opted-in agent DMs only (no third-party participants). `#inbox`, shared rooms and any DM with another joined member ignore `m.audio` events and suppress outbound voice replies.
+Voice notes require a strict 1:1 room with the owner and the Relay Matrix account for that room. Shared rooms ignore `m.audio`. A third-party invite or join cancels in-flight voice work.
+
+### Agent DMs
 
 - Normal Markdown `m.text` streaming is always preserved. An outbound MSC3245 voice note (`m.audio`) is sent only when the triggering prompt was itself a voice note. Text prompts remain text-only.
 - With `threadPerSession: false` (the default), sending a voice note inside an explicit Matrix thread keeps the transcript notice, streamed text reply and voice note reply in that thread. With `threadPerSession: true`, the transcript notice stays in the incoming thread while the streamed text reply and voice note reply route to the canonical OpenCode session thread.
-- By default (`echoTranscript: true`), the gateway posts a quiet `🎙️ <transcript>` `m.notice` before dispatching the prompt. Long transcripts are clipped identically for both the echo (fitting Matrix's PDU byte budget with `… [truncated]`) and the dispatched prompt. Transcribed speech is always dispatched as a normal prompt and never triggers `/stop` or `/disconnect`.
+- By default (`echoTranscript: true`), the gateway posts a quiet `🎙️ <transcript>` `m.notice` before dispatching the prompt. Long transcripts are clipped to fit the prompt and Matrix event limits. The echo marks truncation with `… [truncated]`. Transcribed speech is always dispatched as a normal prompt and never triggers `/stop` or `/disconnect`.
+
+### Relay Inbox
+
+- With `vox.enabled: true`, `#inbox` adds an MSC3245 voice note to alerts, execution failures and questions. Relay uses the sending agent's Matrix username if set. For agents without one, Relay uses the agent's name if it matches a voice persona. Otherwise it uses the `default` voice and the built-in British English style, unless you configure a different default style. The text stays available if audio fails.
+- Answer an open question with a voice note in its thread, or reply directly to its text or voice note. Relay ignores audio unrelated to a question. By default, Relay echoes the transcript and saves it as the answer, clipping both to the same 4,000-character limit.
+- `/mute` cancels in-flight outbound voice notes and suppresses new ones until `/unmute`. You can still answer open questions by voice while muted. Set `vox.inboxVoice` to `false` to disable Inbox voice in both directions without changing agent DM voice.
 
 ### Configuration
 
@@ -102,6 +110,7 @@ Add an optional `vox` block to `matrix.json`. All fields except `vox.enabled` ha
     "connectTimeoutMs": 15000,
     "timeoutMs": 300000,
     "echoTranscript": true,
+    "inboxVoice": true,
     "style": {
       "baseUrl": "http://127.0.0.1:1234/v1",
       "model": "qwen4-35b-a3b-uncensored",
@@ -144,7 +153,8 @@ Cloudflare Access credentials and `vox.style.apiKey` require HTTPS or loopback U
 | `vox.maxTtsChars` | `4000` | Maximum spoken characters passed to TTS (100–16000). |
 | `vox.maxConcurrency` | `2` | Maximum concurrent TTS syntheses (1–4). |
 | `vox.connectTimeoutMs` / `vox.timeoutMs` | `15000` / `300000` | Separate TCP connect (500–120000 ms) and post-connect read (1000–1800000 ms) budgets for cold worker starts. |
-| `vox.echoTranscript` | `true` | Post a quiet `🎙️` `m.notice` with the transcript before dispatching. |
+| `vox.echoTranscript` | `true` | Post a quiet `🎙️` `m.notice` with the transcript before dispatching a prompt or answering a question. |
+| `vox.inboxVoice` | `true` | Send Inbox alerts and questions as voice notes and accept voice replies to questions. |
 | `vox.cloudflareAccess` / `vox.cloudflareAccessFile` | `null` | Cloudflare Access service-token credentials (inherited by `vox.style`). |
 | `vox.style.baseUrl` / `vox.style.model` | `http://127.0.0.1:1234/v1` / `qwen4-35b-a3b-uncensored` | OpenAI-compatible chat completions endpoint used to rewrite replies for speech. |
 | `vox.style.apiKey` | `null` | Optional bearer token for the style endpoint (HTTPS or loopback only). |
@@ -156,7 +166,7 @@ Cloudflare Access credentials and `vox.style.apiKey` require HTTPS or loopback U
 ### Personas, synthesis and fallbacks
 
 - **Character personas:** Built-in style prompts ship for `lisa`, `skinner`, `barney`, `smithers`, `otto` and `lenny`. Override any slug or add custom slugs under `vox.style.personas`; unmatched slugs use `vox.style.defaultPrompt` or the built-in British English default.
-- **Voice defaults:** TTS requests pass `voice: <matrixUsername>` and omit `model` and `emotion` so `vox` resolves each speaker's engine, cloning clip, speed and emotion from `voices.yaml`.
+- **Voice defaults:** TTS requests pass a speaker slug and omit `model` and `emotion` so `vox` resolves each speaker's engine, cloning clip, speed and emotion from `voices.yaml`.
 - **ZONOS3-Mini speech cleaning:** Before TTS, spoken text is deterministically stripped of `<think>` reasoning blocks, fenced code blocks, Markdown formatting, raw URLs, stage directions (`*sighs*`, `[burp]`, `(clears throat)`, `<laugh/>`), emoji and Unicode Private Use Area codepoints, then clipped cleanly to `maxTtsChars`.
 - **Fallback rules:**
   - Offline nodes short-circuit before media download or STT and post the standard offline reply.

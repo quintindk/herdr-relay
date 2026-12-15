@@ -1333,7 +1333,231 @@ test('DM text prompt triggers zero voice calls and interleaved voice/text FIFO r
   assert.equal(f.hs.sent.filter(item => item.content.msgtype === 'm.audio').length, 1);
 });
 
-test('shared rooms and #inbox ignore m.audio events completely', async t => {
+function inboxAgentBinding(f, id) {
+  return f.command('agent.attach', { id, expectedBindingRevision: 0, directory: `/trusted/${id}`,
+    conversationId: `ses_${id}`, bindingId: `binding-${id}` });
+}
+
+function inboxAlert(f, agent, id, body) {
+  return f.command('owner_message.send', { id, body, senderAgentId: agent.id, sourceConversationId: agent.conversationId,
+    sourceBindingRevision: agent.bindingRevision }, node);
+}
+
+function inboxExecution(f, agent, id, originAgentId) {
+  const task = f.command('task.create', { id: `task-${id}`, title: 'Fixture task' });
+  const execution = f.command('execution.request', { id, taskId: task.id, taskRevision: task.revision, targetAgentId: agent.id,
+    ...(originAgentId ? { originAgentId } : {}), instructions: 'Work' });
+  return f.command('execution.admit', { id, expectedRevision: execution.revision, bindingId: agent.bindingId, runId: `run-${id}` }, node);
+}
+
+function inboxQuestion(f, agent, id, prompt, originAgentId) {
+  const run = inboxExecution(f, agent, `exec-${id}`, originAgentId);
+  return f.command('question.ask', { id, executionId: run.id, expectedRevision: run.revision, prompt }, node);
+}
+
+function registerVoiceClip(f) {
+  const url = `mxc://${serverName}/owner-voice`;
+  f.hs.media.set(url, { buffer: Buffer.from('OggS-owner-voice'), contentType: 'audio/ogg' });
+  return url;
+}
+
+const directReply = eventId => ({ 'm.in_reply_to': { event_id: eventId } });
+const roomVoiceNotes = (f, room) => f.hs.sent.filter(item => item.roomId === room && item.content.msgtype === 'm.audio');
+
+test('Inbox alerts use the mapped voice, the default British voice for an unmapped agent, and custom personas', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig({ style: { personas: { milhouse: 'Calm infrastructure engineer.' } } }) });
+  const room = f.dm('inbox');
+  f.enrol('gmail-sweep', false);
+  f.enrol('milhouse', false);
+  for (const [index, [name, slug, persona]] of [
+    ['lisa', 'lisa', /Lisa Simpson/],
+    ['gmail-sweep', 'default', /British English/],
+    ['milhouse', 'milhouse', /Calm infrastructure engineer/],
+  ].entries()) {
+    const agent = inboxAgentBinding(f, name);
+    const body = `**Alert from ${name}**`;
+    inboxAlert(f, agent, `alert-${name}`, body);
+    const audio = await until(() => roomVoiceNotes(f, room)[index]);
+    const alert = f.flag(body, room);
+    assert.equal(alert.content.msgtype, 'm.text');
+    assert.match(alert.content.formatted_body, /<strong>/);
+    assert.ok(f.hs.sent.indexOf(alert) < f.hs.sent.indexOf(audio));
+    assert.equal(audio.sender, mxid('inbox'));
+    assert.deepEqual(audio.content['org.matrix.msc3245.voice'], {});
+    assert.equal(voice.ttsCalls[index].body.voice, slug);
+    const [system, user] = voice.styleCalls[index].body.messages;
+    assert.match(system.content, persona);
+    assert.ok(system.content.includes(`from ${name}`));
+    assert.equal(user.content, `Agent update · ${name}\n\n${body}`);
+  }
+});
+
+for (const forward of [false, true]) test(`Inbox ${forward ? 'forwarded' : 'owner-addressed'} question links text and audio and accepts a voice answer`, async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa', 'bart'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('inbox'), prompt = 'Which region?';
+  const asked = inboxQuestion(f, inboxAgentBinding(f, 'lisa'), 'region', prompt, forward ? 'bart' : undefined);
+  if (forward) {
+    assert.equal(asked.addressedTo.id, 'bart');
+    f.command('question.forward', { id: asked.id, expectedRevision: asked.revision, reason: 'Needs owner', agentId: 'bart' }, node);
+  }
+  const audio = await until(() => roomVoiceNotes(f, room)[0]);
+  const written = f.flag(prompt, room);
+  await until(() => new MatrixState(f.stateFile).getInboxQuestion(audio.eventId) === asked.id);
+  assert.equal(new MatrixState(f.stateFile).getInboxQuestion(written.eventId), asked.id);
+  assert.deepEqual(audio.content['org.matrix.msc3245.voice'], {});
+  assert.equal(voice.ttsCalls[0].body.voice, 'lisa');
+  assert.equal(voice.styleCalls[0].body.messages[1].content, prompt);
+
+  if (forward) {
+    await f.txn([f.message(room, '/mute')]);
+    await until(() => f.flag('[inbox muted]', room));
+  }
+  const url = registerVoiceClip(f);
+  voice.state.sttText = forward ? '🚀'.repeat(2100) : 'South Africa North';
+  const root = forward ? written.eventId : audio.eventId;
+  const relation = forward ? { rel_type: 'm.thread', event_id: root } :
+    { rel_type: 'm.thread', event_id: '$unmapped', ...directReply(root) };
+  await f.txn([f.audio(room, { url, 'm.relates_to': relation })]);
+  const confirmed = await until(() => f.flag('✓ Answered', room));
+  const echo = f.flag('🎙️', room);
+  const answer = f.store.get('question', asked.id).answer.body;
+  assert.equal(echo.content.body, `🎙️ ${answer}`);
+  assert.equal(echo.content.msgtype, 'm.notice');
+  assert.equal(echo.content['m.relates_to'].event_id, root);
+  assert.equal(confirmed.content['m.relates_to'].event_id, root);
+  assert.equal(confirmed.content.msgtype, forward ? 'm.notice' : 'm.text');
+  assert.equal(f.store.get('execution', asked.executionId).state, 'continuation_ready');
+  if (forward) {
+    assert.ok(answer.endsWith('… [truncated]'));
+    assert.ok(answer.length <= 4000 && answer.isWellFormed());
+    assert.ok(Buffer.byteLength(JSON.stringify(echo.content)) <= 56_000);
+  } else assert.equal(answer, voice.state.sttText);
+
+  await f.txn([f.audio(room, { url, 'm.relates_to': directReply(written.eventId) })]);
+  const closed = await until(() => f.flag('Question already answered or closed.', room));
+  assert.equal(closed.content['m.relates_to'].event_id, written.eventId);
+  assert.equal(closed.content.msgtype, forward ? 'm.notice' : 'm.text');
+  assert.equal(voice.sttCalls.length, 1);
+});
+
+test('Inbox posts text and voice for execution failures, including settle and scheduled failures', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('inbox');
+  const agent = inboxAgentBinding(f, 'lisa');
+  const run = inboxExecution(f, agent, 'failed-settlement');
+  f.command('execution.settle', { id: run.id, expectedRevision: run.revision, outcome: 'failed', evidence: 'Fixture failure' }, node);
+  for (const [index, id] of ['failed-settlement', 'failed-event', 'failed-scheduled'].entries()) {
+    if (index) f.store.event(index === 1 ? 'execution.failed' : 'execution.scheduled_failure',
+      { id, state: 'failed', targetAgentId: agent.id }, node, id);
+    const audio = await until(() => roomVoiceNotes(f, room)[index]);
+    assert.equal(f.flag(`Execution failed: ${id}`, room).content.msgtype, 'm.text');
+    assert.deepEqual(audio.content['org.matrix.msc3245.voice'], {});
+    assert.equal(voice.ttsCalls[index].body.voice, 'lisa');
+  }
+});
+
+test('Inbox mute pre-empts outbound synthesis but lets in-flight owner replies finish, then unmute restores voice', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('inbox'), agent = inboxAgentBinding(f, 'lisa');
+  inboxQuestion(f, agent, 'mute-question', 'Continue the deployment?');
+  await until(() => roomVoiceNotes(f, room)[0]);
+  const root = f.flag('Continue the deployment?', room).eventId;
+  const url = registerVoiceClip(f);
+  const tts = Promise.withResolvers(), stt = Promise.withResolvers();
+  voice.state.ttsDelay = () => tts.promise;
+  voice.state.sttDelay = () => stt.promise;
+  try {
+    inboxAlert(f, agent, 'abort-alert', 'Abort this alert voice');
+    const synthesising = await until(() => voice.ttsCalls[1]);
+    await f.txn([f.audio(room, { url, 'm.relates_to': directReply(root) })]);
+    const transcribing = await until(() => voice.sttCalls[0]);
+    await f.txn([f.message(room, '/mute')]);
+    await until(() => synthesising.aborted);
+    assert.equal(transcribing.aborted, false);
+    assert.equal(f.flag('[inbox muted]', room), undefined, 'mute command is still queued behind the reply');
+    stt.resolve();
+    await until(() => f.flag('[inbox muted]', room));
+    assert.equal(f.store.get('question', 'mute-question').answer.body, voice.state.sttText);
+    assert.equal(roomVoiceNotes(f, room).length, 1);
+    inboxAlert(f, agent, 'muted-alert', 'Muted alert');
+    assert.equal((await until(() => f.flag('Muted alert', room))).content.msgtype, 'm.notice');
+    await f.txn([f.message(room, '/unmute')]);
+    await until(() => f.flag('[inbox unmuted]', room));
+    assert.equal(voice.styleCalls.length, 2);
+  } finally {
+    tts.resolve();
+    stt.resolve();
+    voice.state.ttsDelay = null;
+    voice.state.sttDelay = null;
+  }
+  inboxAlert(f, agent, 'restored-alert', 'Restored alert');
+  await until(() => roomVoiceNotes(f, room)[1]);
+});
+
+test('Inbox voice opt-out leaves agent DM voice working', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig({ inboxVoice: false }) });
+  const inbox = f.dm('inbox'), dm = f.dm('lisa'), url = registerVoiceClip(f);
+  const asked = inboxQuestion(f, inboxAgentBinding(f, 'lisa'), 'no-audio', 'Still text?');
+  const written = await until(() => f.flag('Still text?', inbox));
+  await f.txn([f.audio(inbox, { url, 'm.relates_to': directReply(written.eventId) }), f.message(inbox, '/unmute')]);
+  await until(() => f.flag('[inbox unmuted]', inbox));
+  assert.equal(f.store.get('question', asked.id).status, 'open');
+  assert.equal(voice.sttCalls.length, 0);
+  assert.equal(voice.styleCalls.length, 0);
+  await f.txn([f.audio(dm, { url })]);
+  await until(() => f.actions.some(action => action.body === voice.state.sttText));
+  f.turn('lisa', 'Agent DM voice still works');
+  await until(() => roomVoiceNotes(f, dm)[0]);
+  assert.equal(roomVoiceNotes(f, inbox).length, 0);
+});
+
+test('Inbox third-party invite cancels both voice directions and non-1:1 membership blocks new audio', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('inbox'), url = registerVoiceClip(f), agent = inboxAgentBinding(f, 'lisa');
+  const asked = inboxQuestion(f, agent, 'membership', 'Private question?');
+  const written = await until(() => f.flag('Private question?', room));
+  await until(() => roomVoiceNotes(f, room)[0]);
+  const tts = Promise.withResolvers(), stt = Promise.withResolvers();
+  voice.state.ttsDelay = () => tts.promise;
+  voice.state.sttDelay = () => stt.promise;
+  const audio = () => f.audio(room, { url, 'm.relates_to': directReply(written.eventId) });
+  try {
+    inboxAlert(f, agent, 'alert-before-invite', 'Private alert');
+    const synthesising = await until(() => voice.ttsCalls[1]);
+    await f.txn([audio()]);
+    const transcribing = await until(() => voice.sttCalls[0]);
+    await f.txn([f.invite(room, 'third-party')]);
+    await until(() => synthesising.aborted && transcribing.aborted);
+  } finally {
+    tts.resolve();
+    stt.resolve();
+    voice.state.ttsDelay = null;
+    voice.state.sttDelay = null;
+  }
+  assert.equal(f.store.get('question', asked.id).status, 'open');
+  f.hs.addMember(room, mxid('third-party'));
+  inboxAlert(f, agent, 'blocked-alert', 'Text only after third party joined');
+  const memberChecks = () => f.hs.calls.filter(call => call.user === mxid('inbox') && call.route.endsWith('/joined_members')).length;
+  const previousChecks = memberChecks();
+  const thread = { 'm.relates_to': directReply(written.eventId) };
+  await f.txn([audio(), f.message(room, 'Text still answers', thread), audio(), f.message(room, '/unmute')]);
+  await until(() => f.flag('[inbox unmuted]', room) && f.flag('Text only after third party joined', room));
+  await until(() => memberChecks() >= previousChecks + 3);
+  assert.equal(f.store.get('question', asked.id).answer.body, 'Text still answers');
+  assert.equal(f.flag('Question already answered or closed.', room), undefined);
+  assert.equal(f.flag('🎙️', room), undefined);
+  assert.equal(voice.sttCalls.length, 1);
+  assert.equal(voice.styleCalls.length, 2);
+  assert.equal(roomVoiceNotes(f, room).length, 1);
+});
+
+test('shared rooms ignore all audio and Inbox ignores flat audio unrelated to a question', async t => {
   const voice = await mockVoiceServices(t);
   const f = await fixture(t, ['lisa', 'smithers'], undefined, { vox: voice.voxConfig() });
   const shared = `!shared-voice:${serverName}`;
