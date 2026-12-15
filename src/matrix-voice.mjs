@@ -4,10 +4,11 @@ import { request as httpsRequest } from 'node:https';
 import { clipText } from './matrix-protocol.mjs';
 import { buildStyleSystemPrompt, resolveVoicePersona } from './matrix-voice-personas.mjs';
 
-const MAX_STYLE_INPUT_CHARS = 16_000;
-const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_STYLE_INPUT_CHARS = 256_000;
+const MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_AUDIO_RESPONSE_BYTES = 50 * 1024 * 1024;
 const MAX_TTS_WAITERS = 32;
+const DEFAULT_MAX_TTS_CHARS = 4000;
 
 const MIME_TO_EXT = Object.freeze({
   'audio/ogg': '.ogg',
@@ -172,9 +173,9 @@ function stripFencedCodeBlocks(text) {
   return kept.join('\n');
 }
 
-export function sanitiseSpokenText(text, maxChars = 1000) {
+export function sanitiseSpokenText(text, maxChars = DEFAULT_MAX_TTS_CHARS) {
   if (typeof text !== 'string' || !text.trim()) return '';
-  const limit = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : 1000;
+  const limit = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULT_MAX_TTS_CHARS;
   let value = text.replace(/\r\n?/g, '\n');
 
   // Strip reasoning blocks (complete and unclosed trailing blocks).
@@ -329,8 +330,8 @@ function voiceHttpRequest({
   method = 'POST',
   headers = {},
   body,
-  connectTimeoutMs = 5000,
-  timeoutMs = 90_000,
+  connectTimeoutMs = 15_000,
+  timeoutMs = 300_000,
   maxResponseBytes = MAX_JSON_RESPONSE_BYTES,
   signal,
   label = 'Voice service',
@@ -527,16 +528,18 @@ export class MatrixVoice {
       sttKeywords: Array.isArray(config.sttKeywords) ? [...config.sttKeywords] : [],
       ttsFormat: config.ttsFormat ?? 'ogg',
       maxInputBytes: config.maxInputBytes ?? 25 * 1024 * 1024,
-      maxTtsChars: config.maxTtsChars ?? 1000,
+      maxTtsChars: config.maxTtsChars ?? DEFAULT_MAX_TTS_CHARS,
       maxConcurrency,
-      connectTimeoutMs: config.connectTimeoutMs ?? 5000,
-      timeoutMs: config.timeoutMs ?? 90_000,
+      connectTimeoutMs: config.connectTimeoutMs ?? 15_000,
+      timeoutMs: config.timeoutMs ?? 300_000,
       cloudflareAccess: config.cloudflareAccess ?? null,
       style: {
         baseUrl: config.style?.baseUrl ?? 'http://127.0.0.1:1234/v1',
         model: config.style?.model ?? 'qwen4-35b-a3b-uncensored',
         apiKey: config.style?.apiKey ?? null,
-        timeoutMs: config.style?.timeoutMs ?? 30_000,
+        timeoutMs: config.style?.timeoutMs ?? 300_000,
+        reasoningEffort: config.style?.reasoningEffort === undefined ? 'medium' : config.style.reasoningEffort,
+        maxTokens: config.style?.maxTokens ?? null,
         cloudflareAccess: config.style?.cloudflareAccess !== undefined
           ? config.style.cloudflareAccess
           : (config.cloudflareAccess ?? null),
@@ -607,7 +610,6 @@ export class MatrixVoice {
       const system = buildStyleSystemPrompt({
         persona,
         agentName: agentName ?? agentUsername,
-        maxTtsChars: this.#config.maxTtsChars,
       });
       const payload = Buffer.from(JSON.stringify({
         model: this.#config.style.model,
@@ -616,7 +618,8 @@ export class MatrixVoice {
           { role: 'user', content: clipText(text, MAX_STYLE_INPUT_CHARS) },
         ],
         temperature: 0.7,
-        max_tokens: 1500,
+        ...(this.#config.style.maxTokens !== null ? { max_tokens: this.#config.style.maxTokens } : {}),
+        ...(this.#config.style.reasoningEffort !== null ? { reasoning_effort: this.#config.style.reasoningEffort } : {}),
       }), 'utf8');
       const response = await voiceHttpRequest({
         url,

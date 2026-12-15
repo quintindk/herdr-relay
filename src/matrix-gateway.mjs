@@ -472,11 +472,11 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         if (!stillActive()) return;
         const agent = current(agentId);
         sender = mxid(agent.matrixUsername);
-        const timeoutMs = config.vox?.timeoutMs ?? 90_000;
+        const timeoutMs = config.vox?.timeoutMs ?? 300_000;
         const format = config.vox?.ttsFormat ?? 'ogg';
         if (!await isStrictDirectRoom(sender, roomId, combined) || !stillActive()) return;
         typingStarted = true;
-        await client.setTyping(sender, roomId, true, timeoutMs);
+        await client.setTyping(sender, roomId, true, Math.max(timeoutMs, config.vox?.style?.timeoutMs ?? 300_000));
         if (!stillActive()) return;
         const { text: spoken } = await voice.summariseForSpeech({
           text: rawText,
@@ -676,7 +676,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         return;
       }
       const maxInputBytes = config.vox?.maxInputBytes ?? 25 * 1024 * 1024;
-      const timeoutMs = config.vox?.timeoutMs ?? 90_000;
+      const timeoutMs = config.vox?.timeoutMs ?? 300_000;
       if (typeof content.info?.size === 'number' && content.info.size > maxInputBytes) {
         await send(agentMxid, roomId, 'Voice note is too large to transcribe — please send text.', { thread, notice: true });
         return;

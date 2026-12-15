@@ -104,17 +104,19 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
     sttKeywords: [],
     ttsFormat: 'ogg',
     maxInputBytes: 25 * 1024 * 1024,
-    maxTtsChars: 1000,
+    maxTtsChars: 4000,
     maxConcurrency: 2,
-    connectTimeoutMs: 5000,
-    timeoutMs: 90_000,
+    connectTimeoutMs: 15_000,
+    timeoutMs: 300_000,
     echoTranscript: true,
     cloudflareAccess: null,
     style: {
       baseUrl: 'http://127.0.0.1:1234/v1',
       model: 'qwen4-35b-a3b-uncensored',
       apiKey: null,
-      timeoutMs: 30_000,
+      timeoutMs: 300_000,
+      reasoningEffort: 'medium',
+      maxTokens: null,
       cloudflareAccess: null,
       defaultPrompt: null,
       personas: {},
@@ -148,7 +150,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
         apiKey: 'style-api-key-secret',
         timeoutMs: 20_000,
         defaultPrompt: 'Short British voice notes.',
-        personas: { 'smal-ai-infra': 'Calm infrastructure specialist.' },
+        personas: { milhouse: 'Calm infrastructure specialist.' },
       },
     },
   }));
@@ -160,7 +162,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
   assert.deepEqual(inherited.vox.style.cloudflareAccess, inherited.vox.cloudflareAccess, 'style inherits vox CF Access');
   assert.equal(inherited.vox.style.baseUrl, 'https://lms.quintindk.co.za/v1');
   assert.equal(inherited.vox.style.apiKey, 'style-api-key-secret');
-  assert.deepEqual(inherited.vox.style.personas, { 'smal-ai-infra': 'Calm infrastructure specialist.' });
+  assert.deepEqual(inherited.vox.style.personas, { milhouse: 'Calm infrastructure specialist.' });
   assert.deepEqual(loadMatrixConfig(inherited), inherited, 'loaded CF file config re-loads idempotently');
 
   const disabledStyleAccess = loadMatrixConfig(baseMatrixConfig({
@@ -208,11 +210,12 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
     { enabled: true, maxInputBytes: 0 },
     { enabled: true, maxInputBytes: 100 * 1024 * 1024 + 1 },
     { enabled: true, maxTtsChars: 99 },
-    { enabled: true, maxTtsChars: 4001 },
+    { enabled: true, maxTtsChars: 16_001 },
     { enabled: true, maxConcurrency: 0 },
     { enabled: true, maxConcurrency: 5 },
     { enabled: true, connectTimeoutMs: 499 },
-    { enabled: true, timeoutMs: 300_001 },
+    { enabled: true, connectTimeoutMs: 120_001 },
+    { enabled: true, timeoutMs: 1_800_001 },
     { enabled: true, echoTranscript: 'yes' },
     { enabled: true, cloudflareAccess: { clientId: 'a', clientSecret: 'b' }, cloudflareAccessFile: cfFile },
     { enabled: true, cloudflareAccessFile: join(dir, 'does-not-exist.env') },
@@ -223,6 +226,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
     { enabled: true, style: { apiKey: 'bad token with space' } },
     { enabled: true, style: { baseUrl: 'http://192.168.1.50:1234/v1', apiKey: 'secret-key' } },
     { enabled: true, style: { timeoutMs: 500 } },
+    { enabled: true, style: { timeoutMs: 1_800_001 } },
     { enabled: true, style: { cloudflareAccess: { clientId: 'a', clientSecret: 'b' }, cloudflareAccessFile: styleCfFile } },
     { enabled: true, style: { personas: { 'Bad Slug': 'Prompt' } } },
     { enabled: true, style: { personas: { constructor: 'Prompt' } } },
@@ -257,6 +261,7 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
     style: {
       baseUrl: 'https://lms.quintindk.co.za/v1',
       model: 'qwen4-35b-a3b-uncensored',
+      reasoningEffort: 'medium',
       cloudflareAccess: true,
     },
   });
@@ -265,6 +270,33 @@ test('matrix-config parses optional vox config, defaults, Cloudflare Access inhe
     'vox-client-id-secret.access', 'vox-client-secret-value', cfFile,
   ]) {
     assert.equal(rawStatus.includes(secret), false, `matrix status must not expose ${secret}`);
+  }
+});
+
+test('matrix-config accepts larger Vox limits and validates style reasoning options', () => {
+  const parseVox = (vox = {}) => loadMatrixConfig(baseMatrixConfig({ vox: { enabled: true, ...vox } })).vox;
+  const limits = { maxTtsChars: 16_000, connectTimeoutMs: 120_000, timeoutMs: 1_800_000 };
+  const parsed = parseVox({ ...limits, style: { timeoutMs: 1_800_000, maxTokens: 1_000_000 } });
+  for (const [field, value] of Object.entries(limits)) assert.equal(parsed[field], value);
+  assert.equal(parsed.style.timeoutMs, 1_800_000);
+  assert.equal(parsed.style.maxTokens, 1_000_000);
+
+  for (const reasoningEffort of ['none', 'low', 'medium', 'high', null]) {
+    assert.equal(parseVox({ style: { reasoningEffort } }).style.reasoningEffort, reasoningEffort);
+  }
+  for (const maxTokens of [1, 4096, null]) {
+    assert.equal(parseVox({ style: { maxTokens } }).style.maxTokens, maxTokens);
+  }
+  for (const [field, values] of Object.entries({
+    reasoningEffort: ['auto', 'Medium', '', true, 1, {}],
+    maxTokens: [0, -1, 1_000_001, 1.5, '4096', false, [], Number.MAX_SAFE_INTEGER + 1],
+  })) {
+    for (const value of values) {
+      assert.throws(() => parseVox({ style: { [field]: value } }), {
+        code: 'invalid_matrix_config',
+        message: `Invalid Matrix configuration: vox.style.${field}`,
+      });
+    }
   }
 });
 
@@ -468,11 +500,19 @@ test('voice personas cover all six characters, honour overrides and enforce ZONO
   assert.equal(resolveVoicePersona('unknown-agent', { defaultPrompt: 'Custom default.' }), 'Custom default.');
   assert.equal(resolveVoicePersona('lisa', { defaultPrompt: 'Custom default.' }), VOICE_PERSONAS.lisa);
   assert.equal(resolveVoicePersona('lisa', { personas: { lisa: 'Override Lisa.' } }), 'Override Lisa.');
-  assert.equal(resolveVoicePersona('smal-ai-infra', { personas: { 'smal-ai-infra': 'Infra persona.' } }), 'Infra persona.');
+  assert.equal(resolveVoicePersona('milhouse', { personas: { milhouse: 'Infra persona.' } }), 'Infra persona.');
 
-  const prompt = buildStyleSystemPrompt({ persona: VOICE_PERSONAS.smithers, agentName: 'Smithers', maxTtsChars: 750 });
+  const options = { persona: VOICE_PERSONAS.smithers, agentName: 'Smithers' };
+  const prompt = buildStyleSystemPrompt(options);
+  for (const maxTtsChars of [750, 1000, 4000, 16_000]) {
+    assert.equal(buildStyleSystemPrompt({ ...options, maxTtsChars }), prompt);
+  }
   assert.match(prompt, /Smithers/);
-  assert.match(prompt, /750/);
+  assert.doesNotMatch(prompt, /\b\d+\b/);
+  assert.match(prompt, /full written reply is already visible in the chat/i);
+  assert.match(prompt, /spoken summary in character.*two to five sentences.*headline outcome, key takeaways.*questions or decisions/i);
+  assert.match(prompt, /do not recite.*or count characters/i);
+  assert.match(prompt, /stay faithful.*never invent facts or claims/i);
   assert.match(prompt, /pure spoken prose/i);
   assert.match(prompt, /stage directions/i);
 });
@@ -573,6 +613,8 @@ test('sanitiseSpokenText strips thinking blocks, ZONOS3-unsafe cues, Markdown, e
 
   // Hard clip on unbroken token and astral-plane surrogate-pair boundary
   assert.equal(sanitiseSpokenText('abcdefghijklmno', 10), 'abcdefghij');
+  assert.equal(sanitiseSpokenText('a'.repeat(4200)), 'a'.repeat(4000));
+  assert.equal(sanitiseSpokenText('a'.repeat(4200), 0), 'a'.repeat(4000));
   const astral = sanitiseSpokenText(`${'a'.repeat(9)}\u{20000}tail`, 10);
   assert.equal(astral, 'a'.repeat(9));
   assert.equal(astral.isWellFormed(), true);
@@ -676,7 +718,7 @@ test('MatrixVoice summariseForSpeech rewrites with persona, strips thinking tags
     choices: [{ message: { content: '<think>plan response</think>*URRP!* Hey Quintin, the tests all passed, well, hang on, yeah every single one of them! <think>trailing' } }],
   });
   const rewritten = await voice.summariseForSpeech({
-    text: 'x'.repeat(20_000),
+    text: 'x'.repeat(260_000),
     agentUsername: 'barney',
     agentName: 'Barney',
   });
@@ -691,10 +733,11 @@ test('MatrixVoice summariseForSpeech rewrites with persona, strips thinking tags
   assert.equal(call.headers['cf-access-client-secret'], 'inherited-sec');
   assert.equal(call.body.model, 'qwen4-35b-a3b-uncensored');
   assert.equal(call.body.temperature, 0.7);
-  assert.equal(call.body.max_tokens, 1500);
+  assert.equal('max_tokens' in call.body, false);
+  assert.equal(call.body.reasoning_effort, 'medium');
   assert.equal(call.body.messages[0].role, 'system');
   assert.match(call.body.messages[0].content, /Barney Gumble/);
-  assert.equal(call.body.messages[1].content.length, 16_000, 'raw input bounded to 16,000 chars');
+  assert.equal(call.body.messages[1].content.length, 256_000, 'raw input bounded to 256,000 chars');
 
   // Empty thinking-only LLM response falls back
   next.body = JSON.stringify({ choices: [{ message: { content: '<think>ran out of tokens' } }] });
@@ -764,6 +807,43 @@ test('MatrixVoice summariseForSpeech rewrites with persona, strips thinking tags
     insecureCfStyleVoice.summariseForSpeech({ text: 'Do not leak cf token', agentUsername: 'lisa' }),
     { code: 'voice_insecure_credentials', retryable: false },
   );
+});
+
+test('MatrixVoice accepts a style response with a reasoning trace larger than 2 MiB', async t => {
+  const response = JSON.stringify({ choices: [{ message: {
+    reasoning_content: 'x'.repeat(2 * 1024 * 1024),
+    content: 'Spoken summary.',
+  } }] });
+  const llmServer = await startServer(t, async (req, res) => {
+    await readBody(req);
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(response);
+  });
+  const voice = new MatrixVoice({ style: { baseUrl: llmServer.url } });
+  assert.deepEqual(await voice.summariseForSpeech({ text: 'Written update.' }), {
+    text: 'Spoken summary.', fallback: false,
+  });
+});
+
+test('MatrixVoice sends configured style reasoning effort and token cap, omitting either when null', async t => {
+  const requests = [];
+  const llmServer = await startServer(t, async (req, res) => {
+    requests.push(JSON.parse((await readBody(req)).toString('utf8')));
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      choices: [{ message: { content: 'Spoken summary.' } }],
+    }));
+  });
+  for (const [reasoningEffort, maxTokens] of [['low', 4096], ['high', null], ['none', null], [null, 2048], [null, null]]) {
+    const { vox } = loadMatrixConfig(baseMatrixConfig({
+      vox: { enabled: true, style: { baseUrl: llmServer.url, reasoningEffort, maxTokens } },
+    }));
+    const result = await new MatrixVoice(vox).summariseForSpeech({ text: 'Written update.' });
+    assert.deepEqual(result, { text: 'Spoken summary.', fallback: false });
+    const body = requests.at(-1);
+    assert.equal(Object.hasOwn(body, 'reasoning_effort'), reasoningEffort !== null);
+    assert.equal(body.reasoning_effort, reasoningEffort ?? undefined);
+    assert.equal(Object.hasOwn(body, 'max_tokens'), maxTokens !== null);
+    assert.equal(body.max_tokens, maxTokens ?? undefined);
+  }
 });
 
 test('MatrixVoice synthesise omits model/emotion, parses duration, caps concurrency and separates connect vs read timeouts', async t => {

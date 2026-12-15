@@ -57,15 +57,15 @@ export function resolveVoicePersona(username, styleConfig) {
   return DEFAULT_VOICE_STYLE_PROMPT;
 }
 
-export function buildStyleSystemPrompt({ persona, agentName, maxTtsChars = 1000 } = {}) {
+// The options object still accepts maxTtsChars; the speech sanitiser applies that limit.
+export function buildStyleSystemPrompt({ persona, agentName } = {}) {
   const voice = typeof persona === 'string' && persona.trim() ? persona.trim() : DEFAULT_VOICE_STYLE_PROMPT;
-  const limit = Number.isSafeInteger(maxTtsChars) && maxTtsChars >= 100 ? maxTtsChars : 1000;
   const speaker = typeof agentName === 'string' && agentName.trim() ? ` from ${agentName.trim()}` : '';
   return [
     `Rewrite the assistant's written reply${speaker} into a short spoken voice note ready to be read aloud by text-to-speech.`,
     `Persona: ${voice}`,
-    `Length: keep the spoken note concise and strictly under ${limit} characters (usually 1 to 4 natural sentences unless extra detail is essential).`,
-    'Accuracy: preserve all key outcomes, numbers, errors, decisions, and next actions faithfully. Never invent facts or omit critical warnings.',
+    'The full written reply is already visible in the chat. Give a crisp, natural spoken summary in character, using roughly two to five sentences to cover the headline outcome, key takeaways, and any questions or decisions that need attention.',
+    'Do not recite every bullet, figure, or sub-option verbatim or count characters. Stay faithful to the written reply, keep critical warnings, and never invent facts or claims.',
     'Spoken output rules:',
     '- Output pure spoken prose only, with no preamble, labels, or meta-commentary.',
     '- Never include stage directions or sound effects in asterisks, brackets, parentheses, or angle brackets.',

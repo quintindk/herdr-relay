@@ -1207,7 +1207,7 @@ async function mockVoiceServices(t) {
 
 test('DM voice note round-trip handles multi-step text, persona styling, TTS, MSC3245 flat and threaded replies', async t => {
   const voice = await mockVoiceServices(t);
-  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig({ style: { timeoutMs: 450_000 } }) });
   const room = f.dm('lisa');
   const clip1 = `mxc://${serverName}/clip1`;
   const clip2 = `mxc://${serverName}/clip2`;
@@ -1230,6 +1230,8 @@ test('DM voice note round-trip handles multi-step text, persona styling, TTS, MS
   assert.equal(voice.styleCalls.length, 1);
   assert.match(voice.styleCalls[0].body.messages[0].content, /Lisa Simpson/);
   assert.equal(voice.styleCalls[0].body.messages[1].content, 'Step one: checked cluster health.\n\nStep two: all 12 tests passed.');
+  const typingStarts = f.hs.calls.filter(call => call.route.includes('/typing/') && call.body?.typing === true);
+  assert.deepEqual(typingStarts.map(call => call.body.timeout), [300_000, 450_000]);
   assert.equal(voice.ttsCalls.length, 1);
   assert.deepEqual(voice.ttsCalls[0].body, {
     input: 'I checked the deployment and all twelve tests passed.',
@@ -1270,6 +1272,27 @@ test('DM voice note round-trip handles multi-step text, persona styling, TTS, MS
   const threadedAudio = await until(() => f.hs.sent.filter(item => item.roomId === room && item.content.msgtype === 'm.audio')[1]);
   assert.equal(threadedAudio.content['m.relates_to'].rel_type, 'm.thread');
   assert.equal(threadedAudio.content['m.relates_to'].event_id, threadRoot);
+});
+
+test('voice-triggered DM reply preserves text past 32,768 characters in the style request', async t => {
+  const voice = await mockVoiceServices(t);
+  const f = await fixture(t, ['lisa'], undefined, { vox: voice.voxConfig() });
+  const room = f.dm('lisa');
+  const clip = `mxc://${serverName}/long-reply`;
+  f.hs.media.set(clip, { buffer: Buffer.from('OggS-voice-note'), contentType: 'audio/ogg' });
+  await f.txn([f.audio(room, { url: clip })]);
+  await until(() => f.actions.some(action => action.type === 'agent.chat' && action.body === voice.state.sttText));
+
+  const marker = 'Late finding: approval needed before deployment.';
+  const firstStep = `${'Progress so far. '.repeat(2500)}${marker}`;
+  const finalStep = 'Summary complete.';
+  f.turn('lisa', null, { steps: [firstStep, finalStep] });
+
+  const call = await until(() => voice.styleCalls[0]);
+  const input = call.body.messages.find(message => message.role === 'user').content;
+  assert.ok(input.indexOf(marker) > 32_768);
+  assert.equal(input, `${firstStep}\n\n${finalStep}`);
+  await until(() => f.hs.sent.find(item => item.roomId === room && item.content.msgtype === 'm.audio'));
 });
 
 test('DM text prompt triggers zero voice calls and interleaved voice/text FIFO replies match exact prompts', async t => {

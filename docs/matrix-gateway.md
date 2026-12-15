@@ -97,15 +97,17 @@ Add an optional `vox` block to `matrix.json`. All fields except `vox.enabled` ha
     "sttKeywords": ["Herdr", "Continuwuity"],
     "ttsFormat": "ogg",
     "maxInputBytes": 26214400,
-    "maxTtsChars": 1000,
+    "maxTtsChars": 4000,
     "maxConcurrency": 2,
-    "connectTimeoutMs": 5000,
-    "timeoutMs": 90000,
+    "connectTimeoutMs": 15000,
+    "timeoutMs": 300000,
     "echoTranscript": true,
     "style": {
       "baseUrl": "http://127.0.0.1:1234/v1",
       "model": "qwen4-35b-a3b-uncensored",
-      "timeoutMs": 30000
+      "timeoutMs": 300000,
+      "reasoningEffort": "medium",
+      "maxTokens": null
     }
   }
 }
@@ -123,7 +125,7 @@ When Relay reaches `vox` and LM Studio over HTTPS behind Cloudflare Access, poin
       "baseUrl": "https://lms.quintindk.co.za/v1",
       "model": "qwen4-35b-a3b-uncensored",
       "personas": {
-        "smal-ai-infra": "Speak like a calm, direct infrastructure engineer giving a concise handover."
+        "milhouse": "Speak like a calm, direct infrastructure engineer giving a concise handover."
       }
     }
   }
@@ -139,14 +141,16 @@ Cloudflare Access credentials and `vox.style.apiKey` require HTTPS or loopback U
 | `vox.sttKeywords` | `[]` | Up to 64 domain hints sent as JSON to STT. |
 | `vox.ttsFormat` | `ogg` | Output format (`ogg`, `wav`, `mp3`, `flac`) sent to `/v1/audio/speech`. |
 | `vox.maxInputBytes` | `26214400` (25 MiB) | Hard ceiling on inbound Matrix media size (checked on header and stream). |
-| `vox.maxTtsChars` | `1000` | Maximum spoken characters passed to TTS (100–4000). |
+| `vox.maxTtsChars` | `4000` | Maximum spoken characters passed to TTS (100–16000). |
 | `vox.maxConcurrency` | `2` | Maximum concurrent TTS syntheses (1–4). |
-| `vox.connectTimeoutMs` / `vox.timeoutMs` | `5000` / `90000` | Separate TCP connect and post-connect read budgets for cold worker starts. |
+| `vox.connectTimeoutMs` / `vox.timeoutMs` | `15000` / `300000` | Separate TCP connect (500–120000 ms) and post-connect read (1000–1800000 ms) budgets for cold worker starts. |
 | `vox.echoTranscript` | `true` | Post a quiet `🎙️` `m.notice` with the transcript before dispatching. |
 | `vox.cloudflareAccess` / `vox.cloudflareAccessFile` | `null` | Cloudflare Access service-token credentials (inherited by `vox.style`). |
 | `vox.style.baseUrl` / `vox.style.model` | `http://127.0.0.1:1234/v1` / `qwen4-35b-a3b-uncensored` | OpenAI-compatible chat completions endpoint used to rewrite replies for speech. |
 | `vox.style.apiKey` | `null` | Optional bearer token for the style endpoint (HTTPS or loopback only). |
-| `vox.style.timeoutMs` | `30000` | Timeout for the style rewrite before falling back to deterministic cleaning. |
+| `vox.style.timeoutMs` | `300000` | Style rewrite timeout (1000–1800000 ms) before falling back to deterministic cleaning. |
+| `vox.style.reasoningEffort` | `"medium"` | Reasoning effort sent to the style model: `"none"`, `"low"`, `"medium"`, or `"high"`. Use `null` to omit `reasoning_effort`. |
+| `vox.style.maxTokens` | `null` | Optional output token cap (1–1000000). `null` omits `max_tokens` and leaves the limit to the style server. |
 | `vox.style.defaultPrompt` / `vox.style.personas` | built-in | Custom fallback style prompt and per-slug persona overrides. |
 
 ### Personas, synthesis and fallbacks

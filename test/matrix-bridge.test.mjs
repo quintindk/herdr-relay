@@ -744,32 +744,32 @@ test('executionTexts accumulates non-empty multi-step text, survives an empty fi
   assert.equal(bounded.executionTexts.at(-1), 'Part 35');
 });
 
-test('executionTexts bounds aggregate character size at 32768 while preserving full finalText and streamed frames', async t => {
+test('executionTexts bounds aggregate character size at 256,000 while preserving full finalText and streamed frames', async t => {
   const { emit, frames, completed } = harness(t);
-  // 4 steps of 12,000 chars each: oldest entries are evicted so total <= 32,768 chars.
-  for (let i = 1; i <= 4; i++) {
+  // Each step fits a Matrix frame. Together they exceed the aggregate limit by one step.
+  const steps = Array.from({ length: 17 }, (_, i) => String.fromCharCode(97 + i).repeat(16_000));
+  for (const [i, body] of steps.entries()) {
     const id = `chunk-${i}`;
-    const body = String(i).repeat(12_000);
     await emit('session.step.started', { assistantMessageID: id });
     await emit('session.text.ended', { assistantMessageID: id, ordinal: 0, text: body });
-    await emit('session.step.ended', { assistantMessageID: id, finish: i === 4 ? 'stop' : 'tool-calls' });
+    await emit('session.step.ended', { assistantMessageID: id, finish: i === steps.length - 1 ? 'stop' : 'tool-calls' });
   }
   const multi = completed.at(-1);
-  assert.equal(multi.finalText, '4'.repeat(12_000));
-  assert.deepEqual(multi.executionTexts, ['3'.repeat(12_000), '4'.repeat(12_000)]);
-  assert.ok(multi.executionTexts.reduce((sum, item) => sum + item.length, 0) <= 32_768);
-  assert.deepEqual(frames.map(frame => frame.event.text), ['1', '2', '3', '4'].map(digit => digit.repeat(12_000)));
+  assert.equal(multi.finalText, steps.at(-1));
+  assert.deepEqual(multi.executionTexts, steps.slice(1));
+  assert.equal(multi.executionTexts.reduce((sum, item) => sum + item.length, 0), 256_000);
+  assert.deepEqual(frames.map(frame => frame.event.text), steps);
 
-  // A single 40,000-char step with a surrogate pair at the 32,768 boundary clips executionTexts cleanly
+  // A single step with a surrogate pair straddling the 256,000 boundary clips executionTexts cleanly
   // without altering finalText.
-  const huge = `${'a'.repeat(32_767)}🚀${'b'.repeat(7_231)}`;
+  const huge = `${'a'.repeat(255_999)}🚀tail`;
   await emit('session.step.started', { assistantMessageID: 'huge-step' });
   await emit('session.text.ended', { assistantMessageID: 'huge-step', ordinal: 0, text: huge });
   await emit('session.step.ended', { assistantMessageID: 'huge-step', finish: 'stop' });
   const single = completed.at(-1);
   assert.equal(single.finalText, huge);
   assert.equal(single.executionTexts.length, 1);
-  assert.equal(single.executionTexts[0], 'a'.repeat(32_767));
+  assert.equal(single.executionTexts[0], 'a'.repeat(255_999));
   assert.equal(single.executionTexts[0].isWellFormed(), true);
 });
 

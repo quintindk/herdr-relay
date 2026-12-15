@@ -5,7 +5,7 @@ const BASE32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const COMPLETED_ID_LIMIT = 64;
 const PENDING_ROUTE_LIMIT = 32;
 const EXECUTION_TEXT_LIMIT = 32;
-const EXECUTION_TEXT_CHAR_LIMIT = 32_768;
+const EXECUTION_TEXT_CHAR_LIMIT = 256_000;
 const oneLine = text => String(text).replace(/[\s\u0085]+/g, ' ').trim();
 
 function newUlid() {

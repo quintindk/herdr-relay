@@ -71,10 +71,10 @@ function parseVoxConfig(vox) {
   const ttsFormat = vox.ttsFormat ?? 'ogg';
   check(typeof ttsFormat === 'string' && ttsFormats.has(ttsFormat), 'vox.ttsFormat');
   const maxInputBytes = safeInt(vox.maxInputBytes ?? 25 * 1024 * 1024, 1, 100 * 1024 * 1024, 'vox.maxInputBytes');
-  const maxTtsChars = safeInt(vox.maxTtsChars ?? 1000, 100, 4000, 'vox.maxTtsChars');
+  const maxTtsChars = safeInt(vox.maxTtsChars ?? 4000, 100, 16_000, 'vox.maxTtsChars');
   const maxConcurrency = safeInt(vox.maxConcurrency ?? 2, 1, 4, 'vox.maxConcurrency');
-  const connectTimeoutMs = safeInt(vox.connectTimeoutMs ?? 5000, 500, 30_000, 'vox.connectTimeoutMs');
-  const timeoutMs = safeInt(vox.timeoutMs ?? 90_000, 1000, 300_000, 'vox.timeoutMs');
+  const connectTimeoutMs = safeInt(vox.connectTimeoutMs ?? 15_000, 500, 120_000, 'vox.connectTimeoutMs');
+  const timeoutMs = safeInt(vox.timeoutMs ?? 300_000, 1000, 1_800_000, 'vox.timeoutMs');
   const echoTranscript = vox.echoTranscript ?? true;
   check(typeof echoTranscript === 'boolean', 'vox.echoTranscript');
   const cloudflareAccess = resolveCloudflareAccess(vox, 'vox', null);
@@ -88,7 +88,11 @@ function parseVoxConfig(vox) {
   const apiKey = rawStyle.apiKey === undefined || rawStyle.apiKey === null ? null : rawStyle.apiKey;
   check(apiKey === null || bearerToken(apiKey), 'vox.style.apiKey');
   check(!apiKey || isSecureOrLoopback(styleBaseUrl), 'vox.style.apiKey requires HTTPS or loopback vox.style.baseUrl');
-  const styleTimeoutMs = safeInt(rawStyle.timeoutMs ?? 30_000, 1000, 120_000, 'vox.style.timeoutMs');
+  const styleTimeoutMs = safeInt(rawStyle.timeoutMs ?? 300_000, 1000, 1_800_000, 'vox.style.timeoutMs');
+  const reasoningEffort = rawStyle.reasoningEffort === undefined ? 'medium' : rawStyle.reasoningEffort;
+  check([null, 'none', 'low', 'medium', 'high'].includes(reasoningEffort), 'vox.style.reasoningEffort');
+  const maxTokens = rawStyle.maxTokens ?? null;
+  if (maxTokens !== null) safeInt(maxTokens, 1, 1_000_000, 'vox.style.maxTokens');
   const styleAccess = resolveCloudflareAccess(rawStyle, 'vox.style', cloudflareAccess);
   check(!styleAccess || isSecureOrLoopback(styleBaseUrl), 'vox.style.cloudflareAccess requires HTTPS or loopback vox.style.baseUrl');
   const defaultPrompt = optionalText(rawStyle.defaultPrompt, null, 'vox.style.defaultPrompt', { allowControl: true });
@@ -102,7 +106,7 @@ function parseVoxConfig(vox) {
   return {
     enabled: true, baseUrl, sttModel, sttLanguage, sttKeywords, ttsFormat, maxInputBytes, maxTtsChars,
     maxConcurrency, connectTimeoutMs, timeoutMs, echoTranscript, cloudflareAccess,
-    style: { baseUrl: styleBaseUrl, model: styleModel, apiKey, timeoutMs: styleTimeoutMs,
+    style: { baseUrl: styleBaseUrl, model: styleModel, apiKey, timeoutMs: styleTimeoutMs, reasoningEffort, maxTokens,
       cloudflareAccess: styleAccess, defaultPrompt, personas },
   };
 }

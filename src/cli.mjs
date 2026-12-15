@@ -83,7 +83,7 @@ async function matrixCommand(args) {
       ...(config.vox?.enabled ? { vox: { enabled: true, baseUrl: config.vox.baseUrl, sttModel: config.vox.sttModel,
         sttLanguage: config.vox.sttLanguage, ttsFormat: config.vox.ttsFormat, echoTranscript: config.vox.echoTranscript,
         cloudflareAccess: Boolean(config.vox.cloudflareAccess),
-        style: { baseUrl: config.vox.style.baseUrl, model: config.vox.style.model,
+        style: { baseUrl: config.vox.style.baseUrl, model: config.vox.style.model, reasoningEffort: config.vox.style.reasoningEffort,
           cloudflareAccess: Boolean(config.vox.style.cloudflareAccess) } } } : {}) } : {}) };
   }
   console.log(JSON.stringify(status, null, 2));
