@@ -7,6 +7,7 @@ import { grantDate } from './grants-view.mjs';
 import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 import { BoardText, modalSize, appendBoardInput } from './board-text.mjs';
 import { boardRowViewport } from './board-row-layout.mjs';
+import { boardListPage, boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 
 const h = React.createElement, clean = value => decisionText(value).trim();
 export const nativeBoardViews = ['tasks', 'agents', 'inbox', 'grants', 'schedules'];
@@ -25,13 +26,15 @@ function GrantDialog({ modal, setModal, submit, board, width, height }) {
   const scopeEditing = creating || limitEditing && modal.index === 1 && (item.scope?.roots?.length ?? 0) === 1;
   const fields = creating ? ['agent', 'node', 'root', 'profile', 'limit', 'directories', 'dispatch', 'replacement', 'reason'] :
     [...(choices.length ? ['choice'] : []), ...(scopeEditing ? ['root'] : []), ...(limitEditing ? ['limit'] : []), ...(choices.length && item?.kind !== 'publication' ? ['reason'] : [])];
+  const editing = !modal.confirm && !modal.locked && fields.includes(modal.field) && ['root', 'profile', 'limit', 'reason'].includes(modal.field);
   useInput((input, key) => {
     if (key.escape) { if (modal.confirm && !modal.locked) setModal({ ...modal, confirm: false }); else setModal(null); return; }
     if (modal.busy) return;
     if (!choices.length && key.return) { setModal(null); return; }
+    const page = boardPageDelta(input, key, viewport, editing);
+    if (page !== undefined) { setModal({ ...modal, scroll: clampBoardOffset(offset + page, maxScroll) }); return; }
     if (modal.locked) return;
     if (input === 't' && !['root', 'profile', 'limit', 'reason'].includes(modal.field)) { setModal({ ...modal, technical: !modal.technical }); return; }
-    if (key.pageDown || key.pageUp) { setModal({ ...modal, scroll: Math.max(0, modal.scroll + (key.pageDown ? 6 : -6)) }); return; }
     if (modal.confirm) { if (key.return) void submit(modal); return; }
     if (key.tab && fields.length) { setModal({ ...modal, field: fields[(fields.indexOf(modal.field) + 1) % fields.length] }); return; }
     const delta = key.downArrow ? 1 : key.upArrow ? -1 : 0;
@@ -64,7 +67,7 @@ function GrantDialog({ modal, setModal, submit, board, width, height }) {
     mark('node', `Destination: ${node?.name ?? 'No nodes'}`), mark('root', `Folder scope: ${modal.root}`), mark('profile', `Profile: ${modal.profile}`),
     mark('limit', `Node-wide enrolment ceiling: ${modal.limit}`), mark('directories', `Create folders: ${modal.directories ? 'Yes' : 'No'}`),
     mark('dispatch', `Assign work: ${modal.dispatch ? 'Yes' : 'No'}`), mark('replacement', `Replace existing receiving chats: ${modal.replacement ? 'Yes' : 'No'}`),
-    'Review policy: human', 'Expiry: no expiry', 'This creates permission only. It does not itself open a new agent.'] : item ? [
+    'Review policy: human', 'Expiry: no expiry', 'Save this permission.'] : item ? [
     `Requesting agent: ${item.requesterName ?? item.from ?? 'This terminal'}`, `Destination: ${item.nodeName ?? 'Not applicable'} · ${item.machineName ?? ''}`,
     `State: ${item.stateLabel}`, ...(item.folders ?? []).map(folder => `Folder: ${folder}`), ...(item.actions ?? []).map(action => `Action: ${action}`),
     ...(item.approvalRequestId ? [`Originating request: ${item.approvalRequestId}`] : []),
@@ -84,7 +87,8 @@ function GrantDialog({ modal, setModal, submit, board, width, height }) {
     ...(modal.technical ? [`Identity: ${item.entityId}`, `Revision: ${item.revision}`, `Node: ${item.nodeId ?? ''}`, `Request hash: ${item.requestHash ?? ''}`] : []),
   ] : ['Loading security item…'];
   const lines = [title, ...(modal.error ? ['Error', modal.error] : []), ...details.filter(Boolean), ...(modal.confirm && modal.reason ? [`Reason\n${modal.reason}`] : [])].flatMap(line => wrapBoardText(line, columns));
-  const viewport = Math.max(1, size - 2 - titleRows - choiceLines.length - reasonRows - statusRows - hintRows), offset = Math.min(modal.scroll, Math.max(0, lines.length - viewport));
+  const viewport = Math.max(1, size - 2 - titleRows - choiceLines.length - reasonRows - statusRows - hintRows);
+  const maxScroll = Math.max(0, lines.length - viewport), offset = clampBoardOffset(modal.scroll, maxScroll);
   return h(Box, { position: 'absolute', left: Math.max(0, Math.floor((width - w) / 2)), top: Math.max(0, Math.floor((height - size) / 2)),
     width: w, height: size, borderStyle: 'round', borderColor: 'yellow', backgroundColor: 'black', paddingX: 2, flexDirection: 'column', overflow: 'hidden' },
   h(BoardText, { text: title, columns, rows: titleRows, bold: true, color: 'yellow' }),
@@ -102,8 +106,10 @@ function RepairDialog({ modal, setModal, preview, submit, width, height }) {
   const fields = ['target', 'limit', 'dispatch', 'reason'];
   useInput((input, key) => {
     if (key.escape) { if (modal.confirm && !modal.locked) setModal({ ...modal, confirm: false, preview: null }); else setModal(null); return; }
-    if (modal.busy || modal.locked) return;
-    if (key.pageDown || key.pageUp) { setModal({ ...modal, scroll: Math.max(0, modal.scroll + (key.pageDown ? 6 : -6)) }); return; }
+    if (modal.busy) return;
+    const page = boardPageDelta(input, key, viewport, !modal.confirm && !modal.locked && ['limit', 'reason'].includes(modal.field));
+    if (page !== undefined) { setModal({ ...modal, scroll: clampBoardOffset(offset + page, maxScroll) }); return; }
+    if (modal.locked) return;
     if (modal.confirm) { if (key.return) void submit(modal); return; }
     if (key.return) { void preview(modal); return; }
     if (key.tab) { setModal({ ...modal, field: fields[(fields.indexOf(modal.field) + 1) % fields.length] }); return; }
@@ -125,7 +131,8 @@ function RepairDialog({ modal, setModal, preview, submit, width, height }) {
     mark('reason', `Reason (optional): ${modal.reason ?? ''}`), modal.confirm ? 'Confirm: Request repair approval' : ''];
   const hint = modal.locked ? 'Decision retained. Esc close; reconcile it in Grants → Pending.' : modal.confirm ? 'Enter request approval · Esc back · PgUp/Dn' : 'Enter preview · Tab edit · ↑/↓ choose preparation · Esc close · PgUp/Dn';
   const lines = details.filter(Boolean).flatMap(line => wrapBoardText(line, columns)), titleRows = wrapBoardText(title, columns).length, hintRows = wrapBoardText(hint, columns).length;
-  const viewport = Math.max(1, size - 2 - titleRows - hintRows), offset = Math.min(modal.scroll, Math.max(0, lines.length - viewport));
+  const viewport = Math.max(1, size - 2 - titleRows - hintRows);
+  const maxScroll = Math.max(0, lines.length - viewport), offset = clampBoardOffset(modal.scroll, maxScroll);
   return h(Box, { position: 'absolute', left: Math.max(0, Math.floor((width - w) / 2)), top: Math.max(0, Math.floor((height - size) / 2)),
     width: w, height: size, borderStyle: 'round', borderColor: 'yellow', backgroundColor: 'black', paddingX: 2, flexDirection: 'column', overflow: 'hidden' },
   h(BoardText, { text: title, columns, rows: titleRows, bold: true, color: 'yellow' }),
@@ -142,7 +149,8 @@ export function GrantsPanel({ board, offline, loaded, width, height, detailGrant
   const items = (grants[sections[section]] ?? []).filter(item => !filter || clean(`${item.title} ${item.summary} ${item.requesterName} ${item.nodeName} ${item.entityId} ${item.searchText ?? ''} ${(item.folders ?? []).join(' ')}`).toLowerCase().includes(filter.toLowerCase()));
   const exact = selectedId ? items.findIndex(item => item.id === selectedId) : -1, index = exact >= 0 ? exact : Math.min(selected, Math.max(0, items.length - 1));
   useEffect(() => { setSelected(0); setSelectedId(null); }, [section, filter]);
-  useEffect(() => { setRowScroll(0); }, [selected, section, filter, width, height]);
+  const activeId = items[index]?.id;
+  useEffect(() => { setRowScroll(0); }, [index, activeId, section, filter, width, height]);
   const open = async (item, shortcut) => {
     const requestId = randomUUID();
     setModal({ item, requestId, busy: true, index: 0, field: 'choice', scroll: 0, reason: '', key: `human-grant:${randomUUID()}` });
@@ -168,7 +176,7 @@ export function GrantsPanel({ board, offline, loaded, width, height, detailGrant
         if (!roots.every(root => canonicalDirectory(root) && (ceiling.mode === 'localUser' || withinRoots(root, ceiling.roots)))) throw Error('Folder scope is outside the destination node policy.');
         if (!Number.isSafeInteger(limit) || limit <= 0 || limit > ceiling.maxAgents) throw Error(`Node-wide limit must be 1..${ceiling.maxAgents}.`);
         if (!current.creating && current.index === 0 && limit !== current.item.scope.maxAgents && !board.interactiveRecoveryAvailable)
-          throw Error('Backend upgrade required to change the ceiling on a one-off approval. No decision was sent.');
+          throw Error('Upgrade the backend to change the ceiling for this request.');
         scope = current.creating ? { mode: 'roots', roots, profiles: [current.profile], maxAgents: limit, allowNewEnrolments: true,
           allowCreateDirectories: current.directories, allowDispatch: current.dispatch, allowReplacement: current.replacement, reviewPolicy: 'human' } :
           current.index === 0 ? { maxAgents: limit } : { ...current.item.scope, roots, maxAgents: limit };
@@ -224,9 +232,20 @@ export function GrantsPanel({ board, offline, loaded, width, height, detailGrant
     if (key.tab) { onView(key.shift ? -1 : 1); return; }
     if (input === 'q' || key.escape) { onQuit(); return; }
     if (key.leftArrow || key.rightArrow || ['1', '2', '3'].includes(input)) { setSection(['1', '2', '3'].includes(input) ? Number(input) - 1 : (section + (key.rightArrow ? 1 : 2)) % 3); return; }
-    if (key.downArrow || input === 'j') { const next = Math.max(0, Math.min(items.length - 1, index + 1)); setSelected(next); setSelectedId(items[next]?.id ?? null); }
-    if (key.upArrow || input === 'k') { const next = Math.max(0, index - 1); setSelected(next); setSelectedId(items[next]?.id ?? null); }
-    if (key.pageDown || key.pageUp) { setRowScroll(value => Math.max(0, Math.min(Math.max(0, (blocks[index]?.length || 0) - viewport), value + (key.pageDown ? viewport - 1 : 1 - viewport)))); return; }
+    const select = next => { setSelected(next); setSelectedId(items[next]?.id ?? null); };
+    const page = boardPageDelta(input, key, viewport);
+    if (page !== undefined) {
+      const next = boardListPage(blocks, index, rowScroll, viewport, page);
+      select(next.index);
+      setRowScroll(next.offset);
+      return;
+    }
+    const step = key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : 0;
+    if (step) {
+      const next = clampBoardOffset(index + step, items.length - 1);
+      if (next !== index) { select(next); setRowScroll(0); }
+      return;
+    }
     if (input === '/') setSearching(true);
     if (input === 'r') refresh();
     if (key.return && items[index] && detailGrant) void open(items[index]);
@@ -243,9 +262,9 @@ export function GrantsPanel({ board, offline, loaded, width, height, detailGrant
   });
   const header = ['RELAY / GRANTS', nativeBoardTabs(board, offline, loaded).map(([id, title]) => id === 'grants' ? `[${title}]` : title).join('  '),
     sections.map((name, i) => `${section === i ? '› ' : ''}${name[0].toUpperCase() + name.slice(1)} (${!loaded ? '…' : !board.grantsAvailable ? '?' : grants[name]?.length ?? 0})`).join('  '),
-    offline ? 'OFFLINE · decisions remain retained for reconciliation' : 'Security requests and permissions. Folder scope is not an OS sandbox.'].flatMap(text => wrapBoardText(text, width));
+    offline ? 'OFFLINE · pending decisions are saved' : 'Permission requests and grants.'].flatMap(text => wrapBoardText(text, width));
   const footer = [searching ? `/${filter}▏` : notice || '←/→ or 1/2/3 sections · j/k move · Enter inspect · v revoke · p repair · n new permission',
-    'Tab main view · PgUp/Dn · / search · r refresh · q quit'].flatMap(text => wrapBoardText(text, width));
+    'Tab view · PgUp/Dn · g/G · / search · r refresh · q quit'].flatMap(text => wrapBoardText(text, width));
   const viewport = Math.max(1, height - header.length - footer.length - 2);
   const blocks = items.map(item => [item.title, `${item.requesterName ?? item.from ?? ''} → ${item.nodeName ?? 'This terminal'} · ${item.stateLabel}`,
     item.folders?.join('\n') || item.summary || '', ...(item.preparations ?? []).filter(request => ['blocked', 'waiting_capacity'].includes(request.state))

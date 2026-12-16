@@ -1,7 +1,8 @@
 import { isAbsolute } from 'node:path';
-import { supportingInput, blockingInboxItems, userShellCompletionInput, humanInput, agentReference, agentSelectionInput, modelReference, modelSelectionInput } from './native-input.mjs';
+import { supportingInput, blockingInboxItems, humanInput, agentReference, agentSelectionInput, modelReference, modelSelectionInput } from './native-input.mjs';
 import { digest, normaliseIsoTimestamp, requireValue } from '../../src/protocol.mjs';
 import { SPAN_KIND, withSpan } from '../../src/telemetry.mjs';
+import { opencodeConnectionError } from '../../src/opencode-connection-errors.mjs';
 
 function check(condition, code) {
   if (!condition) throw Object.assign(new Error(code), { code });
@@ -17,22 +18,51 @@ export function checkV2Version(version) {
 
 // Versioned OpenCode adapter used by Relay node execution and observation.
 export class NativeOpenCodeV2 {
-  constructor(client, identity) {
+  #refreshing;
+  #refreshClient;
+
+  constructor(client, identity, { refreshClient } = {}) {
     check(identity && typeof identity.sessionId === 'string' && identity.sessionId &&
       typeof identity.projectId === 'string' && identity.projectId &&
       typeof identity.directory === 'string' && isAbsolute(identity.directory) &&
       Number.isSafeInteger(identity.createdAt) && identity.createdAt > 0, 'invalid_native_identity');
     this.client = client;
     this.identity = structuredClone(identity);
+    this.#refreshClient = refreshClient;
+  }
+
+  setClient(client) { this.client = client; }
+
+  async refreshClient(failedClient = this.client) {
+    if (failedClient !== this.client) return this.client;
+    if (!this.#refreshClient) return null;
+    if (!this.#refreshing) this.#refreshing = Promise.resolve().then(() => this.#refreshClient()).then(client => {
+      if (client) this.setClient(client);
+      return client;
+    }).finally(() => { this.#refreshing = null; });
+    return this.#refreshing;
+  }
+
+  async withClient(call, { write = false, signal } = {}) {
+    const client = this.client;
+    try { return await call(client); }
+    catch (error) {
+      if (signal?.aborted || !opencodeConnectionError(error)) throw error;
+      const fresh = await this.refreshClient(client).catch(() => null);
+      // A reset or lost response may follow acceptance. Observe that prompt
+      // instead of replaying it. Only retry a request that could not get through.
+      if (!fresh || signal?.aborted || write && !opencodeConnectionError(error, { beforeDelivery: true })) throw error;
+      return call(fresh);
+    }
   }
 
   verify(options) {
     return withSpan('opencode.session_verify', { kind: SPAN_KIND.CLIENT }, async span => {
-      const session = await this.client.session.get({ sessionID: this.identity.sessionId }, options);
+      const session = await this.withClient(client => client.session.get({ sessionID: this.identity.sessionId }, options), options);
       requireValue(session?.id === this.identity.sessionId && typeof session.projectID === 'string' && session.projectID.trim() &&
         session.location?.directory === this.identity.directory && session.time?.created === this.identity.createdAt &&
         !session.time.archived && !session.revert, 'native_identity_mismatch',
-        '[native_identity_mismatch] The saved OpenCode conversation identity no longer matches. Stop and ask the human or coordinator to inspect the exact chat, workspace and pinned binding. Do not automatically reattach, replace the agent or replay work.', 409);
+        '[native_identity_mismatch] OpenCode chat changed. Check its Relay attachment.', 409);
       if (span.isRecording()) span.setAttribute('session.id', session.id);
       return session;
     });
@@ -43,7 +73,7 @@ export class NativeOpenCodeV2 {
   availability(options) {
     return withSpan('opencode.session_availability', { kind: SPAN_KIND.CLIENT }, async () => {
       await this.verify(options);
-      const active = await this.client.session.active(options);
+      const active = await this.withClient(client => client.session.active(options), options);
       check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
       return Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available';
     });
@@ -52,7 +82,7 @@ export class NativeOpenCodeV2 {
   presence() {
     return withSpan('opencode.session_availability', { kind: SPAN_KIND.CLIENT }, async () => {
       const session = await this.verify();
-      const active = await this.client.session.active();
+      const active = await this.withClient(client => client.session.active());
       check(active && typeof active === 'object' && !Array.isArray(active), 'invalid_native_response');
       return { availability: Object.hasOwn(active, this.identity.sessionId) ? 'busy' : 'available',
         updatedAt: normaliseIsoTimestamp(session?.time?.updated), idleAt: normaliseIsoTimestamp(session?.time?.idle) };
@@ -64,8 +94,8 @@ export class NativeOpenCodeV2 {
       await this.verify();
       let pageCount = 0;
       const listPage = async (order, cursor, cursors) => {
-        const page = await this.client.message.list({ sessionID: this.identity.sessionId,
-          ...(cursor ? { cursor } : { order, limit: 100 }) });
+        const page = await this.withClient(client => client.message.list({ sessionID: this.identity.sessionId,
+          ...(cursor ? { cursor } : { order, limit: 100 }) }));
         check(page && Array.isArray(page.data) && page.cursor, 'invalid_native_response');
         const next = page.cursor.next;
         check(!next || typeof next === 'string' && !cursors.has(next), 'invalid_native_cursor');
@@ -119,7 +149,8 @@ export class NativeOpenCodeV2 {
       }
       if (span.isRecording()) span.setAttributes({ page_count: pageCount, item_count: messages.length });
       const [active, inbox] = await Promise.all([
-        this.client.session.active(), this.client.session.inbox.list({ sessionID: this.identity.sessionId }),
+        this.withClient(client => client.session.active()),
+        this.withClient(client => client.session.inbox.list({ sessionID: this.identity.sessionId })),
       ]);
       check(active && typeof active === 'object' && !Array.isArray(active) && Array.isArray(inbox), 'invalid_native_response');
       const session = await this.verify();
@@ -141,15 +172,14 @@ export class NativeOpenCodeV2 {
 
   send(invocation, options) {
     return withSpan('opencode.session_prompt', { kind: SPAN_KIND.CLIENT }, async () => {
-      await this.verify();
+      await this.verify(options);
       check(typeof invocation.messageId === 'string' && invocation.messageId &&
         typeof invocation.prompt === 'string' && invocation.prompt, 'invalid_native_invocation');
-      // Durable callers persist intent; explicitly best-effort run notices do not.
-      // All callers enforce local admission. No retry or atomic idle-and-send claim.
-      return this.client.session.prompt({ sessionID: this.identity.sessionId,
+      // OpenCode queues the prompt; callers check availability before sending.
+      return this.withClient(client => client.session.prompt({ sessionID: this.identity.sessionId,
         id: invocation.messageId, text: invocation.prompt, delivery: 'queue', metadata: { herdrRelayInvocation: invocation.messageId,
           ...(invocation.noticeKind ? { herdrRelayNotice: invocation.noticeKind } : {}),
-          ...(invocation.runResultNotice ? { herdrRelayRunResult: invocation.runResultNotice } : {}) } }, options);
+          ...(invocation.runResultNotice ? { herdrRelayRunResult: invocation.runResultNotice } : {}) } }, options), { write: true, signal: options?.signal });
     });
   }
 }
@@ -159,9 +189,9 @@ function nativeFailure(error) {
     message: 'Backend execution admission was missing before native context preparation.' };
   if (error.type === 'provider.auth' && error.status === 401 && /^input item(?: ID)? does not belong to this connection\.?$/i.test(error.message))
     return { stage: 'native', code: 'provider_history_connection_mismatch',
-      message: 'The model provider rejected a saved conversation item from another connection. The failed run was not replayed.' };
+      message: 'The provider rejected saved history from another connection.' };
   return { stage: 'native', code: /^[a-z][a-z0-9_]{0,95}$/.test(error.type ?? '') ? error.type : 'native_error',
-    message: 'Native execution failed. Inspect the exact terminal receipt on the destination.' };
+    message: 'OpenCode failed. Check the destination chat.' };
 }
 
 export function observeV2(snapshot, invocation) {
@@ -169,14 +199,12 @@ export function observeV2(snapshot, invocation) {
   if (index < 0) return { state: 'uncertain', reason: 'message_not_observed' };
   const user = snapshot.messages[index];
   if (user.type !== 'user' || user.text !== invocation.prompt) return { state: 'conflict', reason: 'message_payload_mismatch' };
-  const priorIds = new Set(invocation.priorMessageIds ?? []), priorShellIds = new Set(invocation.priorShellIds ?? []);
-  const priorShell = { allowedShellMessageIds: priorIds, allowedShellIds: priorShellIds };
+  const priorIds = new Set(invocation.priorMessageIds ?? []);
   if (invocation.interactive === true) {
-    const unexpected = snapshot.messages.slice(0, index).find((message, offset) =>
+    const unexpected = snapshot.messages.slice(0, index).find(message =>
       ['user', 'synthetic', 'shell', 'location-switched', 'agent-switched', 'model-switched'].includes(message.type) &&
       !priorIds.has(message.id) &&
-      !supportingInput(message, snapshot.messages.slice(0, offset)) &&
-      !userShellCompletionInput(message, snapshot.messages.slice(0, offset), priorShell));
+      !supportingInput(message));
     if (unexpected) return { state: 'conflict', reason: 'concurrent_native_input', inputId: unexpected.id, inputType: unexpected.type };
     let anchor = index;
     const inputs = [], modelSelections = [], agentSelections = [];
@@ -208,7 +236,7 @@ export function observeV2(snapshot, invocation) {
         selectedAgent = agent; continue;
       }
       if (['user', 'synthetic', 'shell', 'location-switched', 'agent-switched', 'model-switched'].includes(message.type) &&
-        !supportingInput(message, snapshot.messages.slice(index + 1, offset)))
+        !supportingInput(message))
         return { state: 'conflict', reason: 'concurrent_native_input', inputId: message.id, inputType: message.type };
     }
     if (modelSelections.length) {
@@ -244,11 +272,10 @@ export function observeV2(snapshot, invocation) {
   // turn through its first idle receipt and refuse any intervening foreign input.
   const terminalOffset = snapshot.messages.slice(index + 1).findIndex(message => message.type === 'idle');
   const end = terminalOffset < 0 ? snapshot.messages.length : index + 1 + terminalOffset;
-  const foreign = snapshot.messages.slice(0, end).find((message, offset) =>
+  const foreign = snapshot.messages.slice(0, end).find(message =>
     ['user', 'synthetic', 'shell', 'location-switched', 'agent-switched', 'model-switched'].includes(message.type) &&
     message.id !== invocation.messageId && !priorIds.has(message.id) &&
-    !supportingInput(message, snapshot.messages.slice(index + 1, offset)) &&
-    !(offset < index && userShellCompletionInput(message, snapshot.messages.slice(0, offset), priorShell)));
+    !supportingInput(message));
   if (foreign) return { state: 'conflict', reason: 'concurrent_native_input', inputId: foreign.id, inputType: foreign.type };
   if (terminalOffset < 0 || !snapshot.idle || snapshot.inbox.length) return { state: 'observed', reason: 'awaiting_terminal_response' };
   const terminal = snapshot.messages[end];

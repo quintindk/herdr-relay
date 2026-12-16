@@ -3,6 +3,7 @@ import { digest, now, requireValue } from './protocol.mjs';
 import { autoGrantTrustedRoot, interactiveGrantCovers, interactiveGrantMismatch, interactiveScope, requestInteractiveGrant, selectInteractiveGrant, nodeGrantPolicy } from './grants.mjs';
 import { interactiveCapacity } from './interactive-capacity.mjs';
 import { requestInteractiveRepair, applyInteractiveInspection } from './interactive-repair.mjs';
+import { headlessAuthority } from './headless-setup-contract.mjs';
 
 const fields = (p, allowed, required = []) => requireValue(p && typeof p === 'object' && !Array.isArray(p) &&
   Object.keys(p).every(k => allowed.includes(k)) && required.every(k => Object.hasOwn(p, k)), 'invalid_request', 'Missing or unsupported interactive provisioning fields');
@@ -78,9 +79,25 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
       requireValue(typeof p.initialTask.instructions === 'string' && p.initialTask.instructions.trim() && p.initialTask.instructions.length <= 16000,
         'invalid_request', 'Bounded initial task instructions required');
     }
-    source(p);
+    const requester = store.agent(actor, p.requesterAgentId);
+    const headless = Boolean(requester.headlessSetupId);
+    if (headless) {
+      store.nodeOnly(actor, requester.nodeId);
+      const { setup } = headlessAuthority(store, actor, requester.headlessSetupId);
+      requireValue(setup.state === 'ready' && setup.agentId === requester.id && setup.nodeId === requester.nodeId &&
+        requester.ownerId === store.owner && requester.conversationId === p.sourceConversationId && setup.sessionId === p.sourceConversationId &&
+        (requester.bindingRevision ?? 1) === p.sourceBindingRevision,
+      'stale_binding', 'The current ready headless chat must submit this request', 409);
+    } else source(p);
     const agent = p.agentId ? store.get('agent', p.agentId) : null;
     p.directory ??= agent?.directory; p.name ??= agent?.name;
+    if (headless) {
+      const policy = nodeGrantPolicy(store, p.nodeId);
+      requireValue(canonicalDirectory(p.directory) && (policy.mode === 'localUser' || withinRoots(p.directory, policy.roots)) &&
+        (!p.worktreeSource || policy.mode === 'localUser' || withinRoots(p.worktreeSource, policy.roots)),
+      'provisioning_directory_forbidden', 'Headless spawn must stay within the destination trusted roots', 403);
+      requireValue(!p.grantId && !p.permissionScope, 'provisioning_forbidden', 'Headless spawn uses the destination trusted-root grant', 403);
+    }
     requireValue(p.createDirectory === undefined || typeof p.createDirectory === 'boolean', 'invalid_request', 'Directory creation must be explicit');
     requireValue(['ensure', 'replace'].includes(p.instance ?? 'ensure') && /^[A-Za-z0-9_-]{1,64}$/.test(p.profile ?? 'build'), 'invalid_profile', 'Unsupported instance mode or profile');
     if (p.topic !== undefined) requireValue(typeof p.topic === 'string' && p.topic.length <= 4000, 'invalid_topic', 'Bounded discussion context required');
@@ -99,10 +116,10 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
     }
     if (!agent) {
       const prior = store.all('provision_request').find(r => r.id !== p.id && r.requesterAgentId === p.requesterAgentId && r.nodeId === p.nodeId &&
-      r.directory === p.directory && r.name === p.name && (r.state !== 'cancelled' || !r.checkpoint?.safe) &&
+      r.directory === p.directory && r.name === p.name && r.state !== 'blocked' && (r.state !== 'cancelled' || !r.checkpoint?.safe) &&
       !(r.state === 'ready' && r.agentId && store.get('agent', r.agentId, false, true)?.deletedAt));
-      requireValue(!prior, 'preparation_repair_required',
-        `Preparation ${prior?.id} already owns this agent/workspace intent. Inspect its status and use a linked Repair request instead of creating another preparation.`, 409);
+      requireValue(!prior, 'provisioning_busy',
+        `Preparation ${prior?.id} already owns this workspace and agent name.`, 409);
       const pending = store.all('grant_request').find(r => r.id !== p.id && r.kind === 'interactive' && r.state === 'awaiting_approval' &&
         r.requesterAgentId === p.requesterAgentId && r.nodeId === p.nodeId && r.directory === p.directory && r.name === p.name);
       requireValue(!pending, 'preparation_approval_pending', `Permission request ${pending?.id} already captures this agent/workspace intent. Inspect and approve the original request.`, 409);
@@ -132,6 +149,8 @@ export function applyInteractive(store, actor, action, p, { created, changed, gr
     if (!agent) requireValue(!store.all('agent').some(a => a.nodeId === p.nodeId && a.directory === directory && a.name === name && a.standingGrant),
       'enrolment_exists', 'Use the existing enrolment ID rather than silently creating another');
     const targetAgentId = agent?.id ?? `agent_${digest(['interactive', p.id])}`;
+    if (headless && !agent) requireValue(interactiveCapacity(store, { id: p.id, nodeId: p.nodeId, agentId: targetAgentId }, grant,
+      nodeGrantPolicy(store, p.nodeId).maxAgents).available > 0, 'provisioning_capacity', 'Destination enrolment ceiling reached', 409);
     requireValue(!store.all('provision_request').some(r => r.agentId === targetAgentId && !interactiveTerminal.includes(r.state)), 'provisioning_busy', 'This agent already has an outstanding preparation');
     return created('provision_request', { ...p, directory, name, instance, profile, agentId: targetAgentId, newEnrolment: !agent,
       intentHash, permissionScopeHash: digest(p.permissionScope ?? null),

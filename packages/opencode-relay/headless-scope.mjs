@@ -4,14 +4,21 @@ import { accessReferences, checkHeadlessAccess } from './headless-access.mjs';
 import { workerConnection } from './worker-context.mjs';
 import { call } from '../../src/client.mjs';
 
-export async function headlessToolScope(ctx, context, { connection = workerConnection, request = call } = {}) {
+export async function headlessToolScope(ctx, context, { connection = workerConnection, request = call, allowNotice = false } = {}) {
   const worker = connection(ctx.options, context.sessionID);
   requireValue(worker.headlessSetupId && worker.sessionId === context.sessionID, 'headless_tool_scope_required', 'Exact headless worker required', 403);
-  const current = await request(worker, 'POST', '/work/current', { sessionId: context.sessionID });
-  requireValue(!current.blocked, 'headless_execution_blocked', 'Native observation conflict blocks headless effects', 409);
-  const run = { executionId: current.execution.id, runId: current.execution.runId };
-  const scope = await request(worker, 'POST', '/work/headless-access', run);
+  let current;
+  try { current = await request(worker, 'POST', '/work/current', { sessionId: context.sessionID }); }
+  catch (error) {
+    if (!allowNotice || error.code !== 'work_ambiguous' || error.status !== 409) throw error;
+  }
+  requireValue(!current?.blocked, 'headless_execution_blocked', 'Native observation conflict blocks headless effects', 409);
+  const run = current ? { executionId: current.execution.id, runId: current.execution.runId } : null;
+  const scope = run ? await request(worker, 'POST', '/work/headless-access', run) :
+    await request(worker, 'POST', '/agent/headless-access', { noticeOnly: true });
   requireValue(scope.id === worker.headlessSetupId && scope.sessionId === context.sessionID, 'headless_scope_mismatch', 'Exact headless execution scope required', 403);
+  if (!run) requireValue(scope.noticeOnly && scope.permissions?.mcp === false && scope.permissions?.shell === false,
+    'headless_scope_mismatch', 'Notice scope cannot use execution tools', 403);
   const check = await checkHeadlessAccess(ctx, accessReferences(scope));
   requireValue(check.allowed, check.blocker, 'Approved model/capability is unavailable', 403);
   const session = await ctx.session.get({ sessionID: context.sessionID });
@@ -19,7 +26,7 @@ export async function headlessToolScope(ctx, context, { connection = workerConne
     'headless_scope_mismatch', 'Calls must stay in the approved session and workspace', 403);
   requireValue(session.model?.providerID === scope.model.providerID && session.model?.id === scope.model.id,
     'headless_model_changed', 'Session must retain its authorised model', 403);
-  return { scope, worker, run, sourceMessageId: current.sourceMessageId };
+  return { scope, worker, run, sourceMessageId: current?.sourceMessageId };
 }
 
 export async function syncHeadlessPermissions(ctx, context, scope, catalog) {

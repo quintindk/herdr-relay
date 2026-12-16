@@ -218,7 +218,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
         if (!saved || saved.configFile !== configFile || saved.directory !== origin.location.directory) throw new Error('Saved Relay operation does not match this workspace. Inspect it before retrying');
         operationKey = pending.key;
         if (!await confirm({ title: 'Reconcile confirmed Relay attachment', message:
-          `Agent: ${saved.name ?? saved.agentId}\nWorkspace: ${saved.directory}\nOriginal receiving chat: ${saved.sessionId}\n\nRetry the previously confirmed operation with its original key. This does not claim another chat.` })) return;
+          `Agent: ${saved.name ?? saved.agentId}\nWorkspace: ${saved.directory}\nOriginal receiving chat: ${saved.sessionId}\n\nRetry the saved attachment.` })) return;
         check(origin);
         const attached = await publish(pending, origin, scope);
         if (kind === 'attach' && saved.sessionId === origin.session) await offerRemote(origin, attached);
@@ -266,7 +266,7 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
         }
         record({ type: 'enrolment_confirm', sessionId: origin.session });
         const confirmed = await confirm({ title: kind === 'relocate' ? 'Move existing Relay enrolment' : kind === 'enrol' ? 'Enrol and attach Relay agent' : 'Replace receiving conversation',
-          message: `Agent: ${name ?? enrolment.name}\nMachine: ${hostname()}\n${kind === 'relocate' ? `Previous workspace: ${enrolment.directory}\nNew workspace: ` : 'Workspace: '}${session.location.directory}\nReceiving here: ${session.id}\nPrevious receiver: ${enrolment?.receiver?.conversationId ?? 'none'}\n\n${kind === 'relocate' ? 'Preserve this agent and chat. Agent-targeted schedules follow the new workspace without changing their definitions. Other workspace grants stay pinned. No work is moved, cancelled or replayed.' : 'Standing grant: attach replacement chats and manage this agent\'s persistent schedules. New admissions move here. Existing attempts remain pinned and review rights are not transferred.'}` });
+          message: `Agent: ${name ?? enrolment.name}\nMachine: ${hostname()}\n${kind === 'relocate' ? `Previous workspace: ${enrolment.directory}\nNew workspace: ` : 'Workspace: '}${session.location.directory}\nReceiving here: ${session.id}\nPrevious receiver: ${enrolment?.receiver?.conversationId ?? 'none'}\n\n${kind === 'relocate' ? 'Agent-targeted schedules follow the new workspace. Existing work stays put.' : 'New work goes to this chat. Existing work stays in the previous chat.'}` });
         check(origin);
         if (!confirmed) return;
         if (kind === 'enrol') {
@@ -309,7 +309,9 @@ export function registerEnrolmentCommands(ctx, { selectedSession, record = () =>
       record({ type: 'attachment_refused', reason: error.code ?? 'attachment_failed', sessionId: origin.session });
     } finally { busy = false; }
   };
-  const stopConnection = ctx.data.on('server.connected', () => { generation++; created.clear(); continuity = null; });
+  // Invalidate in-flight UI actions and old stream candidates, not the last
+  // confirmed receiver used to auto-attach the next local root session.
+  const stopConnection = ctx.data.on('server.connected', () => { generation++; created.clear(); });
   const stopCreated = ctx.data.on('session.created', event => {
     if (manualSessions.has(event.data.sessionID)) return;
     if (event.data.parentID || !continuity || !continuity.enrolments.some(e => e.directory === event.data.location?.directory) || event.created < loadedAt) return;

@@ -1,9 +1,14 @@
 import { posix } from 'node:path';
 import { digest, requireValue } from './protocol.mjs';
 import { headlessAuthority } from './headless-setup-contract.mjs';
+import { nodeGrantPolicy } from './grants.mjs';
+import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 
 export const contractManifest = files => files.map(file => ({ path: file.path, digest: digest(file.after) })).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 export const contractDigest = files => digest(contractManifest(files));
+export const liveContractDigest = files => contractDigest(files.map(file => ({ path: file.path, after: file.before })));
+export const contractRequestFields = ({ setupId, expectedRevision, grantRevision, baseRevision, baseline, fromDigest, files, previewHash }) =>
+  ({ setupId, expectedRevision, grantRevision, baseRevision, baseline, fromDigest, files, previewHash });
 export function validateContractFiles(files, contract) {
   const root = posix.dirname(contract);
   requireValue(Array.isArray(files) && files.length > 0 && files.length <= 16 && files.every(f => f && typeof f === 'object') && new Set(files.map(f => f.path)).size === files.length &&
@@ -16,25 +21,36 @@ export function validateContractFiles(files, contract) {
 }
 
 export function requestContractUpdate(store, actor, p, { created }) {
-  requireValue(p && Object.keys(p).every(k => ['id', 'setupId', 'expectedRevision', 'grantRevision', 'fromDigest', 'files', 'previewHash', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision'].includes(k)), 'invalid_contract_update', 'No scope changes are accepted through instruction updates');
+  requireValue(p && Object.keys(p).every(k => ['id', 'setupId', 'expectedRevision', 'grantRevision', 'baseRevision', 'baseline', 'fromDigest', 'files', 'previewHash', 'requesterAgentId', 'sourceConversationId', 'sourceBindingRevision'].includes(k)), 'invalid_contract_update', 'No scope changes are accepted through instruction updates');
   const { setup, grant } = headlessAuthority(store, actor, p.setupId);
   const human = actor.type === 'user'; // headlessAuthority verifies owner identity for users.
-  if (human && actor.scope) requireValue(actor.scope.kind === 'node_operator' && actor.scope.nodeId === setup.nodeId,
-    'headless_requester_scope', 'Instruction updates require the setup node operator', 403);
+  if (human && actor.scope) requireValue(actor.scope.kind === 'node_operator',
+    'headless_requester_scope', 'Joined operator required', 403);
   store.revision(setup, p.expectedRevision); store.revision(grant, p.grantRevision);
   const requester = store.agent(actor, human && !Object.hasOwn(p, 'requesterAgentId') ? setup.requesterAgentId : p.requesterAgentId);
   requireValue(requester.mode === 'interactive' && requester.standingGrant && !requester.headlessSetupId && requester.ownerId === store.owner &&
     (human || typeof p.sourceConversationId === 'string' && Number.isSafeInteger(p.sourceBindingRevision) &&
-      requester.conversationId === p.sourceConversationId && requester.bindingRevision === p.sourceBindingRevision && requester.nodeId === setup.nodeId),
-  'headless_requester_scope', 'Enrolled owner coordinator with the current receiver on the setup node for node requests required', 403);
+      requester.conversationId === p.sourceConversationId && requester.bindingRevision === p.sourceBindingRevision),
+  'headless_requester_scope', 'Use the current enrolled coordinator chat', 403);
+  if (!human && requester.nodeId !== setup.nodeId) {
+    requireValue(p.baseline === 'recorded', 'headless_requester_scope', 'Remote requests use the recorded baseline', 403);
+    const policy = nodeGrantPolicy(store, setup.nodeId);
+    requireValue(canonicalDirectory(setup.directory) && (policy.mode === 'localUser' || withinRoots(setup.directory, policy.roots)),
+      'operator_scope_mismatch', 'Headless workspace must stay within the destination node trusted roots', 403);
+  }
   requireValue(setup.state === 'ready' && (!setup.contract || setup.appliedContractRevision === setup.contract.revision), 'contract_activation_pending', 'Finish the previous instruction activation first');
   validateContractFiles(p.files, grant.contract);
   const root = p.files.find(f => f.path === grant.contract);
-  requireValue(typeof root.before === 'string' && /^[a-f0-9]{64}$/.test(p.fromDigest) &&
-    (setup.contract ? p.fromDigest === setup.contract.digest && setup.contract.files.every(f => p.files.some(n => n.path === f.path && digest(n.before) === f.digest)) : p.fromDigest === digest(root.before)),
-  'stale_contract_preview', 'Preview must start from the exact active contract, including all pinned resources');
+  const includesBaseline = setup.contract?.files.every(f => p.files.some(n => n.path === f.path && (p.baseline === 'recorded' || typeof n.before === 'string'))) ?? true;
+  const legacy = !Object.hasOwn(p, 'baseline') && !Object.hasOwn(p, 'baseRevision');
+  const matches = legacy ? typeof root.before === 'string' && (setup.contract ?
+    p.fromDigest === setup.contract.digest && setup.contract.files.every(f => p.files.some(n => n.path === f.path && digest(n.before) === f.digest)) : p.fromDigest === digest(root.before)) :
+    p.baseRevision === (setup.appliedContractRevision ?? 0) && (p.baseline === 'live' ?
+      typeof root.before === 'string' && p.fromDigest === liveContractDigest(p.files) :
+      p.baseline === 'recorded' && p.fromDigest === (setup.contract?.digest ?? null) && p.files.every(f => f.before === null));
+  requireValue(includesBaseline && matches, 'stale_contract_preview', 'Refresh the preview and include all existing instruction files');
   const operation = { setupId: setup.id, expectedRevision: setup.revision, grantRevision: grant.revision,
-    fromDigest: p.fromDigest, files: p.files, scopeDigest: digest(grant) };
+    ...(!legacy ? { baseRevision: p.baseRevision, baseline: p.baseline } : {}), fromDigest: p.fromDigest, files: p.files, scopeDigest: digest(grant) };
   requireValue(p.previewHash === digest(operation), 'stale_contract_preview', 'Exact preview digest required');
   return created('grant_request', { id: p.id, permissionRequest: true, kind: 'headless_contract', requesterAgentId: requester.id,
     nodeId: setup.nodeId, requesterNodeId: requester.nodeId, directory: setup.directory, name: setup.name, operation,

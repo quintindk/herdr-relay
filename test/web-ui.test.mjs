@@ -306,7 +306,7 @@ test('SSR agent and global feeds combine owner, direct and peer messages with ac
   const sentPage = await follow(f, sent, 'message');
   assert.equal(sentPage.state.items.filter(item => item.body === f.xss && item.direction === 'to_agent').length, 1);
   const headless = agentPage(await f.get('/agent/agents/triage-bot/messages'));
-  assert.match(headless.html, /Direct owner messaging requires an enrolled interactive agent/);
+  assert.match(headless.html, /Direct owner messaging requires a bound receiving chat/);
   assert.doesNotMatch(headless.html, /Send message to /);
   const slot = new Date().toISOString(), scheduleId = 'ui-reminder', message = 'Check the deployment notes.';
   f.cmd('schedule.install', { id: scheduleId, definition: { nodeId: f.node.id, intent: 'reminder', instructions: message, at: slot, enabled: true } });

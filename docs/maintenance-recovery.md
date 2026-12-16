@@ -178,8 +178,7 @@ Regression coverage includes cancelled backend projections, preserved invocation
 and conflict evidence, unsupported fields before enqueue, definitive and uncertain
 refusals, revision fences, idempotent CLI recovery and restart/no-replay behaviour.
 
-`node scripts/verify-upgrade.mjs --active-work` additionally uses disposable real
-backend/node/owned OpenCode processes, holds an active model turn across compatible
-upgrade and rollback, checks the same process and execution continue once, and
-retains conflicting publications without replay. These fixtures never control the
-user's services or source work.
+`test/service-upgrade.test.mjs` covers active and conflicted work, pending
+publications and compatible rollback. `test/upgrade-backup.test.mjs` checks
+snapshot integrity and recovery from interrupted copies. Neither suite downloads
+historic releases or controls live services.

@@ -254,7 +254,7 @@ export function createWebApi({ store, maintenanceFile, matrixGateway }) {
     const detail = await board.detailTask({ taskId: task.id });
     const executions = store.all('execution').filter(e => e.taskId === task.id).sort(chronologically);
     const resultExecution = detail.result && executions.find(e => e.result?.sequence === detail.result.sequence && e.result?.digest === detail.result.digest);
-    const comments = detail.comments.sort(chronologically).map(comment => {
+    const comments = detail.comments.map(comment => {
       const author = comment.author;
       // Historical node comments record the node only. Don't guess the agent.
       const agent = author.agentId ? store.get('agent', author.agentId, false, true) : null;

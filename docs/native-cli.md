@@ -191,9 +191,9 @@ herdr-relay native work owner-message --context WORKER_JSON --key checkpoint-v1 
 ```
 
 The file contains `{ "subject": "Checkpoint reached", "body": "Full message" }`.
-Interactive enrolments need no active execution. Independent headless workers also
-pass `--execution ID --run ID` and must send before staging their outcome. The
-plugin equivalent is `relay_owner_message({key,subject?,body})`. This creates no
+Neither interactive nor headless workers need an active execution. Headless CLI
+callers can pass `--execution ID --run ID` for explicit run attribution. The plugin
+equivalent is `relay_owner_message({key,subject?,body})`. This creates no
 question, notification or model turn. See [owner Inbox messages](owner-inbox-messages.md).
 
 ```sh

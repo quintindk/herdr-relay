@@ -13,6 +13,7 @@ const headlessScheduledExecution = (agent, execution) => isHeadlessWorker(agent)
 const headlessWorkerSetups = (store, agent) => store.all('headless_setup').filter(item => item.agentId === agent.id || item.id === agent.headlessSetupId);
 const pendingContractUpdate = request => request.kind === 'headless_contract' && request.state === 'awaiting_approval';
 const activeTransfer = schedule => Boolean(schedule.transfer && schedule.transfer.state !== 'completed');
+const automaticGrantFor = (grant, agentId) => grant.autoTrustedRoot === true && grant.requesterAgentId === agentId;
 
 // Rechecked inside the deletion transaction. Presence is only one of the guards.
 export function agentDeletionPreview(store, agent, clock = Date.now()) {
@@ -32,7 +33,8 @@ export function agentDeletionPreview(store, agent, clock = Date.now()) {
   add('pending_schedule_cancellations', schedules.filter(item => item.cancelled && (item.appliedRevision !== item.revision ||
     headless && item.definition.targetAgentId === agent.id && activeTransfer(item))));
   for (const kind of ['provision_grant', 'headless_grant', 'review_grant']) add(kind, store.all(kind).filter(item =>
-    item.state === 'active' && (!item.expiresAt || Date.parse(item.expiresAt) > clock) && references(item, agent.id)));
+    !(kind === 'provision_grant' && automaticGrantFor(item, agent.id)) && item.state === 'active' &&
+    (!item.expiresAt || Date.parse(item.expiresAt) > clock) && references(item, agent.id)));
   add('pending_preparations', store.all('provision_request').filter(item => references(item, agent.id) &&
     (item.admission?.state === 'reserved' || !['ready', 'blocked', 'cancelled'].includes(item.state))));
   add('pending_permissions', store.all('grant_request').filter(item => item.state === 'awaiting_approval' &&
@@ -42,6 +44,13 @@ export function agentDeletionPreview(store, agent, clock = Date.now()) {
     store.get('headless_grant', item.grantId, false)?.state === 'active'));
   return { agentId: agent.id, name: agent.name, nodeId: agent.nodeId, directory: agent.directory,
     expectedRevision: agent.revision, eligible: blockers.length === 0, blockers };
+}
+
+export function revokeAutomaticGrants(store, actor, agentId) {
+  for (const grant of store.all('provision_grant').filter(item => item.state === 'active' && automaticGrantFor(item, agentId))) {
+    const revoked = store.changed('provision_grant', grant, { state: 'revoked' });
+    store.event('interactive.revoke', revoked, actor, agentId);
+  }
 }
 
 export function teardownHeadlessWorker(store, actor, agent, reason, { changed }) {

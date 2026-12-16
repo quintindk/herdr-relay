@@ -3,6 +3,7 @@ import { Box, Text, useInput } from 'ink';
 import { decisionText } from './task-board-decision.mjs';
 import { modalSize } from './board-text.mjs';
 import { wrapBoardText } from './task-board-view.mjs';
+import { boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 
 const h = React.createElement;
 export function RunResultNotificationsPanel({ modal, setModal, submit, width, height }) {
@@ -20,11 +21,13 @@ export function RunResultNotificationsPanel({ modal, setModal, submit, width, he
   add('Future runs only. No worker, grant or cron replacement.');
   add(modal.error || (modal.confirm ? 'Confirm these exact settings?' : 'Both settings are independent.'));
   const selected = content.findIndex(line => line.index === modal.index);
-  const start = Math.max(0, Math.min(modal.scroll ?? Math.max(0, selected - Math.floor(viewport / 2)), content.length - viewport));
+  const maxScroll = Math.max(0, content.length - viewport);
+  const start = clampBoardOffset(modal.scroll ?? selected - Math.floor(viewport / 2), maxScroll);
   useInput((input, key) => {
     if (modal.busy) return;
     if (key.escape) { setModal(null); return; }
-    if (key.pageDown || key.pageUp) { setModal(value => ({ ...value, scroll: Math.max(0, Math.min(content.length - viewport, start + (key.pageDown ? viewport : -viewport))) })); return; }
+    const page = boardPageDelta(input, key, viewport);
+    if (page !== undefined) { setModal(value => ({ ...value, scroll: clampBoardOffset(start + page, maxScroll) })); return; }
     if (modal.confirm || modal.locked) {
       if (key.return) void submit(modal);
       else if (!modal.locked && key.backspace) setModal(value => ({ ...value, confirm: false }));

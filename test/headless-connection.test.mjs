@@ -12,6 +12,9 @@ import { tickAutomation, reconcileScheduleDefinitions } from '../src/node-automa
 import { startNodeService } from '../src/node-service.mjs';
 import { call } from '../src/client.mjs';
 import { digest } from '../src/protocol.mjs';
+import { bootstrapNode } from '../src/node-bootstrap.mjs';
+import { DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS, MAX_SCHEDULED_AUTOMATIC_WAITS } from '../src/collaboration.mjs';
+import { nativeModelResolver } from '../src/node-worker-instructions.mjs';
 
 async function fixture(t) {
   const root = mkdtempSync('/tmp/opencode/headless-connection-'), store = new BackendStore(':memory:');
@@ -29,6 +32,7 @@ async function fixture(t) {
     schedule: { id: 'sweep', cron: '0 7-18 * * 1-5', timezone: 'Africa/Johannesburg', reviewPolicy: 'none', runResultNotifications: { inbox: true, requester: true } } });
   let setup = command('setup', 'headless.request', { grantId: grant.id, requesterAgentId: 'mason', sourceConversationId: 'coordinator-session', sourceBindingRevision: 1 }, node);
   const agent = command('register', 'headless.register', { id: setup.id }, node);
+  assert.equal(agent.bindingId, setup.bindingId);
   command('advertise', 'agent.advertise', { id: agent.id, expectedRevision: agent.revision, availability: 'available', conversationId: setup.sessionId, bindingRevision: 1 }, node);
   const firstProbe = command('probe', 'headless.probe', { id: setup.id }, node);
   const completed = store.save('execution', { ...firstProbe, revision: firstProbe.revision + 1, state: 'completed', result: { candidate: 'headless-readiness' } });
@@ -47,6 +51,7 @@ async function fixture(t) {
     if (path === '/v1/info') return { features: { activeProviderConnections: true, headlessSetup: true, scheduledHeadlessAdmission: true, headlessContractRevisions: true } };
     if (path.startsWith('/v1/events')) return store.events({ cursor: new URL(path, 'http://fixture').searchParams.get('cursor') ?? undefined });
     if (path === '/v1/snapshot') return store.snapshot();
+    if (path.startsWith('/v1/executions?')) return { items: store.all('execution') };
     if (path.endsWith('/authority')) return headlessAuthority(store, node, path.split('/')[3]);
     const [, , collection, id] = path.split('/'); return store.get(collection.slice(0, -1), decodeURIComponent(id));
   };
@@ -69,9 +74,15 @@ async function fixture(t) {
   }) };
   f.native = async () => ({ client, url: binding.url });
   const worker = { agentId: 'mason', sessionId: 'coordinator-session', bindingId: 'coordinator-binding', bindingRevision: 1, socketPath: join(root, 'node.sock'), token: 'worker' };
-  const service = await startNodeService({ journal, api, socketPath: worker.socketPath, workers: [worker], getBackendFeatures: async () => (await api('GET', '/v1/info')).features,
+  const headlessWorker = { agentId: setup.agentId, sessionId: setup.sessionId, headlessSetupId: setup.id, socketPath: worker.socketPath, token: 'headless-worker' };
+  const identifiedHeadlessWorker = { ...headlessWorker, bindingId: binding.id, token: 'headless-with-binding' };
+  const modelBinding = { ...binding, native: { verify: () => client.session.get() } };
+  const activeBindings = new Map([[binding.agentId, { ...modelBinding, identity: { ...identity, sessionId: 'other-session' } }]]);
+  const historicalBindings = new Map([[binding.id, modelBinding]]);
+  const service = await startNodeService({ journal, api, socketPath: worker.socketPath, workers: [worker, headlessWorker, identifiedHeadlessWorker],
+    getNativeModel: nativeModelResolver(activeBindings, historicalBindings), getBackendFeatures: async () => (await api('GET', '/v1/info')).features,
     getHeadlessAccess: () => assertHeadlessAccess(api, client, setup.id, root) });
-  Object.assign(f, { client, worker,
+  Object.assign(f, { client, worker, headlessWorker, identifiedHeadlessWorker,
     tick: async () => { await journal.poll(api); await tickHeadlessSetups(journal, api, { identityVersion: 2 }, async entry => {
       assert.deepEqual(entry, binding); return binding;
     }, async () => ({ ...binding, native: { snapshot: async () => f.probeSnapshot } }), { native: f.native }); },
@@ -110,6 +121,196 @@ test('active provider authentication changes need no rebind, idle boundary, clea
   assert.deepEqual(f.store.get('schedule', 'sweep'), before.schedule);
   assert.deepEqual(f.journal.db.prepare('SELECT * FROM work WHERE id=?').get('existing-business'), work);
   assert.deepEqual(f.journal.db.prepare('SELECT * FROM outbox WHERE key=?').get('uncertain-business-effect'), publication);
+});
+
+test('a taskless headless cron delegates up to 16 direct children, waits, delays and publishes once', async t => {
+  const f = await fixture(t), local = JSON.parse(f.journal.db.prepare("SELECT data FROM schedules WHERE id='sweep'").get().data);
+  const clock = Date.parse(local.nextAt), id = `occurrence_${digest(['sweep', local.nextAt])}`;
+  const occurrence = () => f.journal.db.prepare('SELECT state FROM occurrences WHERE id=?').get(id).state;
+  const prompts = [];
+  let terminal = false, nodeClock = clock;
+  const binding = { ...f.binding, native: { snapshot: async () => ({ idle: true, inbox: [], messages: [] }),
+    send: async invocation => { prompts.push(invocation); } }, observe: () => terminal ?
+    { state: 'finished', outcome: 'succeeded', messageId: `terminal-${prompts.length}` } : { state: 'running' } };
+  const tick = async () => { await f.journal.flush(f.api); await f.journal.poll(f.api); await tickAutomation(f.journal, async () => binding, nodeClock, f.api); };
+  const work = () => f.store.get('execution', id);
+  const tool = (action, key, payload) => call(f.headlessWorker, 'POST', `/work/${action}`, { executionId: id, runId: work().runId, key, payload });
+  await tick();
+  assert.equal(work().taskId, null);
+  assert.equal(work().allowDelegation, true);
+  const children = [];
+  const delegation = n => ({ id: `child-${n}`, taskId: `child-task-${n}`, title: 'Peer task', instructions: 'Return a result.', targetAgentId: 'mason' });
+  for (let n = 0; n < 16; n++) children.push((await tool('delegate', `round-${n}`, delegation(n))).receipt);
+  await assert.rejects(tool('delegate', 'over-budget', delegation(16)), { code: 'collaboration_round_limit' });
+  assert.equal(f.store.get('task', 'child-task-16', false), null);
+  const first = children[0];
+  assert.equal(first.parentExecutionId, id);
+  assert.equal(first.allowDelegation, false);
+  assert.equal(f.store.get('task', first.taskId).parentId, null);
+  const accepted = f.command('admit-peer', 'execution.admit', { id: first.id, expectedRevision: first.revision, runId: 'peer-run', bindingId: 'coordinator-binding' }, f.node);
+  assert.throws(() => f.command('grandchild', 'execution.delegate', { ...delegation(99), parentExecutionId: accepted.id,
+    expectedRevision: accepted.revision, targetAgentId: f.setup.agentId }, f.node), { code: 'delegation_not_authorised' });
+  assert.equal((await tool('wait-children', 'wait', { childExecutionIds: children.map(child => child.id) })).state, 'staged');
+  await tick();
+  assert.equal(work().state, 'accepted', 'must first observe successful native settlement');
+  terminal = true;
+  await tick(); await tick();
+  assert.equal(occurrence(), 'waiting_continuation');
+  assert.equal(work().state, 'waiting_children');
+  assert.equal(prompts.length, 1);
+  f.command('peer-result', 'execution.submit', { id: first.id, expectedRevision: accepted.revision, candidate: 'peer-candidate', summary: 'Peer checks passed', evidence: 'peer-terminal' }, f.node);
+  for (const child of children.slice(1)) f.command(`cancel-${child.id}`, 'execution.cancel', { id: child.id, expectedRevision: child.revision, reason: 'One peer result is sufficient' });
+  terminal = false;
+  await tick(); await tick();
+  assert.equal(prompts.length, 2);
+  assert.notEqual(prompts[1].runId, prompts[0].runId);
+  assert.match(prompts[1].prompt, /Peer outcomes:.*Peer checks passed/);
+  const checkChildrenReceipts = () => f.journal.db.prepare("SELECT data FROM outbox WHERE json_extract(data, '$.command.action') = 'execution.check_children' ORDER BY rowid")
+    .all().map(row => JSON.parse(row.data));
+  const [firstCheck] = checkChildrenReceipts();
+  assert.deepEqual(await f.api('POST', '/v1/commands', firstCheck.command), firstCheck.receipt);
+  const waitAgain = { childExecutionIds: children.map(child => child.id) };
+  assert.equal((await tool('wait-children', 'wait-again', waitAgain)).state, 'staged');
+  assert.equal((await tool('wait-children', 'wait-again', waitAgain)).state, 'staged', 'the same staged wait is idempotent');
+  terminal = true;
+  await tick(); await tick();
+  terminal = false;
+  await tick();
+  assert.equal(prompts.length, 3);
+  assert.notEqual(prompts[2].runId, prompts[1].runId);
+  assert.match(prompts[2].prompt, /Peer outcomes:.*Peer checks passed/);
+  const [, secondCheck] = checkChildrenReceipts();
+  assert.notEqual(firstCheck.receipt.continuationId, secondCheck.receipt.continuationId);
+  assert.deepEqual(await f.api('POST', '/v1/commands', secondCheck.command), secondCheck.receipt);
+  const until = Math.max(Date.now(), nodeClock) + 60_000;
+  assert.equal((await tool('delay', 'delay', { until: new Date(until).toISOString(), reason: 'Wait for the report window' })).state, 'staged');
+  terminal = true;
+  await tick(); await tick();
+  assert.equal(work().state, 'waiting_time');
+  assert.equal(prompts.length, 3);
+  nodeClock = until + 500;
+  let backendClock = until - 1000;
+  t.mock.method(Date, 'now', () => backendClock);
+  terminal = false;
+  await tick();
+  const deferredDelay = JSON.parse(f.journal.db.prepare("SELECT data FROM outbox WHERE json_extract(data, '$.command.action') = 'execution.check_time'").get().data);
+  assert.equal(deferredDelay.state, 'superseded');
+  assert.equal(deferredDelay.error, 'continuation_not_due');
+  assert.equal(work().state, 'waiting_time');
+  backendClock = until + 1000;
+  nodeClock = backendClock + 1500;
+  await tick(); await tick();
+  assert.equal(f.journal.receipt(deferredDelay.command.key).state, 'recorded');
+  Date.now.mock.restore();
+  assert.equal(prompts.length, 4);
+  assert.notEqual(prompts[3].runId, prompts[2].runId);
+  assert.match(prompts[3].prompt, /Delayed continuation: Wait for the report window/);
+  assert.doesNotMatch(prompts[3].prompt, /Peer outcomes:/);
+  assert.equal(work().automaticWaitCount, 3);
+  const atLimit = f.store.save('execution', { ...work(), automaticWaitCount: MAX_SCHEDULED_AUTOMATIC_WAITS });
+  f.journal.save({ ...f.journal.work(id), execution: atLimit });
+  const delay = { until: new Date(Date.now() + 60_000).toISOString(), reason: 'Too many continuations' };
+  await assert.rejects(tool('delay', 'over-wait-budget', delay), { code: 'scheduled_wait_limit' });
+  assert.throws(() => f.command('over-wait-budget', 'execution.delay', { id, expectedRevision: atLimit.revision, ...delay }, f.node), { code: 'scheduled_wait_limit' });
+  await tool('submit', 'result', { candidate: 'report', summary: 'Report complete' });
+  terminal = true;
+  await tick(); await tick(); await tick();
+  assert.equal(work().state, 'completed');
+  assert.equal(f.store.get('occurrence', id).candidate, 'report');
+  assert.equal(f.store.all('occurrence').length, 1);
+  assert.equal(prompts.length, 4);
+});
+
+test('a scheduled wait for an offline peer retries after clock skew and releases the next cron occurrence', async t => {
+  const f = await fixture(t);
+  const local = () => JSON.parse(f.journal.db.prepare("SELECT data FROM schedules WHERE id='sweep'").get().data);
+  const id = `occurrence_${digest(['sweep', local().nextAt])}`;
+  const started = Date.parse(local().nextAt);
+  const skew = 1500;
+  let backendClock = started - skew, online = true, terminal = false;
+  t.mock.method(Date, 'now', () => backendClock);
+  const sends = [], checks = [];
+  const api = async (method, path, body) => {
+    if (body?.action !== 'execution.check_children') return f.api(method, path, body);
+    const check = { command: body, backendClock };
+    checks.push(check);
+    try { return await f.api(method, path, body); }
+    catch (error) { check.error = { status: error.status, code: error.code }; throw error; }
+  };
+  const binding = { ...f.binding, native: { snapshot: async () => ({ idle: true, inbox: [], messages: [] }),
+    send: async invocation => { sends.push(invocation.runId); } }, observe: () => terminal ?
+    { state: 'finished', outcome: 'succeeded', messageId: 'terminal' } : { state: 'running' } };
+  const tick = async () => { await f.journal.flush(api); await f.journal.poll(api); await tickAutomation(f.journal, async () => online ? binding : null, backendClock + skew, api); };
+  await tick();
+  const runId = f.store.get('execution', id).runId;
+  const tool = (action, payload) => call(f.headlessWorker, 'POST', `/work/${action}`, { executionId: id, runId, key: action, payload });
+  const child = (await tool('delegate', { taskId: 'offline-task', id: 'offline-peer', title: 'Peer task', instructions: 'Return a result.', targetAgentId: 'mason' })).receipt;
+  await tool('wait-children', { childExecutionIds: [child.id] });
+  terminal = true;
+  await tick(); await tick();
+  const wait = f.store.get('execution', id);
+  const deadline = Date.parse(wait.childWaitDeadline);
+  assert.equal(deadline - backendClock, DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS * 1000);
+  backendClock = deadline - 1000;
+  online = false;
+  await tick();
+  assert.equal(checks.length, 1);
+  const [{ command }] = checks;
+  assert.deepEqual(checks[0].error, { status: 409, code: 'children_pending' });
+  const deferred = f.journal.receipt(command.key);
+  assert.equal(deferred.state, 'superseded');
+  assert.equal(deferred.outcome, 'not_ready');
+  assert.equal(deferred.effectsUncertain, false);
+  assert.equal(f.journal.db.prepare("SELECT count(*) AS n FROM outbox WHERE state NOT IN ('recorded','superseded')").get().n, 0);
+  assert.equal(f.store.get('execution', child.id).state, 'requested');
+  assert.equal(f.store.get('execution', id).state, 'waiting_children');
+  backendClock = deadline + 1;
+  await tick(); await tick();
+  assert.equal(checks.length, 2);
+  assert.deepEqual(checks[1].command, command, 'retry the exact command and revision key');
+  assert.equal(f.journal.receipt(command.key).state, 'recorded');
+  assert.equal(f.store.get('execution', id).state, 'failed');
+  assert.equal(f.store.get('execution', child.id).state, 'cancelled');
+  const occurrence = f.store.get('occurrence', id);
+  assert.equal(occurrence.reason, 'scheduled_child_wait_timeout');
+  assert.match(occurrence.evidence, /offline-peer \(requested\)/);
+  assert.equal(f.journal.db.prepare('SELECT state FROM occurrences WHERE id=?').get(id).state, 'failed');
+  const nextAt = local().nextAt;
+  backendClock = Date.parse(nextAt) - skew;
+  online = true;
+  terminal = false;
+  await tick();
+  assert.equal(f.store.get('execution', `occurrence_${digest(['sweep', nextAt])}`).state, 'accepted');
+  assert.equal(sends.length, 2);
+});
+
+test('a ready headless worker can spawn only inside destination trusted roots and below its enrolment ceiling', async t => {
+  const f = await fixture(t);
+  bootstrapNode(f.store, f.owner, { key: 'spawn-node', id: 'destination', name: 'Destination', mode: 'roots', roots: [f.root], maxAgents: 1 });
+  const node = f.store.authenticate(f.store.enrolCredential(f.owner, 'destination', 'destination-worker').token);
+  const spawn = (id, directory, worker = f.headlessWorker) => call(worker, 'POST', '/agent/interactive-spawn', { id, key: id, nodeId: 'destination', directory });
+  const prepared = (await spawn('trusted-spawn', join(f.root, 'trusted'))).receipt;
+  assert.equal(prepared.requesterAgentId, f.setup.agentId);
+  const modern = (await spawn('bound-spawn', join(f.root, 'bound'), f.identifiedHeadlessWorker)).receipt;
+  for (const receipt of [prepared, modern]) assert.deepEqual(receipt.model, { providerID: f.grant.model.providerID, id: f.grant.model.id });
+  assert.equal(f.store.get('provision_grant', prepared.grantId).autoTrustedRoot, true);
+  const reserved = f.command('reserve', 'interactive.reserve', { id: prepared.id, expectedRevision: prepared.revision, localCeiling: 1 }, node);
+  assert.equal(reserved.admission.state, 'reserved');
+  await assert.rejects(spawn('outside', '/outside-trusted-root'), { code: 'provisioning_directory_forbidden' });
+  await assert.rejects(spawn('over-capacity', join(f.root, 'overflow')), { code: 'provisioning_capacity' });
+});
+
+test('human-authorised collaborations may target a headless coordinator or peer and still enforce owner, peer and round limits', async t => {
+  const f = await fixture(t);
+  for (const [targetAgentId, peer] of [[f.setup.agentId, 'mason'], ['mason', f.setup.agentId]]) {
+    const task = f.command(`collab-task-${peer}`, 'task.create', { id: `collab-task-${peer}`, title: 'Collaborate' });
+    const p = { id: `collab-${peer}`, taskId: task.id, taskRevision: task.revision, targetAgentId, instructions: 'Collaborate', allowDelegation: true };
+    assert.throws(() => f.command(`collab-self-${peer}`, 'execution.request', { ...p, collaboration: { peerAgentIds: [targetAgentId] } }), { code: 'invalid_collaboration' });
+    assert.throws(() => f.command(`collab-over-${peer}`, 'execution.request', { ...p, collaboration: { peerAgentIds: [peer], maxRounds: 17 } }), { code: 'invalid_collaboration' });
+    const request = f.command(`collab-valid-${peer}`, 'execution.request', { ...p, collaboration: { peerAgentIds: [peer], maxRounds: 1, timeoutSeconds: 60 } });
+    assert.deepEqual(request.collaboration.peerAgentIds, [peer]);
+    assert.equal(request.collaboration.maxRounds, 1);
+  }
 });
 
 test('an unchanged cron admits its next run after changing the active connection with the coordinator offline', async t => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BackendStore } from '../src/backend-store.mjs';
 
-test('human grant permits exact independent child review while parent final review remains human', () => {
+test('a parent reviews its direct child without a grant while final review stays human', () => {
   const store = new BackendStore(':memory:');
   const owner = store.authenticate(store.bootstrap().token);
   const cmd = (actor, action, payload) => store.command(actor, { key: crypto.randomUUID(), action, payload });
@@ -14,9 +14,9 @@ test('human grant permits exact independent child review while parent final revi
     let parent = cmd(owner, 'execution.request', { id: 'parent', taskId: 'root', taskRevision: 1, targetAgentId: 'parent-agent',
       instructions: 'Coordinate', allowDelegation: true, reviewPolicy: 'human' });
     parent = cmd(node, 'execution.admit', { id: parent.id, expectedRevision: parent.revision, bindingId: 'p', runId: 'p-1' });
-    cmd(owner, 'review.grant', { id: 'grant', parentExecutionId: parent.id, reviewerAgentId: 'parent-agent' });
     let child = cmd(node, 'execution.delegate', { id: 'child', parentExecutionId: parent.id, expectedRevision: parent.revision,
-      taskId: 'child-task', title: 'Build', instructions: 'Build', targetAgentId: 'worker', reviewPolicy: 'agent', reviewGrantId: 'grant' });
+      taskId: 'child-task', title: 'Build', instructions: 'Build', targetAgentId: 'worker', reviewPolicy: 'agent', reviewGrantId: 'legacy-nonexistent-grant' });
+    assert.equal(child.reviewGrantId, undefined);
     parent = cmd(node, 'execution.wait_children', { id: parent.id, expectedRevision: parent.revision, childExecutionIds: [child.id] });
     child = cmd(node, 'execution.admit', { id: child.id, expectedRevision: child.revision, bindingId: 'c', runId: 'c-1' });
     child = cmd(node, 'execution.submit', { id: child.id, expectedRevision: child.revision, candidate: 'sha256:child', summary: 'Built', evidence: 'terminal' });

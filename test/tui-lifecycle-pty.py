@@ -80,7 +80,7 @@ try:
     wait_for("pty-job  [")
     send(b"x")
     wait_for("Delete schedule")
-    wait_for("No change has been submitted.")
+    wait_for("Preview only.")
     send(b"\r")
     wait_for("Confirm: Delete schedule")
     send(b"\r")
@@ -97,7 +97,7 @@ try:
     send(b"x")
     wait_for("Delete inactive agent")
     for attempt in range(5):
-        preview = wait_for("No change has been submitted.")
+        preview = wait_for("Preview only.")
         if "Blocked:" not in preview:
             break
         time.sleep(0.05)

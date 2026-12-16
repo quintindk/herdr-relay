@@ -61,12 +61,10 @@ Omit it to inherit the joined-node ceiling and select **Approve once** for one
 saved preparation. Do not calculate the current count plus one. Reservations
 participate in competing-grant and ordinary-enrolment admission checks.
 
-Blocked or capacity-waiting preparations use a [linked repair](interactive-recovery.md).
-It obtains fresh approval while retaining the original preparation, agent,
-conversation, verified directory/placement, captured tasks and failure history.
-The old standing permission is not edited or revoked automatically. Unknown
-effects must be reconciled before another attempt. A new preparation ID cannot
-duplicate an existing blocked or pending agent/workspace intent.
+Retry a blocked preparation with a fresh ID, or use a [linked repair](interactive-recovery.md)
+to preserve the original preparation, placement and captured tasks. Reconcile
+uncertain effects first. Relay still rejects duplicate pending preparations and
+enforces the node's enrolment ceiling.
 
 The driver uses an explicit configured Herdr socket, or a verified local driver
 reported by an enrolled TUI. Ambiguous or offline drivers leave the request in
@@ -74,12 +72,8 @@ reported by an enrolled TUI. Ambiguous or offline drivers leave the request in
 identity is pinned for recovery. An approval does not dispatch work. That remains
 a separate operation requiring explicit `allowDispatch` permission.
 
-The TUI holds a one-hour grant-only approval credential in memory, derived from
-its existing operator context. It cannot perform unrelated administration and
-stops working when the parent credential is revoked. Agent/model command routes
-cannot approve their own requests. This retains the trusted single-OS-user
-boundary, not protection against another process with unrestricted OS-user access.
-Unconfirmed decisions retain their original keys under Grants, never Inbox.
+The owner and joined operators decide and revoke grants with their existing
+credentials. Unconfirmed decisions retain their original keys under Grants.
 
 ## Legacy explicit grants and driver configuration
 

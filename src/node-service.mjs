@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute, join } from 'node:path';
 import { pickSimpsonsName } from './simpsons-names.mjs';
 import { headlessArtifactOperation, recordHeadlessObservation, probeHeadlessArtifacts } from './headless-artifacts.mjs';
-import { headlessProbeId } from './headless-setup-contract.mjs';
+import { headlessProbeId, isHeadlessProbe } from './headless-setup-contract.mjs';
 import { digest, requireValue, RelayError, canonical } from './protocol.mjs';
 import { nativeTasksProvider } from './tasks-provider.mjs';
 import { herdrInventory } from './node-discovery.mjs';
@@ -13,6 +13,7 @@ import { executionAttachmentReceiptKey, nativeReadApi } from './native-worker-ap
 import { reconcileDispatchIdentity, refusedDispatchErrors, dispatchReceipt } from './interactive-dispatch-reconciliation.mjs';
 import { reconcileInteractiveWork, previewInteractiveRecovery, applyInteractiveRecovery } from './native-interaction.mjs';
 import { inspectContract, previewContractUpdate } from './node-headless-contract.mjs';
+import { contractRequestFields } from './headless-contract.mjs';
 import { validateHeadlessTaskPayload } from './headless-task-schema.mjs';
 import { abandonedWork } from './node-journal.mjs';
 import { runResultNotifications } from './run-result-notifications.mjs';
@@ -22,13 +23,13 @@ import { attachmentReceiptPath, pipeAttachmentDownload } from './attachment-tran
 import { releaseVersion } from './release-info.mjs';
 import { isHeadlessWorker } from './agent-lifecycle.mjs';
 import { listHeadlessGrants, readHeadlessSetupStatus } from './headless-setup-status.mjs';
+import { scheduledWaitAvailable } from './collaboration.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseNodeRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan } from './telemetry.mjs';
 
 const preparationRecovery = Object.freeze({
-  native_project_identity_changed: 'OpenCode reports a different project ID for this same chat. Preparation stopped before a request was queued. Ask the human to run /attach in this existing chat and confirm the same Relay enrolment. Wait for confirmed attachment, then retry relay_interactive_prepare with the original ID, key and payload, reusing the existing worktree. Do not recreate the agent/worktree, use the backend-admin CLI or borrow credentials.',
-  native_identity_mismatch: 'The requester\'s saved OpenCode conversation identity no longer matches. Preparation stopped before a request was queued. Ask the human to inspect the exact chat, workspace and saved attachment first. Do not automatically reattach, retry provisioning, recreate the agent/worktree or use the backend-admin CLI. After explicit recovery, retain the original preparation ID, key and payload.',
-  native_model_unavailable: 'The requester\'s native model cannot be resolved. Preparation stopped before a request was queued. Ask the human to select a valid model in this existing OpenCode chat and check its Relay attachment. After that is confirmed, retry the original preparation ID, key and payload. Do not create a replacement agent or copy provider credentials.',
+  native_identity_mismatch: 'Check the OpenCode chat and its Relay attachment, then retry with the same ID and key.',
+  native_model_unavailable: 'Select a model in the requesting chat, then retry with the same ID and key.',
 });
 const maxTrackedPeerMessageNotices = 256;
 
@@ -100,12 +101,12 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       };
       const verifyExecutionScope = async ({ executionId, runId, sourceMessageId, inputRevision }) => {
         const active = allowed => requireValue(allowed, 'execution_source_required',
-          'Native CLI requires this exact active interactive execution, not a human operator context', 403);
-        active(api && !worker.headlessSetupId && worker.mode !== 'headless');
+          'Native CLI requires an exact active task execution, not a human operator context', 403);
+        active(api && !isHeadlessProbe(executionId, worker.headlessSetupId));
         const work = await lookupWork({ executionId, runId, inputRevision }, { scoped: true,
-          checkBinding: binding => active(binding.interactive !== false) });
+          checkBinding: binding => active(isHeadlessWorker(worker) ? isHeadlessWorker(binding) : binding.interactive !== false && !isHeadlessWorker(binding)) });
         active(work.execution.state === 'accepted' && !work.execution.cancellationRequested && !work.staged &&
-          !work.execution.monitor && !work.execution.localOccurrence &&
+          work.execution.taskId && !work.execution.monitor && !work.execution.localOccurrence &&
           ['intent', 'observing', 'uncertain', 'native_finished'].includes(work.state) && sourceMessageId && sourceMessageId === work.invocation?.messageId);
         return work;
       };
@@ -188,13 +189,17 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(worker.bindingId && worker.bindingRevision, 'standing_enrolment_required', 'Stable agent enrolment required', 403);
         journal.assertReceiver({ id: worker.bindingId, agentId: worker.agentId, receiverGeneration: worker.bindingRevision });
       };
-      const ownerMessage = async (input, work) => {
+      const ownerMessage = async (input, work, { runScoped = false } = {}) => {
         validateOwnerMessage(input);
         requireValue(api && (await getBackendFeatures?.())?.ownerInboxMessages, 'backend_upgrade_required', 'Backend must support plain owner Inbox messages');
-        const scope = [worker.agentId, ...(work ? [work.id, work.execution.runId] : []), input.key];
-        const command = { key: `owner-message:${digest(scope)}`, action: 'owner_message.send', payload: {
+        const scope = [worker.agentId, ...(runScoped ? [work.id, work.execution.runId] : []), input.key];
+        const key = `owner-message:${digest(scope)}`;
+        const previous = journal.receipt(key)?.command.payload;
+        const metadata = previous ? (previous.executionId ? { executionId: previous.executionId, runId: previous.runId } : {}) :
+          work ? { executionId: work.id, runId: work.execution.runId } : {};
+        const command = { key, action: 'owner_message.send', payload: {
           id: `owner_message_${digest(scope)}`, senderAgentId: worker.agentId, sourceConversationId: worker.sessionId,
-          ...(work ? { executionId: work.id, runId: work.execution.runId } : worker.headlessSetupId ? {} : { sourceBindingRevision: worker.bindingRevision }),
+          ...(isHeadlessWorker(worker) ? metadata : { sourceBindingRevision: worker.bindingRevision }),
           ...(input.subject !== undefined ? { subject: input.subject } : {}), body: input.body } };
         journal.queue(command);
         await journal.flush(async (method, path, body) => {
@@ -221,8 +226,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           'headless_requester_scope', 'Interactive coordinator and contract-revision capable backend required', 403);
         requireValue(Object.keys(body).every(k => ['setupId', 'files', 'key', 'previewHash'].includes(k)) && typeof body.setupId === 'string', 'invalid_contract_update', 'Exact setup and candidate files required');
         const { setup, grant } = await api('GET', `/v1/headless_setups/${encodeURIComponent(body.setupId)}/authority`);
-        requireValue(setup.nodeId === journal.nodeId && setup.directory === grant.directory,
-          'headless_requester_scope', 'Instruction updates must be requested on the setup node', 403);
+        requireValue(setup.directory === grant.directory, 'headless_requester_scope', 'Setup workspace differs from its grant', 403);
         const request = path.endsWith('request');
         const key = `contract-request:${worker.agentId}:${body.key}`;
         const previous = request && journal.receipt(key);
@@ -232,7 +236,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           await journal.flush(api);
           res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(key)); return;
         }
-        const preview = previewContractUpdate(journal, setup, grant, body.files);
+        const preview = previewContractUpdate(setup, grant, body.files, { local: setup.nodeId === journal.nodeId });
         let result = preview;
         if (request) {
           requireValue(typeof body.key === 'string' && /^[A-Za-z0-9:_.-]{1,100}$/.test(body.key) && body.previewHash === preview.previewHash,
@@ -240,17 +244,17 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           requireValue(!journal.openWorkForAgent(worker.agentId).some(ownsWork),
             'headless_human_context_required', 'Assigned executions cannot authorise instruction updates', 403);
           journal.queue({ key, action: 'headless.contract_request', payload: { id: `contract_${digest([worker.agentId, body.key])}`,
-            setupId: setup.id, expectedRevision: setup.revision, grantRevision: grant.revision, fromDigest: preview.fromDigest,
-            files: preview.files, previewHash: preview.previewHash, requesterAgentId: worker.agentId,
+            ...contractRequestFields(preview), requesterAgentId: worker.agentId,
             sourceConversationId: worker.sessionId, sourceBindingRevision: worker.bindingRevision } });
           await journal.flush(api); result = journal.receipt(key);
         }
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/native-api') {
-        currentReceiver();
-        requireValue(api && !worker.headlessSetupId && Object.keys(body).length === 1 && body.request,
-          'interactive_cli_required', 'Enrolled interactive read-only CLI scope required', 403);
+        if (!isHeadlessWorker(worker)) currentReceiver();
+        else journal.assertReceiver(worker);
+        requireValue(api && Object.keys(body).length === 1 && body.request,
+          'agent_cli_read_only', 'Bound read-only CLI request required', 403);
         const result = await nativeReadApi(api, body.request, worker);
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
@@ -288,12 +292,15 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/headless-access') {
-        requireValue(api && worker.headlessSetupId && Object.keys(body).length === 0, 'headless_grant_required', 'Exact headless worker scope required', 403);
+        const noticeOnly = body.noticeOnly === true && Object.keys(body).length === 1;
+        requireValue(api && worker.headlessSetupId && (noticeOnly || Object.keys(body).length === 0), 'headless_grant_required', 'Exact headless worker scope required', 403);
         const result = await api('GET', `/v1/headless_setups/${worker.headlessSetupId}/authority`);
         requireValue(result.setup.agentId === worker.agentId && result.setup.sessionId === worker.sessionId, 'headless_scope_mismatch', 'Headless session scope changed', 403);
-        const contract = checkContract(result.setup, result.grant);
         const { accessReferences } = await import('../packages/opencode-relay/headless-access.mjs');
-        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson({ ...accessReferences(result.grant), ...contract }); return;
+        const refs = accessReferences(result.grant);
+        const scope = noticeOnly ? { id: result.setup.id, sessionId: result.setup.sessionId, directory: result.setup.directory,
+          model: refs.model, permissions: { mcp: false, shell: false }, noticeOnly: true } : { ...refs, ...checkContract(result.setup, result.grant) };
+        res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(scope); return;
       }
       if (path === '/agent/headless-connections') {
         currentReceiver(); requireValue(Object.keys(body).length === 0 && getHeadlessConnections, 'native_integration_unavailable', 'Existing authenticated OpenCode connection discovery unavailable');
@@ -427,38 +434,42 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/interactive-spawn') {
-        currentReceiver();
-        requireValue(!worker.headlessSetupId, 'interactive_human_context_required', 'Headless jobs cannot use interactive provisioning', 403);
+        if (!isHeadlessWorker(worker)) currentReceiver();
+        else journal.assertReceiver(worker);
         const allowed = ['key', 'id', 'nodeId', 'directory', 'agentId', 'name', 'createDirectory', 'instance', 'profile', 'topic',
           'ephemeral', 'pinned', 'worktree', 'instructions', 'title', 'taskId', 'taskRevision', 'executionId'];
         requireValue(api && Object.keys(body).every(k => allowed.includes(k)), 'invalid_request', 'Unsupported spawn fields');
+        requireValue(body.key === undefined || typeof body.key === 'string' && body.key.trim() && body.key.length <= 100,
+          'invalid_request', 'Spawn key must be a non-empty string of at most 100 characters');
         const opKey = body.key ?? `spawn-${randomUUID().slice(0, 12)}`;
-        const id = body.id ?? `prep-${randomUUID().slice(0, 12)}`;
+        const key = `interactive-source:${worker.agentId}:${opKey}`;
         const nodeId = body.nodeId ?? journal.nodeId;
         const ephemeral = Boolean(body.ephemeral);
         const worktree = Boolean(body.worktree);
-        let name = body.name;
-        if (!name && !body.agentId && body.directory) {
-          if (ephemeral) {
-            let activeNames = [];
+        const inferName = !body.name && !body.agentId && body.directory;
+        let activeNames = [], model;
+        if (!journal.receipt(key)) {
+          if (inferName && ephemeral) {
             try { activeNames = ((await api('GET', '/v1/agents?limit=500')).items ?? []).map(a => a.name); } catch {}
-            name = pickSimpsonsName(basename(body.directory), activeNames);
-          } else {
-            name = basename(body.directory);
           }
+          model = await preparationModel(worker, getNativeModel);
         }
+        // A concurrent retry may have queued the command during discovery.
+        // Reuse its defaults, but reconstruct the command so queue() still
+        // detects any explicit payload changes. No await between read and queue.
+        const previous = journal.receipt(key)?.command.payload;
+        const id = body.id ?? previous?.id ?? `prep-${randomUUID().slice(0, 12)}`;
+        const name = inferName ? previous?.name ?? (ephemeral ? pickSimpsonsName(basename(body.directory), activeNames) : basename(body.directory)) : body.name;
         const directory = worktree && body.directory && name ? join(body.directory, '.worktrees', name) : body.directory;
         const worktreeSource = worktree && body.directory ? body.directory : undefined;
         const initialTask = body.instructions ? {
-          taskId: body.taskId ?? `task_${digest([id, opKey]).slice(0, 16)}`,
+          taskId: body.taskId ?? previous?.initialTask?.taskId ?? `task_${digest([id, opKey]).slice(0, 16)}`,
           ...(body.taskRevision !== undefined ? { taskRevision: body.taskRevision } : {}),
-          executionId: body.executionId ?? `exec_${digest([id, opKey]).slice(0, 16)}`,
+          executionId: body.executionId ?? previous?.initialTask?.executionId ?? `exec_${digest([id, opKey]).slice(0, 16)}`,
           title: body.title ?? body.instructions.split('\n')[0].slice(0, 120),
           instructions: body.instructions,
         } : undefined;
-        const key = `interactive-source:${worker.agentId}:${opKey}`;
-        const previous = journal.receipt(key);
-        const inheritedModel = previous ? previous.command.payload.model : await preparationModel(worker, getNativeModel);
+        const inheritedModel = previous ? previous.model : model;
         const command = { key, action: 'interactive.request', payload: {
           id, nodeId, ...(directory ? { directory } : {}), ...(body.agentId ? { agentId: body.agentId } : {}),
           ...(name ? { name } : {}), createDirectory: body.createDirectory ?? Boolean(worktree || ephemeral),
@@ -467,7 +478,8 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           ...(body.pinned ? { pinned: true } : {}), ...(worktree ? { worktree: true } : {}),
           ...(worktreeSource ? { worktreeSource } : {}), ...(initialTask ? { initialTask } : {}),
           ...(inheritedModel ? { model: inheritedModel } : {}),
-          requesterAgentId: worker.agentId, sourceConversationId: worker.sessionId, sourceBindingRevision: worker.bindingRevision,
+          requesterAgentId: worker.agentId, sourceConversationId: worker.sessionId,
+          sourceBindingRevision: worker.bindingRevision ?? (isHeadlessWorker(worker) ? 1 : undefined),
         } };
         journal.queue(command);
         await journal.flush(api);
@@ -524,25 +536,39 @@ export async function startNodeService({ journal, socketPath, workers, api, task
             observation: w.observation ?? null, recovery: w.recovery ?? null })) }); return;
       }
       if (path === '/agent/owner-message') {
-        if (!worker.headlessSetupId) currentReceiver();
-        const result = await ownerMessage(body);
+        let work;
+        if (!isHeadlessWorker(worker)) currentReceiver();
+        else {
+          journal.assertReceiver(worker);
+          const running = journal.openWorkForAgent(worker.agentId).filter(w => ownsWork(w) && w.invocation &&
+            ['intent', 'observing', 'uncertain', 'native_finished', 'conflict'].includes(w.state));
+          requireValue(!running.some(w => isHeadlessProbe(w.id, worker.headlessSetupId)),
+            'headless_probe_forbidden', 'Readiness cannot send real owner messages', 403);
+          if (running.length === 1 && running[0].execution.state === 'accepted' && !running[0].execution.cancellationRequested) work = running[0];
+        }
+        const result = await ownerMessage(body, work);
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/message-send') {
-        if (!worker.headlessSetupId) currentReceiver();
+        if (!isHeadlessWorker(worker)) currentReceiver();
+        else journal.assertReceiver(worker);
         requireValue(api && Object.keys(body).every(k => ['key', 'recipientAgentId', 'kind', 'subject', 'body', 'replyPolicy', 'replyToMessageId'].includes(k)) &&
           typeof body.key === 'string' && body.key.trim() && body.key.length <= 100 && typeof body.recipientAgentId === 'string' &&
           typeof body.body === 'string', 'invalid_request', 'Immutable key, exact recipient and message body required');
         const supportsReplies = (await getBackendFeatures?.())?.agentMessageReplies === true;
-        requireValue(supportsReplies || !body.replyToMessageId && body.replyPolicy !== 'once', 'backend_upgrade_required', 'Backend must be upgraded before reply envelopes can be used');
+        requireValue(supportsReplies || !body.replyToMessageId && (body.replyPolicy ?? 'none') === 'none', 'backend_upgrade_required', 'Backend must be upgraded before reply envelopes can be used');
         const { key, replyPolicy, replyToMessageId, ...payload } = body;
         const command = { key: `message-send:${worker.agentId}:${key}`, action: 'message.send', payload: {
-          ...payload, ...(supportsReplies ? { replyPolicy: replyToMessageId ? 'none' : replyPolicy ?? 'once', ...(replyToMessageId ? { replyToMessageId } : {}) } : {}),
+          ...payload, ...(supportsReplies ? { replyPolicy: replyToMessageId ? (replyPolicy === 'open' ? 'open' : 'none') : replyPolicy ?? 'once',
+            ...(replyToMessageId ? { replyToMessageId } : {}) } : {}),
           id: `message_${digest([worker.agentId, key])}`, senderAgentId: worker.agentId,
-          sourceConversationId: worker.sessionId, ...(worker.headlessSetupId ? {} : { sourceBindingRevision: worker.bindingRevision }),
+          sourceConversationId: worker.sessionId, ...(isHeadlessWorker(worker) ? {} : { sourceBindingRevision: worker.bindingRevision }),
         } };
-        const incoming = worker.bindingId && journal.db.prepare(`SELECT id FROM notices WHERE state IN ('observing','uncertain')
-          AND json_extract(data, '$.kind')='message' AND json_extract(data, '$.bindingId')=? ORDER BY rowid LIMIT 1`).get(worker.bindingId);
+        const incoming = isHeadlessWorker(worker) ? journal.db.prepare(`SELECT id FROM notices WHERE state IN ('observing','uncertain')
+          AND json_extract(data, '$.kind')='message' AND json_extract(data, '$.agentId')=? AND json_extract(data, '$.nativeConversationId')=?
+          ORDER BY rowid LIMIT 1`).get(worker.agentId, worker.sessionId) :
+          worker.bindingId && journal.db.prepare(`SELECT id FROM notices WHERE state IN ('observing','uncertain')
+            AND json_extract(data, '$.kind')='message' AND json_extract(data, '$.bindingId')=? ORDER BY rowid LIMIT 1`).get(worker.bindingId);
         let keys = incoming && peerMessageKeysByNotice.get(incoming.id);
         const isNew = incoming && !keys?.has(command.key) && !journal.receipt(command.key);
         if (isNew) requireValue((keys?.size ?? 0) < maxPeerMessagesPerNotice, 'message_fanout_limit',
@@ -563,7 +589,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(journal.receipt(command.key)); return;
       }
       if (path === '/agent/messages' || path === '/agent/message') {
-        if (!worker.headlessSetupId) currentReceiver();
+        if (!isHeadlessWorker(worker)) currentReceiver();
         requireValue(api, 'backend_unavailable', 'Message backend unavailable', 503);
         const inspect = path === '/agent/message';
         requireValue(Object.keys(body).every(k => (inspect ? ['id'] : ['direction', 'cursor', 'limit']).includes(k)) &&
@@ -707,7 +733,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       let result;
       if (path === '/work/native-api') {
         requireValue(Object.keys(body).every(key => ['executionId', 'runId', 'sourceMessageId', 'inputRevision', 'request'].includes(key)),
-        'execution_source_required', 'Native CLI requires this exact active interactive execution, not a human operator context', 403);
+        'execution_source_required', 'Native CLI requires this exact active task execution, not a human operator context', 403);
         const request = body.request;
         requireValue(request && Object.keys(request).every(key => ['method', 'path', 'body'].includes(key)) &&
           typeof request.path === 'string' && request.path.startsWith('/v1/'), 'invalid_request', 'Bounded native API request required');
@@ -752,17 +778,13 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         }
       }
       else if (path === '/work/owner-message') {
-        requireValue(api && worker.headlessSetupId && work.execution.state === 'accepted' && !work.execution.cancellationRequested && !work.staged &&
-          ['intent', 'observing', 'uncertain', 'native_finished'].includes(work.state) &&
+        requireValue(api && isHeadlessWorker(worker) && work.execution.state === 'accepted' && !work.execution.cancellationRequested &&
           Object.keys(body).every(key => ['executionId', 'runId', 'inputRevision', 'key', 'payload'].includes(key)) && body.payload &&
           Object.keys(body.payload).every(key => ['subject', 'body'].includes(key)),
-        'headless_execution_inactive', 'Exact active, unstaged headless execution required', 403);
-        const authority = await api('POST', '/v1/headless/read', { operation: 'permissions', executionId: work.id, runId: body.runId });
-        requireValue(authority.id === worker.headlessSetupId && authority.sessionId === worker.sessionId && !authority.readiness,
+        'headless_execution_inactive', 'Exact active headless run required when specifying execution metadata', 403);
+        requireValue(!isHeadlessProbe(work.id, worker.headlessSetupId),
           'headless_probe_forbidden', 'Readiness cannot send real owner messages', 403);
-        const current = await api('GET', `/v1/headless_setups/${worker.headlessSetupId}/authority`);
-        checkContract(current.setup, current.grant);
-        result = await ownerMessage({ ...body.payload, key: body.key }, work);
+        result = await ownerMessage({ ...body.payload, key: body.key }, work, { runScoped: true });
       }
       else if (path === '/work/read') result = { execution: work.execution, localState: work.state, inputRevision: work.interaction?.revision ?? null,
         answer: work.answer ?? null, cancellationRequested: work.execution.cancellationRequested };
@@ -854,7 +876,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         }
       }
       else if (path === '/work/delegate') {
-        requireValue(api && work.execution.allowDelegation && work.execution.state === 'accepted' && !work.execution.cancellationRequested &&
+        requireValue(api && (work.execution.allowDelegation || work.execution.headlessScheduled) && work.execution.state === 'accepted' && !work.execution.cancellationRequested &&
           !work.staged, 'delegation_not_authorised', 'Current execution needs an explicit delegation grant', 403);
         requireValue(Object.keys(body).every(key => ['executionId', 'runId', 'inputRevision', 'key', 'payload'].includes(key)) && body.payload &&
           typeof body.key === 'string' && body.key.trim() &&
@@ -880,7 +902,10 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         requireValue(Object.keys(body).every(key => ['executionId', 'runId', 'inputRevision', 'key', 'payload'].includes(key)) &&
           typeof body.key === 'string' && body.key.length > 0 && body.payload && typeof body.payload === 'object', 'invalid_request', 'Key and payload required');
         let kind = path === '/work/ask' ? 'question' : path === '/work/wait-children' ? 'children' : path === '/work/delay' ? 'delay' : 'result';
-        requireValue(!work.execution.localOccurrence || ['result', 'question'].includes(kind), 'unsupported_operation', 'Scheduled work supports questions/results only');
+        requireValue(!work.execution.localOccurrence || work.execution.headlessScheduled || ['result', 'question'].includes(kind),
+          'unsupported_operation', 'This offline occurrence has no backend execution for a wait or delay');
+        if (kind === 'delay' || kind === 'children') requireValue(scheduledWaitAvailable(work.execution),
+          'scheduled_wait_limit', 'Scheduled continuation budget is exhausted', 409);
         const allowed = kind === 'question' ? ['prompt', 'humanRequired'] : kind === 'children' ? ['childExecutionIds'] : kind === 'delay' ? ['until', 'reason'] : ['candidate', 'summary'];
         requireValue(Object.keys(body.payload).every(key => allowed.includes(key)) && (kind === 'delay' ?
           Number.isFinite(Date.parse(body.payload.until)) && typeof body.payload.reason === 'string' && body.payload.reason.trim() : kind === 'children' ?
@@ -891,11 +916,21 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           typeof body.payload.candidate === 'string' && body.payload.candidate.trim() && body.payload.candidate.length <= 512 &&
           typeof body.payload.summary === 'string' && body.payload.summary.trim() && body.payload.summary.length <= 16000),
         'invalid_request', 'Invalid worker outcome');
+        if (work.execution.headlessScheduled && kind === 'delay') requireValue(Date.parse(body.payload.until) > Date.now() && body.payload.reason.length <= 2000,
+          'invalid_delay', 'Future continuation time and bounded reason required');
+        if (work.execution.headlessScheduled && kind === 'children') {
+          const ids = body.payload.childExecutionIds;
+          requireValue(new Set(ids).size === ids.length, 'invalid_child_wait', 'Child executions must be distinct');
+          for (const id of ids) requireValue((await api('GET', `/v1/executions/${encodeURIComponent(id)}`)).parentExecutionId === work.id,
+            'invalid_child_wait', 'Wait references unrelated execution');
+        }
         if (kind === 'result' && work.execution.monitor) kind = 'monitor_result';
         const staged = { kind, key: body.key, payload: body.payload, runId: body.runId,
           ...(work.interaction ? { inputRevision: work.interaction.revision, anchorId: work.interaction.anchorId } : {}) };
         journal.transaction(() => {
           const current = journal.work(work.id);
+          requireValue(current?.execution.runId === body.runId && current.execution.state === 'accepted' && !current.execution.cancellationRequested,
+            'execution_inactive', 'Current worker turn required');
           requireValue(!current.staged || canonical(current.staged) === canonical(staged), 'operation_conflict', 'Worker outcome already recorded');
           journal.save({ ...current, staged });
         });

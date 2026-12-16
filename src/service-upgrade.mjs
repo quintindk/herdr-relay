@@ -15,7 +15,6 @@ import { readPrivateJson, writePrivateJson } from './private-files.mjs';
 import { pluginUpgradeFiles } from './upgrade-plugin.mjs';
 import { nativeBackendClient } from './backend-client.mjs';
 import { defaultNodeConfig } from './native-onboarding.mjs';
-import { assertNoOpenCodeDecisions } from './upgrade-native-decisions.mjs';
 import { finishReleaseSetup, releaseSetupCapability } from './release-setup.mjs';
 import { upgradeDatabaseBackup, upgradeBackupSpace } from './upgrade-backup.mjs';
 
@@ -120,7 +119,7 @@ export async function installCliRelease(input, dependencies = {}) {
       sha256: input.sha256, directory: input.releasesDirectory });
     const release = releaseInfo(candidate.directory);
     requireValue(candidate.version === release.version && candidate.auditVerified && (!candidate.packageFingerprint || candidate.packageFingerprint === release.fingerprint),
-      'invalid_release', 'Verified compatible release and fresh audit required');
+      'invalid_release', 'A verified compatible release is required');
     const capability = releaseSetupCapability(candidate.directory), cli = cliChange(candidate, input.binDirectory);
     activateCli(cli, true);
     const setup = await finishReleaseSetup({ release, capability, cliPath: cli.path,
@@ -166,7 +165,6 @@ export async function serviceUpgrade(input, dependencies = {}) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const unlock = serviceLock(root), manager = dependencies.manager ?? systemdManager();
   const health = dependencies.health ?? verifyServiceHealth;
-  const nativeDecisions = dependencies.nativeDecisions ?? assertNoOpenCodeDecisions;
   const operations = join(root, 'operations'); mkdirSync(operations, { recursive: true, mode: 0o700 });
   let record, operationPath, lastProgress;
   const save = patch => { record = { ...record, ...patch, updatedAt: new Date().toISOString() }; writePrivateJson(join(operationPath, 'operation.json'), record); };
@@ -190,16 +188,6 @@ export async function serviceUpgrade(input, dependencies = {}) {
     unit: parseManagedUnit(readFileSync(join(operationPath, service.unitBackup), 'utf8'), service.role) }));
   const compatibleSwitch = () => record.maintenancePolicy === 'compatible_code_switch' || !record.maintenancePolicy &&
     record.services.every(service => service.schema === releaseInfo(record.candidateDirectory).compatibility[service.role === 'backend' ? 'backendSchema' : 'nodeSchema']);
-  const pluginGate = async direction => {
-    const target = direction === 'forward' ? 'afterHash' : 'beforeHash';
-    if (!record.files.some(file => file.kind === 'plugin' && fileHash(file.path) !== file[target])) { save({ deferredPluginReload: null }); return null; }
-    try { const result = await nativeDecisions({ nodeConfig: record.nodeConfig, configDirectory: record.configDirectory }); save({ deferredPluginReload: null }); return result; }
-    catch (error) {
-      if (!compatibleSwitch()) throw error;
-      const deferred = { direction, reason: error.code ?? 'native_decision_inspection_unavailable' };
-      save({ deferredPluginReload: deferred }); return deferred;
-    }
-  };
   const checkFiles = () => {
     for (const file of record.files) requireValue([file.beforeHash, file.afterHash, file.beforeStopHash].includes(fileHash(file.path)),
       'upgrade_configuration_changed', 'Configuration changed after planning. Refuse overwriting later edits');
@@ -207,10 +195,26 @@ export async function serviceUpgrade(input, dependencies = {}) {
   const writeFiles = forward => {
     checkFiles();
     for (const file of record.files) {
-      if (file.kind === 'plugin' && record.deferredPluginReload?.direction === (forward ? 'forward' : 'rollback') && record.deferredPluginReload.status !== 'applying') continue;
       const expected = forward ? file.afterHash : file.beforeHash;
       if (fileHash(file.path) !== expected) atomicWrite(file.path, readFileSync(join(operationPath, forward ? file.afterFile : file.beforeFile)));
     }
+  };
+  const reconcileLegacyPluginFiles = () => {
+    const { direction } = record.deferredPluginReload;
+    const forward = direction === 'forward';
+    requireValue(forward ? ['activating', 'committed'].includes(record.phase) : direction === 'rollback' && record.phase === 'rolled_back',
+      'invalid_upgrade_record', 'Deferred plugin direction does not match the saved operation');
+    requireValue(existsSync(record.cli.path) && realpathSync(record.cli.path) === (forward ? record.cli.after : record.cli.before),
+      'upgrade_superseded', 'The CLI now points to a different release. Refusing to apply the saved plugin update');
+    checkFiles();
+    const updates = record.files.filter(file => file.kind === 'plugin').flatMap(file => {
+      const expected = forward ? file.afterHash : file.beforeHash;
+      if (fileHash(file.path) === expected) return [];
+      const bytes = readFileSync(join(operationPath, forward ? file.afterFile : file.beforeFile));
+      requireValue(hashBytes(bytes) === expected, 'invalid_upgrade_record', 'Saved plugin configuration does not match its hash');
+      return [{ path: file.path, bytes }];
+    });
+    for (const { path, bytes } of updates) atomicWrite(path, bytes);
   };
   const maintenance = enable => {
     for (const service of record.services) {
@@ -259,9 +263,6 @@ export async function serviceUpgrade(input, dependencies = {}) {
         'upgrade_incompatible', 'Rollback writer does not support the current database schema. No database will be restored');
       assertInteractiveUpgradeCompatibility(identity, unit.release);
     }
-    const reloadPlugin = record.files.some(file => file.kind === 'plugin' && fileHash(file.path) !== file.beforeHash);
-    if (reloadPlugin) await pluginGate('rollback');
-    else save({ deferredPluginReload: null });
     upgradeBackupSpace(record.services, root, { operationPath, direction: 'rollback' });
     save({ phase: 'rolling_back', rollbackBeforeSwitch: beforeSwitch }); maintenance(true); await stop();
     try {
@@ -271,15 +272,14 @@ export async function serviceUpgrade(input, dependencies = {}) {
           'upgrade_incompatible', 'Rollback writer is incompatible with the current database schema');
         assertInteractiveUpgradeCompatibility(identity, unit.release);
       }
-      if (reloadPlugin) await pluginGate('rollback');
     } catch (error) {
-      if (!beforeSwitch && ['upgrade_busy', 'upgrade_pending_decisions', 'upgrade_interactive_protocol_required'].includes(error.code)) {
+      if (!beforeSwitch && ['upgrade_busy', 'upgrade_interactive_protocol_required', 'upgrade_scheduled_delegation_protocol_required'].includes(error.code)) {
         requireValue(record.files.every((file, i) => fileHash(file.path) === unchangedFiles[i]), 'upgrade_configuration_changed', 'Rollback configuration changed while stopping');
         // Nothing has been reverted yet. Restore the current supervisors so a
-        // racing turn/decision can settle, instead of freezing it behind maintenance.
+        // racing turn can settle, instead of freezing it behind maintenance.
         maintenance(false); await start();
         save({ phase: startingPhase === 'committed' ? 'committed' : 'recovery_required', recoveryAction: 'rollback', rollbackFailureCode: error.code });
-        throw new RelayError(error.code, 'Rollback was refused after a racing turn/decision appeared. Current service/configuration pointers were retained and supervisors restarted. Retry after settlement', 409);
+        throw new RelayError(error.code, 'Rollback was refused after a racing turn appeared. Current service/configuration pointers were retained and supervisors restarted. Retry after settlement', 409);
       }
       throw error;
     }
@@ -289,7 +289,8 @@ export async function serviceUpgrade(input, dependencies = {}) {
     // supervisor rather than leaving live native work unsupervised.
     if (beforeSwitch) maintenance(false);
     await start(); await checkHealth(false, !beforeSwitch);
-    maintenance(false); await checkHealth(false, false); save({ phase: 'rolled_back', databasesRestored: false, progress: null });
+    maintenance(false); await checkHealth(false, false); save({ phase: 'rolled_back', databasesRestored: false, progress: null,
+      ...(record.deferredPluginReload ? { deferredPluginReload: null } : {}) });
   };
   try {
     if (input.resume || input.rollback) {
@@ -310,23 +311,16 @@ export async function serviceUpgrade(input, dependencies = {}) {
         }
         if (!input.apply) return { state: 'rollback_plan', operationId: id, services: record.services.map(s => ({ role: s.role, version: s.previousVersion })), databaseRestore: false };
         if (record.phase !== 'rolled_back') await rollback();
-        return { state: 'rolled_back', operationId: id, databasesRestored: false, pluginReloadDeferred: record.deferredPluginReload ?? null };
+        return { state: 'rolled_back', operationId: id, databasesRestored: false, pluginReloadDeferred: null };
       }
       if (complete.includes(record.phase)) {
         if (record.deferredPluginReload) {
           requireValue(input.apply, 'invalid_request', 'Use upgrade resume OPERATION --apply to finish the saved plugin update');
-          const direction = record.deferredPluginReload.direction;
-          requireValue(realpathSync(record.cli.path) === (direction === 'forward' ? record.cli.after : record.cli.before),
-            'upgrade_superseded', 'A later CLI/release change superseded this deferred plugin update');
-          checkFiles();
-          try { await nativeDecisions({ nodeConfig: record.nodeConfig, configDirectory: record.configDirectory }); }
-          catch (error) { save({ deferredPluginReload: { direction, reason: error.code ?? 'native_decision_inspection_unavailable' } });
-            return { state: record.phase, operationId: id, pluginReloadDeferred: record.deferredPluginReload, servicesRestarted: false }; }
-          save({ deferredPluginReload: { direction, status: 'applying' } });
-          writeFiles(direction === 'forward'); save({ deferredPluginReload: null });
-          return { state: record.phase, operationId: id, pluginReloadDeferred: record.deferredPluginReload ?? null, servicesRestarted: false };
+          reconcileLegacyPluginFiles();
+          save({ deferredPluginReload: null });
+          return { state: record.phase, operationId: id, pluginReloadDeferred: null, servicesRestarted: false };
         }
-        return { state: record.phase, operationId: id, replayed: true };
+        return { state: record.phase, operationId: id, pluginReloadDeferred: null, replayed: true };
       }
       requireValue(input.apply, 'invalid_request', 'Resuming a stopped/switched operation requires --apply');
       const activating = record.phase === 'activating' || record.phase === 'recovery_required' && record.resumePhase === 'activating';
@@ -348,8 +342,8 @@ export async function serviceUpgrade(input, dependencies = {}) {
         requireValue(record.requestHash === requestHash, 'operation_conflict', 'Upgrade key belongs to another request');
         return { state: record.phase, operationId: id, replayed: true, maintenancePolicy: record.maintenancePolicy ?? 'legacy',
           pluginReloadDeferred: record.deferredPluginReload ?? null,
-          instruction: record.deferredPluginReload ? 'Service code is committed. Use upgrade resume OPERATION --apply to finish the saved plugin reload.' :
-            complete.includes(record.phase) ? 'No change performed' : 'Use upgrade resume OPERATION --apply to reconcile this exact operation' };
+          instruction: complete.includes(record.phase) && !record.deferredPluginReload ? 'No change performed' :
+            'Use upgrade resume OPERATION --apply to reconcile this exact operation' };
       }
       const pending = readdirSync(operations).filter(name => existsSync(join(operations, name, 'operation.json')))
         .map(name => readPrivateJson(join(operations, name, 'operation.json'))).find(item => !complete.includes(item.phase));
@@ -368,7 +362,7 @@ export async function serviceUpgrade(input, dependencies = {}) {
       if (input.version && services.every(service => service.previousVersion === input.version)) return { state: 'unchanged', version: input.version, services: roles };
       const candidate = await (dependencies.stageRelease ?? stageRelease)({ version: input.version, artifact: input.artifact, sha256: input.sha256, directory: input.releasesDirectory });
       const validated = releaseInfo(candidate.directory);
-      requireValue(candidate.version === validated.version && candidate.auditVerified, 'invalid_release', 'A verified compatible candidate and production audit are required');
+      requireValue(candidate.version === validated.version && candidate.auditVerified, 'invalid_release', 'A verified compatible candidate is required');
       requireValue(!candidate.packageFingerprint || candidate.packageFingerprint === validated.fingerprint, 'release_conflict', 'Candidate package content differs from its verification receipt');
       for (const file of files) {
         const identity = inspect(file.unit);
@@ -386,19 +380,14 @@ export async function serviceUpgrade(input, dependencies = {}) {
         if (file.role === 'node') file.beforeStop = Buffer.from(preserveNativeProcesses(file.before.toString()));
       }
       if (roles.includes('node')) files.push(...pluginUpgradeFiles(resolve(input.configDirectory ?? configDirectory()), candidate.directory));
-      let decisionCheck = null, deferredPluginReload = null;
-      if (files.some(file => file.kind === 'plugin')) try { decisionCheck = await nativeDecisions({ nodeConfig, configDirectory: resolve(input.configDirectory ?? configDirectory()) }); }
-      catch (error) {
-        deferredPluginReload = { direction: 'forward', reason: error.code ?? 'native_decision_inspection_unavailable' };
-      }
       const cli = cliChange(candidate, input.binDirectory);
       const backupSpace = upgradeBackupSpace(services, root);
       const plan = { state: 'upgrade_plan', operationId: id, key, targetVersion: candidate.version,
         services: services.map(s => ({ role: s.role, from: s.previousVersion, to: candidate.version, restart: s.active })),
         maintenancePolicy: 'compatible_code_switch', nativeProcessesPreserved: true,
         unsettledWorkPreserved: services.flatMap(service => service.activitySnapshot),
-        pluginConfigurationReload: files.some(f => f.kind === 'plugin') && !deferredPluginReload, pluginReloadDeferred: deferredPluginReload,
-        pendingDecisionCheck: decisionCheck, preservesIdentityAndState: true, databaseRestore: false, backupSpace, sourceIntegrityCheck: 'on_apply',
+        pluginConfigurationReload: files.some(f => f.kind === 'plugin'), pluginReloadDeferred: null,
+        preservesIdentityAndState: true, databaseRestore: false, backupSpace, sourceIntegrityCheck: 'on_apply',
         instruction: 'Add --apply with the same arguments/key. Release staging is complete; no services or live configuration were changed.' };
       if (!input.apply) return plan;
       mkdirSync(operationPath, { mode: 0o700 });
@@ -412,16 +401,19 @@ export async function serviceUpgrade(input, dependencies = {}) {
       });
       for (const service of services) service.unitBackup = plannedFiles.find(f => f.path === service.unitPath).beforeFile;
       record = { id, key, requestHash, phase: 'prepared', version: candidate.version, candidateDirectory: candidate.directory, candidateFingerprint: validated.fingerprint,
-        maintenancePolicy: plan.maintenancePolicy, deferredPluginReload,
-        services, files: plannedFiles, cli, nodeConfig, configDirectory: resolve(input.configDirectory ?? configDirectory()), createdAt: new Date().toISOString() };
+        maintenancePolicy: plan.maintenancePolicy,
+        services, files: plannedFiles, cli, createdAt: new Date().toISOString() };
       save({});
     }
     if (record.phase === 'rolling_back' || record.phase === 'recovery_required' && record.recoveryAction !== 'resume') {
-      await rollback(); return { state: record.phase, operationId: record.id, databasesRestored: false };
+      await rollback(); return { state: record.phase, operationId: record.id, databasesRestored: false, pluginReloadDeferred: null };
     }
+    if (record.phase === 'recovery_required' && record.resumePhase === 'activating') save({ phase: 'activating' });
+    // Older writers could reach activation without changing the plugin files.
+    // A superseded CLI or a later edit must stop recovery without triggering a rollback.
+    if (record.phase === 'activating' && record.deferredPluginReload) reconcileLegacyPluginFiles();
     try {
       requireValue(releaseInfo(record.candidateDirectory).fingerprint === record.candidateFingerprint, 'release_conflict', 'Candidate package content changed. Refuse resuming with modified code');
-      if (record.phase === 'recovery_required' && record.resumePhase === 'activating') save({ phase: 'activating' });
       if (record.phase !== 'activating') {
         upgradeBackupSpace(record.services, root, { operationPath });
         checkFiles(); maintenance(true); save({ phase: 'stopping' }); await stop();
@@ -434,15 +426,15 @@ export async function serviceUpgrade(input, dependencies = {}) {
             if (!existsSync(target)) writeFileSync(target, readFileSync(path), { flag: 'wx', mode: 0o600, flush: true });
           }
         }
-        if (record.files.some(file => file.kind === 'plugin')) await pluginGate('forward');
         save({ phase: 'switching' }); writeFiles(true); await start(); await checkHealth(true, true);
         activateCli(record.cli, true); save({ phase: 'activating' });
       }
       maintenance(false); await checkHealth(true, false);
-      save({ phase: 'committed', databasesRestored: false, progress: null });
+      save({ phase: 'committed', databasesRestored: false, progress: null,
+        ...(record.deferredPluginReload ? { deferredPluginReload: null } : {}) });
       return { state: 'committed', operationId: record.id, version: record.version,
         services: record.services.map(s => s.role), identitiesPreserved: true, backups: operationPath, databasesRestored: false,
-        maintenancePolicy: record.maintenancePolicy ?? 'legacy', pluginReloadDeferred: record.deferredPluginReload ?? null };
+        maintenancePolicy: record.maintenancePolicy ?? 'legacy', pluginReloadDeferred: null };
     } catch (error) {
       save({ failureCode: error.code ?? 'upgrade_failed' });
       try { await rollback(); }

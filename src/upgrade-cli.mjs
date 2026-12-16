@@ -19,7 +19,7 @@ export const upgradeHelp = `Relay service maintenance (node means Relay node, no
   upgrade status [OPERATION_ID]
   upgrade resume OPERATION_ID --apply
   upgrade rollback OPERATION_ID [--apply]
-Without --apply, upgrade stages/audits the release and shows a plan only.
+Use --apply to install the staged upgrade.
 Schema-compatible code upgrades preserve active/conflicted work and pending publications.
 RC4 (0.2.1-rc4) is the minimum upgrade source. Database schemas must match; migrations are unsupported.
 Identity/integrity/provenance checks remain mandatory.

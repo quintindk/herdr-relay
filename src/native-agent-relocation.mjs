@@ -1,10 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { digest, requireValue } from './protocol.mjs';
-import { nativeNodeConfig, nativeSession, attachInteractive } from './native-enrol.mjs';
+import { nativeNodeConfig, nativeSession, attachInteractive, writeNativeBindingAuth } from './native-enrol.mjs';
 import { NodeJournal, commandWorkId } from './node-journal.mjs';
 import { NativeReceivers } from './native-receivers.mjs';
-import { createPrivateJson } from './private-files.mjs';
 import { definitivePublicationRefusal } from './publication-outcomes.mjs';
 import { NativeOpenCodeV2 } from '../packages/opencode-relay/native.mjs';
 
@@ -58,10 +57,10 @@ export async function relocateInteractive(input, dependencies = {}) {
       if (!input.apply) return { state: 'relocation_preview', ...operation, previewHash,
         workerIdentityPreserved: true, sessionPreserved: true, schedulesUnchanged: true, permissionsChanged: false, promptReplayed: false };
       requireValue(previewHash === input.previewHash, 'stale_relocation_preview', 'Workspace, native identity or receiver changed after preview');
-      const authFile = join(config.stateDirectory, `native-auth-${digest([native.url, native.password])}.json`);
-      createPrivateJson(authFile, { password: native.password });
+      const authFile = writeNativeBindingAuth(config.stateDirectory, input.agentId, native.identity, native);
       receivers.prepare({ agentId: input.agentId, identity: native.identity, url: native.url, authFile, expectedGeneration: current.generation,
-        key: input.key, relocation: { previousDirectory: enrolment.directory, previousBindingId: old.id, previewHash } });
+        key: input.key, serviceRegistration: input.serviceRegistration && resolve(input.serviceRegistration),
+        relocation: { previousDirectory: enrolment.directory, previousBindingId: old.id, previewHash } });
     }
   } finally { journal.close(); }
   const result = await attachInteractive({ ...input, configFile }, dependencies);

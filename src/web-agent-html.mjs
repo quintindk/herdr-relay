@@ -205,8 +205,8 @@ async function view(api, req, pathname, params, values = {}, operation, failedId
     const compose = !agent ? `<ul>${board.agents.map(agent => `<li>${link(agentMessages(agent.id), `Messages for ${agentName(agent)} (${agent.id})`)}</li>`).join('')}</ul>` :
       dl([['Agent ID', agent.id], ['Name', agentName(agent)], ['Node', agent.nodeName], ['Mode', agent.mode], ['Availability', agent.availabilityLabel]]) +
       (canMessage(agent) ? form('POST', canonicalPath, key(values) + input('subject', 'Subject', values.subject, 'maxlength="256"') +
-        select('kind', 'kind', 'Kind', ['message', 'status'], values.kind ?? 'message') + select('replyPolicy', 'replyPolicy', 'Reply policy', ['none', 'once'], values.replyPolicy ?? 'none') +
-        textarea('message-body', 'body', 'Message body', values.body, 'required maxlength="16000"') + button(`Send message to ${agentName(agent)}`)) : '<p>Direct owner messaging requires an enrolled interactive agent.</p>');
+        select('kind', 'kind', 'Kind', ['message', 'status'], values.kind ?? 'message') + select('replyPolicy', 'replyPolicy', 'Reply policy', ['none', 'once', 'open'], values.replyPolicy ?? 'none') +
+        textarea('message-body', 'body', 'Message body', values.body, 'required maxlength="16000"') + button(`Send message to ${agentName(agent)}`)) : '<p>Direct owner messaging requires a bound receiving chat.</p>');
     const back = withSearch(canonicalPath, specific ? new URLSearchParams({ order }) : query);
     return { ...base, title: agent ? `Messages for ${agentName(agent)}` : 'Global Messages', endpoint: `/api/${path}`, canonicalPath,
       state: { ...state, ...(agent && { agent }) }, content: compose + formFilter + messageTable(state.items, back) };

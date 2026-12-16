@@ -59,6 +59,11 @@ configured operator or exact-session worker, not an arbitrary backend-root file.
 Root-only operations remain exposed but fail unless the existing configured actor
 already has the authority required by the CLI. The bridge creates no new grants.
 
+A headless chat uses only its worker context. It can read tasks without an
+assignment. Edits, comments and file transfers require an active assigned task.
+A taskless cron run does not grant writes to unrelated tasks or access to the
+node operator context.
+
 To pass an existing task to another existing agent, inspect its current revision
 and call the same CLI execution-request operation:
 
@@ -82,7 +87,7 @@ originating agent and chat rather than fabricated identifiers.
 
 ## Task file attachments
 
-During an accepted interactive execution, omit `--context` or use
+During an accepted interactive or headless task execution, omit `--context` or use
 `--context {worker}`. The bridge scopes `native task attachments`, `download`
 and `attach` to the assigned task. For file transfers, use real paths inside
 the anchored workspace in `--file` and `--output`. The CLI and node socket
@@ -103,6 +108,8 @@ metadata with `attachments` but cannot download, attach or detach. See
   evaluation. Input changes during permission evaluation cancel dispatch.
 - Scheduled/delegated/peer-message input cannot silently become operator authority.
   Headless sessions retain their separately granted tools.
+- Run-result notices can follow up on tasks and request peer work. Grant changes
+  through the bridge require a current human turn.
 - `relay_status` describes the status inspection only. It is not a chat-wide
   read-only permission verdict. `relay_work_read` is an execution inspection, not
   an interactive capability probe.

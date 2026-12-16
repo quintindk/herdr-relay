@@ -40,6 +40,7 @@ export function headlessCronFixture(t) {
     const url = new URL(path, 'http://fixture');
     if (url.pathname === '/v1/events') return store.events({ cursor: url.searchParams.get('cursor') ?? undefined });
     if (url.pathname === '/v1/snapshot') return store.snapshot();
+    if (url.pathname === '/v1/executions' && url.searchParams.has('limit')) return { items: store.all('execution') };
     const [, , plural, id] = url.pathname.split('/'); return store.get(plural.slice(0, -1), decodeURIComponent(id));
   };
   const binding = { id: setup.bindingId, headlessSetupId: setup.id, identity: { sessionId: setup.sessionId },

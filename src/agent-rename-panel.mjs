@@ -2,12 +2,20 @@ import React from 'react';
 import { Box, Text, useInput } from 'ink';
 import { BoardText, appendBoardInput, modalSize } from './board-text.mjs';
 import { agentName } from './agent-name.mjs';
+import { wrapBoardText } from './task-board-view.mjs';
+import { boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 
 const h = React.createElement;
 
 export function AgentRenamePanel({ modal, setModal, submit, close, width, height }) {
   const { width: w, height: size } = modalSize(width, height, 80, 23);
   const columns = Math.max(1, w - 6), rows = Math.max(1, size - 7);
+  const text = modal.preview ? `Current name: ${modal.preview.name}\nNode: ${modal.preview.nodeId}\nWorkspace: ${modal.preview.directory || 'Not advertised'}\n\n` +
+    `${modal.confirm ? 'New name' : 'Edit name'} (${modal.name.length}/256)\n${modal.name}${!modal.confirm ? '▏' : ''}\n\n` +
+    'Updates the Relay agent name and syncs the Herdr workspace label when attached. Identity, receiving chat, permissions and schedules stay unchanged.'
+    : modal.busy ? 'Loading the current agent name…' : 'Rename preview is unavailable. Close this panel and inspect the reported error.';
+  const maxScroll = Math.max(0, wrapBoardText(text, columns).length - rows);
+  const start = clampBoardOffset(modal.scroll ?? 0, maxScroll);
   useInput((input, key) => {
     if (modal.busy) return;
     if (key.escape) {
@@ -15,10 +23,9 @@ export function AgentRenamePanel({ modal, setModal, submit, close, width, height
       else close();
       return;
     }
+    const page = boardPageDelta(input, key, rows, modal.preview && !modal.confirm && !modal.locked);
+    if (page !== undefined) { setModal(value => ({ ...value, scroll: clampBoardOffset(start + page, maxScroll) })); return; }
     if (!modal.preview) return;
-    if (key.pageDown || key.pageUp) {
-      setModal(value => ({ ...value, scroll: Math.max(0, (value.scroll || 0) + (key.pageDown ? rows : -rows)) })); return;
-    }
     if (key.return) {
       if (modal.confirm) { if (modal.refused) close(); else void submit(modal); return; }
       try {
@@ -34,14 +41,10 @@ export function AgentRenamePanel({ modal, setModal, submit, close, width, height
     const name = appendBoardInput(modal.name, input, key, 256);
     if (name !== modal.name) setModal(value => ({ ...value, name, error: '', scroll: 0 }));
   });
-  const text = modal.preview ? `Current name: ${modal.preview.name}\nNode: ${modal.preview.nodeId}\nWorkspace: ${modal.preview.directory || 'Not advertised'}\n\n` +
-    `${modal.confirm ? 'New name' : 'Edit name'} (${modal.name.length}/256)\n${modal.name}${!modal.confirm ? '▏' : ''}\n\n` +
-    'Updates the Relay agent name and syncs the Herdr workspace label when attached. Identity, receiving chat, permissions and schedules stay unchanged.'
-    : modal.busy ? 'Loading the current agent name…' : 'Rename preview is unavailable. Close this panel and inspect the reported error.';
   return h(Box, { position: 'absolute', width: w, height: size, left: Math.max(0, Math.floor((width - w) / 2)), top: Math.max(0, Math.floor((height - size) / 2)),
     borderStyle: 'round', borderColor: 'cyan', backgroundColor: 'black', paddingX: 2, flexDirection: 'column', overflow: 'hidden' },
   h(Text, { bold: true, color: 'cyan' }, modal.confirm ? 'Confirm agent rename' : 'Rename Relay agent'),
-  h(BoardText, { text, columns, rows, scroll: modal.scroll || 0 }),
+  h(BoardText, { text, columns, rows, scroll: start }),
   h(BoardText, { text: modal.error || (modal.busy ? 'Waiting for acknowledgement…' : ''), columns, rows: 2, color: 'red' }),
   h(Box, { flexGrow: 1 }),
   h(Text, { dimColor: true, wrap: 'wrap' }, modal.refused ? 'Enter inspect refusal · Esc Inbox' : modal.locked ? 'Enter retry original · Esc Inbox'

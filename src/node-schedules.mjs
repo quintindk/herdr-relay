@@ -52,7 +52,7 @@ export function tickLocalSchedules(journal, clock = Date.now()) {
         const due = Date.parse(schedule.nextAt);
         // On recurring downtime, skip old ticks instead of replaying a backlog.
         const stale = d.cron && clock - due >= 60000;
-        const active = journal.db.prepare("SELECT 1 FROM occurrences WHERE schedule_id=? AND state IN ('pending','admitted','uncertain','waiting_question') LIMIT 1").get(d.id);
+        const active = journal.db.prepare("SELECT 1 FROM occurrences WHERE schedule_id=? AND state IN ('pending','admitted','uncertain','waiting_question','waiting_continuation') LIMIT 1").get(d.id);
         if (!stale && !active) {
           const id = `occurrence_${digest([d.id, schedule.nextAt])}`;
           const occurrence = { id, scheduleId: d.id, intendedAt: schedule.nextAt, definition: d, state: 'pending' };

@@ -19,9 +19,9 @@ export async function main(args = process.argv.slice(2)) {
     'invalid_request', 'Usage: node-worker-cli read|ask|submit --context FILE --execution ID --run ID [--key KEY --file JSON]');
   const connection = JSON.parse(readFileSync(values.context, 'utf8'));
   const payload = values.file ? JSON.parse(readFileSync(values.file, 'utf8')) : undefined;
-  const headlessOwnerMessage = action === 'owner-message' && connection.headlessSetupId;
-  requireValue(!headlessOwnerMessage || values.execution && values.run, 'headless_execution_inactive', 'Headless owner messages require --execution and --run');
-  const agentRoute = agentAction && !headlessOwnerMessage;
+  const headlessOwnerMetadata = action === 'owner-message' && (connection.headlessSetupId || connection.mode === 'headless') &&
+    (values.execution || values.run);
+  const agentRoute = agentAction && !headlessOwnerMetadata;
   const result = await call(connection, 'POST', agentRoute ? `/agent/${action}` : `/work/${action}`, agentRoute ? {
     ...(action.startsWith('schedule-') || ['interactive-prepare', 'interactive-dispatch', 'interactive-cancel', 'interactive-repair-request'].includes(action) ? { payload } : payload ?? {}), ...(values.key ? { key: values.key } : {}),
   } : { executionId: values.execution, runId: values.run, ...(values['input-revision'] ? { inputRevision: values['input-revision'] } : {}), ...(values.key ? { key: values.key } : {}), ...(payload ? { payload } : {}) });

@@ -77,6 +77,8 @@ export async function launchOwnedV2({ directory, executable, workspace, config, 
     const existing = JSON.parse(readFileSync(descriptorPath, 'utf8'));
     if (existing.state === 'ready' && startIdentity(existing.pid) === existing.start) return reuseOwnedRuntime(descriptorPath, existing, request);
     requireValue(canonical(existing.request) === canonical(request) || relayPluginOnly(existing.request, request), 'runtime_conflict', 'Runtime configuration changed');
+    // Resume reopens the existing private home and transcript. It does not
+    // settle or replay a turn, even when the previous process died mid-run.
     requireValue(resume && Number.isSafeInteger(existing.pid) && existing.start && startIdentity(existing.pid) !== existing.start &&
       processGroupMembers(existing.pid).length === 0, 'runtime_launch_uncertain', 'Explicit resume requires the prior process group to be proven gone');
     previous = existing;

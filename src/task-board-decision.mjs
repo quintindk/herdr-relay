@@ -4,6 +4,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { wrapBoardText } from './task-board-view.mjs';
 import { BoardText, modalSize, appendBoardInput } from './board-text.mjs';
 import { copyTextToClipboard } from './clipboard.mjs';
+import { boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 
 const h = React.createElement;
 export const decisionText = value => stripVTControlCharacters(String(value ?? '')).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')
@@ -46,15 +47,17 @@ export function BoardDecisionModal({ modal, setModal, submit, width, height, cop
     if (key.ctrl && input === 't') { setModal(value => ({ ...value, technical: !value.technical, scroll: 0 })); return; }
     if (key.escape) {
       if (modal.stage !== 'confirm' || modal.locked) setModal(null);
-      else setModal(value => ({ ...value, stage: ['question', 'review'].includes(item.kind) ? 'edit' : 'inspect', field: 'text', error: '', copyNotice: '', scroll: 0 }));
+      else setModal(value => ({ ...value, stage: ['question', 'review'].includes(item.kind) ? 'edit' : 'inspect', field: 'text', error: '', copyNotice: '', scroll: 0, manualScroll: false }));
       return;
     }
     const choosingDecision = modal.stage === 'edit' && item.kind === 'review' && modal.field === 'decision';
     const lineDown = key.downArrow && !choosingDecision || modal.stage !== 'edit' && input === 'j';
     const lineUp = key.upArrow && !choosingDecision || modal.stage !== 'edit' && input === 'k';
-    if (key.pageDown || key.pageUp || key.home || key.end || lineDown || lineUp) {
-      const next = key.home ? 0 : key.end ? maxScroll : start + (key.pageDown ? viewport : key.pageUp ? -viewport : lineDown ? 1 : -1);
-      setModal(value => ({ ...value, manualScroll: true, scroll: Math.max(0, Math.min(maxScroll, next)) })); return;
+    const page = key.home ? -Infinity : key.end ? Infinity
+      : boardPageDelta(input, key, viewport, modal.stage === 'edit' && (!choosingDecision || !key.ctrl));
+    const move = page ?? (lineDown ? 1 : lineUp ? -1 : undefined);
+    if (move !== undefined) {
+      setModal(value => ({ ...value, manualScroll: true, scroll: clampBoardOffset(start + move, maxScroll) })); return;
     }
     if (modal.stage === 'inspect') {
       if (input === 'c' && !key.ctrl && !key.meta && !item.disabled && typeof item.summary === 'string' && item.summary.length > 0) {

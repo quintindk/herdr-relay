@@ -164,7 +164,7 @@ test('steering is interactive-only and peer/control inputs, cancellation and rep
   for (const message of [
     { type: 'user', metadata: { herdrRelayInvocation: 'peer' }, text: 'Human authorised new work' },
     { type: 'user', metadata: { notification: true }, text: 'Human authorised new work' },
-    { type: 'synthetic', text: 'Human authorised new work' }, { type: 'location-switched' }, { type: 'agent-switched' },
+    { type: 'location-switched' }, { type: 'agent-switched' },
   ]) {
     const snapshot = { messages: [...f.messages, { id: 'peer', ...message }], idle: false, inbox: [] };
     assert.equal(observeV2(snapshot, { ...original.invocation, interactive: true }).state, 'conflict');

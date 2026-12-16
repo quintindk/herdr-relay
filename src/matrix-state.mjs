@@ -40,7 +40,7 @@ export class MatrixState {
       }])),
       rooms: dictionary(entries(stored.rooms).filter(([, room]) => Array.isArray(room?.agents))
         .map(([key, room]) => [key, { agents: [...new Set(room.agents.filter(id))] }])),
-      inboxQuestions: lru(stored.inboxQuestions, 200),
+      inboxQuestions: lru(stored.inboxQuestions, 400),
       pendingLeaves: Array.isArray(stored.pendingLeaves) ? [...new Map(stored.pendingLeaves.filter(validLeave)
         .map(entry => [leaveKey(entry), leaveEntry(entry)])).values()].slice(-pendingLeaveLimit) : [],
     };
@@ -84,6 +84,6 @@ export class MatrixState {
   }
 
   setInboxQuestion(eventId, questionId) {
-    if (id(eventId) && id(questionId)) { touch(this.data.inboxQuestions, eventId, questionId, 200); this.save(); }
+    if (id(eventId) && id(questionId)) { touch(this.data.inboxQuestions, eventId, questionId, 400); this.save(); }
   }
 }

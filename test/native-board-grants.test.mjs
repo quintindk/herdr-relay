@@ -32,7 +32,7 @@ test('approval credentials are restricted by transport, command, expiry and pare
     await assert.rejects(ui(method, path, body), { status: 403 });
   }
   for (const action of ['grant.create', 'grant.revoke', 'grant.request_decide']) {
-    for (const caller of [f.api, node]) await assert.rejects(caller('POST', '/v1/commands', { key: action, action, payload: {} }), { status: 403 });
+    await assert.rejects(node('POST', '/v1/commands', { key: action, action, payload: {} }), { status: 403 });
   }
   await assert.rejects(node('POST', '/v1/grants/ui-session', { terminalId: 'agent' }), { status: 403 });
   await assert.rejects(ui('POST', '/v1/commands', { key: 'task', action: 'task.create', payload: { id: 'bad', title: 'No' } }), { status: 403 });
@@ -103,14 +103,11 @@ test('lost repair acknowledgement retries the original key and never queues a se
   f.command(f.node, 'interactive.repair_checkpoint', { id: request.id, expectedRevision: request.revision,
     checkpoint: { protocol: 1, safe: true, phase: 'initial', unresolved: [] } });
   let lose = true;
-  const flaky = (...args) => f.api(...args);
-  flaky.withToken = token => {
-    const api = f.api.withToken(token);
-    return async (method, path, body) => {
-      const result = await api(method, path, body);
-      if (body?.action === 'grant.repair_request' && lose) { lose = false; throw Error('Lost repair acknowledgement'); }
-      return result;
-    };
+  const flaky = async (method, path, body) => {
+    assert.notEqual(path, '/v1/grants/ui-session');
+    const result = await f.api(method, path, body);
+    if (body?.action === 'grant.repair_request' && lose) { lose = false; throw Error('Lost repair acknowledgement'); }
+    return result;
   };
   const board = nativeBoard(flaky, { decisionJournal: f.journal }), preview = await board.prepareInteractiveRepair({ id: request.id });
   await assert.rejects(board.requestInteractiveRepair({ key: 'original-repair', id: 'repair', preview }), /Lost repair acknowledgement/);

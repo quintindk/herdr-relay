@@ -19,8 +19,9 @@ test('the plugin SDK is development-only and runtime RPC uses the matching publi
   for (const path of ['package.json', 'packages/opencode-relay/package.json']) {
     const pkg = json(path);
     assert.equal(pkg.dependencies['@opencode/plugin'], undefined, path);
-    assert.equal(pkg.devDependencies['@opencode/plugin'], '2.1.0', path);
-    assert.equal(pkg.dependencies['@opencode/schema'], pkg.dependencies['@opencode/client'], path);
+    assert.equal(pkg.devDependencies['@opencode/plugin'], '2.5.1', path);
+    assert.equal(pkg.dependencies['@opencode/schema'], '2.5.1', path);
+    assert.equal(pkg.dependencies['@opencode/client'], '2.5.1', path);
     assert.equal(pkg.overrides, undefined, 'Runtime dependency removal must not require forced transitive major versions');
   }
 });

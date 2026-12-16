@@ -22,31 +22,14 @@ herdr-relay doctor
 CLI and service versions are separate. Backend status on a node-only machine is
 not remote backend administration. Doctor checks this node's backend connection.
 
-Activate the exact **published** target version first. The examples below target
-stable version **0.4.1**. Its release assets and verification report must be
-published before installation or a live upgrade:
-
-```sh
-herdr-relay release install --version 0.4.1
-```
-
 Run the public CLI from the terminal, not an older plugin's package-pinned bridge.
-Activation audits/stages the package and updates the CLI/managed skills, not
-existing services or OpenCode plugin configuration. The 0.2.3 installer also
-relinks the local Herdr panel, installs its shortcut and reloads running Herdr
-sessions. Use `--no-herdr` to skip this or `--herdr-config TOML` for a custom
-configuration. The published 0.2.2 installer still needs the manual
-[Herdr panel setup](installation-and-onboarding.md#7-optional-herdr-panel).
-From a handover-capable 0.2.4 CLI, setup runs in the verified candidate process and
-reports `installer.version`. Already-published old clients cannot gain that code
-retroactively. Use the [candidate-first bootstrap](installation-and-onboarding.md#upgrading-a-pre-handover-cli)
-when starting from one of those clients and needing version-owned completion.
-The published 0.2.3 caller's known setup remains compatible with a one-pass current-release
-activation, but its output cannot provide the new executor receipt.
-If the 0.2.2 CLI has already activated 0.2.3 without panel setup, invoking that
-newly activated 0.2.3 installer again remains the legacy repair.
-Refresh skill context through the harness; do not restart OpenCode to reload
-skills or configuration.
+Activate the intended release first with `herdr-relay release install --version
+VERSION`, substituting the exact published version. Use `--no-herdr` to skip
+the panel or `--herdr-config TOML` for a custom configuration. CLI activation
+updates managed skills but does not switch services or update OpenCode's plugin
+paths. A first hop from a 1.1.0 CLI still follows that caller's staging rules,
+including its local audit. For pre-handover callers, see the
+[candidate-first bootstrap](installation-and-onboarding.md#upgrading-a-pre-handover-cli).
 
 ## 2. Plan, then apply with the same key
 
@@ -65,28 +48,28 @@ already truncated externally and `sqlite_sequence` is ahead of the event tail,
 On a host running both backend and node:
 
 ```sh
-herdr-relay upgrade --services both --version 0.4.1 --key stable-041-backend-host
-herdr-relay upgrade --services both --version 0.4.1 --key stable-041-backend-host --apply
+herdr-relay upgrade --services both --version VERSION --key backend-host-upgrade
+herdr-relay upgrade --services both --version VERSION --key backend-host-upgrade --apply
 ```
 
 On a node-only host:
 
 ```sh
-herdr-relay upgrade --services node --version 0.4.1 --key stable-041-node-host
-herdr-relay upgrade --services node --version 0.4.1 --key stable-041-node-host --apply
+herdr-relay upgrade --services node --version VERSION --key node-upgrade
+herdr-relay upgrade --services node --version VERSION --key node-upgrade --apply
 ```
 
 Backend-only maintenance uses `--services backend`. The role-specific `node upgrade`
-and `backend upgrade` commands are also supported. Use exact versions, not `latest`.
-Planning may download/install/audit a private cached release but does not switch
-live services or configuration.
+and `backend upgrade` commands are also supported. Replace `VERSION` with the
+exact published version, not `latest`. Planning may download and stage the release
+in a private directory but does not switch live services or configuration.
 
 Maintenance uses `maintenancePolicy: compatible_code_switch`. Active native turns,
 conflicts, pending publications and backend executions remain recorded work state.
 They do not block schema-compatible maintenance or require cancellation. Candidate
 and database schemas must match.
 
-RC4 through 0.4.1 retain protocol `relay/0.2`, backend schema 2 and node schema 1.
+The current release retains protocol `relay/0.2`, backend schema 2 and node schema 1.
 Removing retired source code does not migrate or rewrite imported task provenance.
 From 0.4.0, the backend creates the `schedule_revisions` lookup table without
 scanning `changes` at startup. It backfills exact legacy revisions as needed.
@@ -138,29 +121,26 @@ the backend, TUI and owning node before using them. Once those records exist,
 switching either service to older code without that protocol is refused. This
 retains history rather than deleting it to permit a downgrade.
 
-## 3. Deferred plugin reload
+## 3. OpenCode plugin update
 
-Pending UI decisions, or unavailable decision inspection, defer only the plugin
-reload during a compatible upgrade. A service operation can be committed while
-`pluginReloadDeferred` is set. Resolve the original form/permission normally, then:
+OpenCode 2.5.1 is the release-certified host. A node upgrade updates the Relay
+plugin paths in `opencode.json` (or `opencode.jsonc`) and `cli.json` in the same
+`--apply` operation. It does not wait for an old binding or for OpenCode forms to
+close. You do not need a separate `upgrade resume` for the plugin. OpenCode picks
+up the configuration change without a restart. Owned OpenCode processes retain
+their original launch request.
 
-```sh
-herdr-relay upgrade resume OPERATION_ID --apply
-```
-
-This finishes the saved reload without restarting services. Do not rerun with a
-new key, answer decisions automatically or restart OpenCode. A clean preview is
-not a reservation: a later decision may defer reload during apply.
-
-Owned workers retain their process and immutable launch request. Their plugin-only
-change waits for idle and no pending decisions. A deferred update is not a fully
-applied UI update. Later manual configuration/CLI changes fence stale operations.
+If `upgrade status OPERATION_ID` shows `pluginReloadDeferred` on an older
+operation, run `upgrade resume OPERATION_ID --apply` to finish its saved
+configuration update without restarting services. Relay refuses to overwrite
+later edits or apply an update for a CLI target that is no longer active.
 
 ## Maintenance safety
 
 The updater acquires an OS-backed lock, validates managed units and identity/schema
-pins, stages the verified release and requires a fresh zero-finding production
-audit. Unavailable audit/registry access is not a successful audit.
+pins, and stages the verified release. It checks the artifact's SHA-256 digest and
+validates the installed package against its receipt on reuse. Local staging does
+not run `npm audit`. Release CI audits production dependencies before publication.
 
 It records intended changes and original bytes, sets maintenance guards, stops
 selected nodes before selected backends and repeats identity checks.
@@ -200,14 +180,14 @@ Snapshot/copy/checksum stages include completed and total bytes, throttled to av
 per-page logging. `upgrade status OPERATION_ID` exposes the latest saved `progress`
 once an apply operation exists. Stdout remains the final JSON result.
 
-These changes require the **0.2.10 upgrader process**. Installing or building newer
-code does not modify an already-running 0.2.9 upgrade or bypass its maintenance lock.
+Installing a new CLI does not change an upgrade already in progress or bypass
+its maintenance lock.
 
 Compatible switching preserves live owned native processes. Before stopping an old
 supervisor it applies the process-only systemd stop policy, rather than killing
 workers with the supervisor cgroup. The same execution, process and invocation
-identities continue without prompt replay. Dead runtimes with unresolved history
-remain unavailable instead of being silently relaunched.
+identities continue without prompt replay. If an owned runtime has already
+stopped, the node can restart it and recover the same saved session.
 
 Only selected service entrypoints and plugin package paths change. Ports, runtime
 executables, state paths, unrelated preferences, comments and credentials remain

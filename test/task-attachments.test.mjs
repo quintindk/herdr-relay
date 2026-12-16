@@ -21,6 +21,7 @@ import { TaskBoardInkApp } from '../src/task-board-ink.mjs';
 import { attachTaskFile, downloadTaskAttachment } from '../src/task-attachments-cli.mjs';
 import { call, callDownloadStream } from '../src/client.mjs';
 import { runRelayCli } from '../packages/opencode-relay/cli-bridge.mjs';
+import relayPlugin from '../packages/opencode-relay/server.mjs';
 import { FilesystemBlobStore, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TASK, MemoryBlobStore } from '../src/task-attachments.mjs';
 import { identityFingerprint, serviceIdentity } from '../src/upgrade-safety.mjs';
 import { digest } from '../src/protocol.mjs';
@@ -609,19 +610,16 @@ test('authority separates human operators, approval sessions, idle nodes and acc
   assert.deepEqual(Buffer.from(await read.arrayBuffer()), bytes);
 });
 
-test('accepted headless, deleted or missing agents, monitors and local occurrences grant no attachment writes', async t => {
+test('deleted or missing agents, foreign ownership, monitors and local occurrences grant no attachment writes', async t => {
   const f = await fixture(t), bytes = Buffer.from('authorized upload required'), p = attachment('one', bytes);
   await f.create('one');
   await ok(f.upload(bytes));
   const { nodeToken: node } = await ok(f.post('/v1/node-bootstrap', { key: 'node', id: 'node', name: 'Node', mode: 'localUser' }));
-  const legacy = await ok(f.command('register-headless', 'agent.register', { id: 'legacy-headless', nodeId: 'node', name: 'Legacy', mode: 'headless' }, node));
-  assert.equal(legacy.headlessSetupId, undefined);
   const interactive = await ok(f.command('register-interactive', 'agent.register', { id: 'interactive', nodeId: 'node', name: 'Interactive', mode: 'interactive' }, node));
-  f.store.save('agent', { ...legacy, id: 'managed', headlessSetupId: 'setup' });
-  f.store.save('agent', { ...interactive, id: 'managed-marker', headlessSetupId: 'setup' });
+  f.store.save('agent', { ...interactive, id: 'foreign-owner', ownerId: 'another-owner', mode: 'headless' });
   f.store.save('agent', { ...interactive, id: 'deleted', deletedAt: new Date().toISOString() });
   for (const [label, targetAgentId, extra] of [
-    ['legacy headless', legacy.id], ['managed worker', 'managed'], ['managed marker on interactive row', 'managed-marker'],
+    ['foreign owner', 'foreign-owner'],
     ['deleted agent', 'deleted'], ['missing agent', 'missing'],
     ['standing monitor', interactive.id, { monitor: {} }], ['local occurrence', interactive.id, { localOccurrence: true }],
   ]) {
@@ -925,8 +923,6 @@ test('the CLI bridge streams through exact execution scope and fences read-only,
   const { dev, ino } = statSync(workspace);
   const worker = { agentId: 'agent', sessionId: 'ses_agent', bindingId: 'binding', bindingRevision: 1, token: 'fixture-worker',
     socketPath: join(state, 'node.sock'), directory: workspace, directoryIdentity: { dev, ino } };
-  const headless = { ...worker, token: 'fixture-headless', headlessSetupId: 'headless' };
-  const legacyHeadless = { ...worker, token: 'fixture-legacy-headless', mode: 'headless' };
   await ok(f.command('enrol', 'agent.enrol', { id: worker.agentId, nodeId: 'node', name: 'Agent', directory: workspace }));
   await ok(f.command('bind', 'agent.attach', { id: worker.agentId, expectedBindingRevision: 0, conversationId: worker.sessionId, directory: workspace, bindingId: worker.bindingId }));
   const assignment = await ok(f.command('request', 'execution.request', { id: 'exec', taskId: task.id, taskRevision: task.revision, targetAgentId: worker.agentId, instructions: 'Bounded attachment check' }));
@@ -937,7 +933,7 @@ test('the CLI bridge streams through exact execution scope and fences read-only,
   journal.save(work);
   journal.db.prepare('INSERT INTO settings VALUES (?,?)').run('receiver:agent', JSON.stringify({ state: 'active', bindingId: worker.bindingId, generation: 1 }));
   let maintenance = false, resolvedBinding;
-  const service = await startNodeService({ journal, socketPath: worker.socketPath, workers: [worker, headless, legacyHeadless], api,
+  const service = await startNodeService({ journal, socketPath: worker.socketPath, workers: [worker], api,
     resolveBinding: async () => resolvedBinding, maintenance: () => maintenance });
   t.after(async () => { await service.close(); journal.close(); });
   const context = join(state, 'worker.json'); writeFileSync(context, JSON.stringify(worker), { mode: 0o600 });
@@ -1122,15 +1118,12 @@ test('the CLI bridge streams through exact execution scope and fences read-only,
   await assert.rejects(scoped('POST', '/v1/commands', { key: 'raw-detach', action: 'task.detach', payload: detach(brief) }), { code: 'execution_cli_scope', status: 403 });
   await assert.rejects(up(nativeWorkerApi(worker, { ...scope, inputRevision: 'stale' })), { code: 'stale_input_revision', status: 403 });
   await assert.rejects(nativeWorkerApi(worker, { ...scope, inputRevision: 'stale' }).downloadAttachment(task.id, brief.id), { code: 'stale_input_revision', status: 403 });
-  await assert.rejects(up(nativeWorkerApi(headless, scope)), { code: 'execution_source_required', status: 403 });
-  await assert.rejects(nativeWorkerApi(headless, scope).downloadAttachment(task.id, brief.id), { code: 'execution_source_required', status: 403 });
-  await t.test('headless mode without a setup ID and explicitly non-interactive bindings cannot use execution CLI scope', async () => {
+  await t.test('an interactive credential requires an interactive execution binding', async () => {
     const deny = async client => {
       await assert.rejects(up(client), { code: 'execution_source_required', status: 403 });
       await assert.rejects(client.downloadAttachment(task.id, brief.id), { code: 'execution_source_required', status: 403 });
       await assert.rejects(client('GET', '/v1/info'), { code: 'execution_source_required', status: 403 });
     };
-    await deny(nativeWorkerApi(legacyHeadless, scope));
     resolvedBinding = { interactive: false };
     try { await deny(scoped); }
     finally { resolvedBinding = undefined; }
@@ -1170,6 +1163,51 @@ test('the CLI bridge streams through exact execution scope and fences read-only,
   await assert.rejects(up(read), { code: 'agent_cli_read_only', status: 403 });
   await assert.rejects(read.downloadAttachment(task.id, brief.id), { code: 'agent_cli_read_only', status: 403 });
   await assert.rejects(call({ ...worker, token: 'bad-token' }, 'POST', '/agent/native-api', {}), { code: 'unauthorised', status: 401 });
+});
+
+test('headless relay_cli reads tasks and edits, comments on and attaches to an assigned task', async t => {
+  const f = await fixture(t), task = await f.create('assigned-headless'), foreign = await f.create('unassigned');
+  const { nodeToken } = await ok(f.post('/v1/node-bootstrap', { key: 'node', id: 'node', name: 'Node', mode: 'localUser' }));
+  const api = nativeBackendClient({ url: f.origin, token: nodeToken });
+  const directory = join(f.root, 'workspace'), state = join(f.root, 'headless-state');
+  mkdirSync(directory, { mode: 0o700 }); mkdirSync(state, { mode: 0o700 });
+  const { dev, ino } = statSync(directory);
+  const worker = { agentId: 'headless', headlessSetupId: 'setup', mode: 'headless', sessionId: 'ses_headless', token: 'fixture-headless',
+    socketPath: join(state, 'node.sock'), directory, directoryIdentity: { dev, ino } };
+  const agent = await ok(f.command('headless', 'agent.register', { id: worker.agentId, mode: 'headless', name: 'Worker', nodeId: 'node', directory }, nodeToken));
+  f.store.save('agent', { ...agent, headlessSetupId: worker.headlessSetupId, conversationId: worker.sessionId });
+  const execution = f.store.save('execution', { id: 'headless-assignment', taskId: task.id, targetAgentId: agent.id, targetNodeId: 'node',
+    targetConversationId: worker.sessionId, revision: 1, runId: 'headless-run', state: 'accepted', bindingId: 'headless-binding' });
+  const work = { id: execution.id, state: 'observing', execution, bindingId: execution.bindingId, nativeConversationId: worker.sessionId,
+    invocation: { messageId: 'headless-prompt' } };
+  const journal = new NodeJournal(':memory:', { nodeId: 'node', instanceId: f.store.instance });
+  const service = await startNodeService({ journal, socketPath: worker.socketPath, workers: [worker], api,
+    resolveBinding: async () => ({ id: work.bindingId, headlessSetupId: worker.headlessSetupId, interactive: false }) });
+  t.after(async () => { await service.close(); journal.close(); });
+  const file = join(state, 'headless.json'); writeFileSync(file, JSON.stringify(worker), { mode: 0o600 });
+  const tools = [], messages = [{ type: 'user', id: work.invocation.messageId, text: 'Complete task.', metadata: { herdrRelayInvocation: work.invocation.messageId } },
+    { type: 'assistant', id: 'headless-tool' }];
+  const close = await relayPlugin.setup({ options: { workerContextFile: file }, location: { directory },
+    session: { get: async () => ({ metadata: { relayHeadlessSetup: worker.headlessSetupId }, location: { directory } }), context: async () => messages },
+    permission: { assert: async () => {} }, tool: { transform: async fn => { fn({ add: tool => tools.push(tool) }); return { dispose() {} }; } },
+    rpc: { register: async () => ({ dispose() {} }) } });
+  t.after(close);
+  const invoke = async (args, payload) => JSON.parse((await tools.find(tool => tool.name === 'relay_cli').execute({ args: ['native', 'task', ...args], payload },
+    { sessionID: worker.sessionId, messageID: 'headless-tool', id: 'tool' })).content);
+  const cli = async (...input) => { const result = await invoke(...input); assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.operatorContextUsed, false); return JSON.parse(result.stdout); };
+  assert.ok((await cli(['list'])).items.some(item => item.id === task.id), 'read without an active run');
+  journal.save(work);
+  const updated = await cli(['edit', '--key', 'edit', '--file', '{payload}'], { id: task.id, expectedRevision: task.revision, changes: { priority: 'high' } });
+  assert.equal(updated.priority, 'high');
+  const comment = await cli(['comment', '--key', 'comment', '--file', '{payload}'], { id: 'headless-comment', taskId: task.id, body: 'Headless notes' });
+  assert.equal(comment.author.agentId, worker.agentId);
+  const bytes = Buffer.from('headless deliverable'); writeFileSync(join(directory, 'result.bin'), bytes);
+  const attachment = await cli(['attach', task.id, '--key', 'attach', '--file', 'result.bin']);
+  assert.equal(attachment.sha256, sha(bytes));
+  assert.deepEqual(readFileSync(f.blobPath(attachment.sha256)), bytes);
+  assert.equal(JSON.parse((await invoke(['attach', foreign.id, '--key', 'foreign', '--file', 'result.bin'])).stderr).code, 'execution_cli_scope');
+  await assert.rejects(invoke(['list', '--context', join(state, 'operator.json')]), { code: 'cli_context_mismatch' });
 });
 
 test('native board loads attachment metadata only from capable backends and renders a sanitised attachment tab', async t => {

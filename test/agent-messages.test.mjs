@@ -7,7 +7,7 @@ import { NodeJournal } from '../src/node-journal.mjs';
 import { tickAgentNotices } from '../src/node-notices.mjs';
 import { queryMessages, messageParticipant } from '../src/agent-messages.mjs';
 import { startNodeService } from '../src/node-service.mjs';
-import { headlessSessionPermissions } from '../src/headless-permissions.mjs';
+import { headlessSessionPermissions, withHeadlessWorkerTools } from '../src/headless-permissions.mjs';
 import { call } from '../src/client.mjs';
 import plugin from '../packages/opencode-relay/server.mjs';
 import { startBackend } from '../src/backend-service.mjs';
@@ -105,6 +105,23 @@ test('body text cannot authorise replies to historical or none-policy messages o
     recipientAgentId: 'source', replyToMessageId: original.id, body: 'Not authorised' };
   assert.throws(() => f.cmd(f.nodes.target, 'forbidden-reply', 'message.send', reply), { code: 'message_reply_not_authorised' });
   assert.equal(f.store.all('message').length, 1);
+});
+
+test('open threads accept multiple replies from the current receiver, including after a binding change', t => {
+  const f = fixture(t), original = f.send('open', { replyPolicy: 'open' });
+  f.cmd(f.nodes.target, 'admit-open', 'message.admit', { id: original.id, expectedRevision: original.revision,
+    bindingId: 'binding-target', conversationId: 'ses_target', bindingRevision: 1, nativeMessageId: 'msg-open' });
+  const target = f.cmd(f.owner, 'replace-target', 'agent.attach', { id: 'target', expectedBindingRevision: 1,
+    bindingId: 'binding-new', conversationId: 'ses_new', directory: '/target' });
+  const reply = { id: 'reply-1', senderAgentId: 'target', sourceConversationId: target.conversationId, sourceBindingRevision: target.bindingRevision,
+    recipientAgentId: 'source', replyToMessageId: original.id, replyPolicy: 'open', body: 'First update' };
+  assert.throws(() => f.cmd(f.nodes.target, 'stale-reply', 'message.send', { ...reply, sourceBindingRevision: 1 }), { code: 'stale_binding' });
+  const first = f.cmd(f.nodes.target, 'open-reply-1', 'message.send', reply);
+  assert.deepEqual(f.cmd(f.nodes.target, 'open-reply-1', 'message.send', reply), first);
+  const second = f.cmd(f.nodes.target, 'open-reply-2', 'message.send', { ...reply, id: 'reply-2', body: 'Second update' });
+  assert.equal(first.threadId, original.id);
+  assert.equal(second.threadId, original.id);
+  assert.equal(first.replyPolicy, 'open');
 });
 
 test('rolling node-only upgrades omit reply fields for old backends and refuse explicit replies before queueing', async t => {
@@ -493,7 +510,7 @@ test('lost final receipt reconciles without another native send, and failed mode
   assert.equal(f.sends.length, 1);
   const message = f.store.get('message', 'message-one');
   assert.equal(message.state, 'delivered'); assert.match(message.delivery.evidence, /failed/);
-  assert.match(message.delivery.evidence, /not approval/);
+  assert.match(message.delivery.evidence, /finished: failed/);
 });
 
 test('receiving-chat replacement between local intent and backend admission blocks the message without sending', async t => {
@@ -625,9 +642,14 @@ test('headless workers are allowed delegation, peer messaging, and agent discove
   const f = fixture(t);
   const perms = headlessSessionPermissions({ directory: '/work', contract: 'SKILL.md', permissions: { mcp: false, shell: false } });
   const allowed = new Set(perms.filter(p => p.effect === 'allow').map(p => p.action));
-  for (const tool of ['relay_delegate', 'relay_children', 'relay_message_send', 'relay_messages', 'relay_message_inspect', 'relay_agents', 'relay_owner_message']) {
+  for (const tool of ['relay_delegate', 'relay_children', 'relay_wait_children', 'relay_delay', 'relay_message_send', 'relay_messages',
+    'relay_message_inspect', 'relay_agents', 'relay_owner_message', 'relay_interactive_spawn', 'relay_cli']) {
     assert.ok(allowed.has(tool), `headless permissions should allow ${tool}`);
   }
+  const upgraded = withHeadlessWorkerTools([{ action: '*', resource: '*', effect: 'deny' }]);
+  assert.ok(upgraded.some(rule => rule.action === 'relay_cli' && rule.effect === 'allow'));
+  assert.ok(!upgraded.some(rule => rule.effect === 'allow' && ['shell', 'relay_mcp_call'].includes(rule.action)));
+  assert.deepEqual(withHeadlessWorkerTools(upgraded), upgraded);
   f.store.command(f.nodes.source, { key: 'reg-headless', action: 'agent.register', payload: { id: 'headless-worker', nodeId: 'source', name: 'CronWorker', mode: 'headless', directory: '/work' } });
   const hw = f.store.get('agent', 'headless-worker');
   f.store.save('agent', { ...hw, conversationId: 'ses_headless', headlessSetupId: 'setup-1' });
@@ -643,4 +665,32 @@ test('headless workers are allowed delegation, peer messaging, and agent discove
   } });
   assert.equal(ownerMsg.state, 'unread');
   assert.equal(ownerMsg.sender.agentId, 'headless-worker');
+});
+
+test('a headless chat receives a peer notice and can send its one attributed reply without standing enrolment', async t => {
+  const f = fixture(t);
+  f.store.save('agent', { ...f.agents.target, mode: 'headless', headlessSetupId: 'target-setup', standingGrant: undefined,
+    bindingId: undefined, bindingRevision: undefined });
+  f.journal.db.prepare("DELETE FROM settings WHERE key='receiver:target'").run();
+  const worker = { agentId: 'target', sessionId: 'ses_target', headlessSetupId: 'target-setup', token: 'fixture-worker', socketPath: join(f.root, 'node.sock') };
+  const service = await startNodeService({ journal: f.journal, socketPath: worker.socketPath, workers: [worker], api: f.api,
+    getBackendFeatures: () => ({ agentMessageReplies: true }) });
+  t.after(() => service.close());
+  const original = f.send('headless-inbox', { replyPolicy: 'once' });
+  f.consume();
+  const replyInput = { recipientAgentId: 'source', replyToMessageId: original.id, body: 'Headless response' };
+  const reply = (key = 'reply-once') => call(worker, 'POST', '/agent/message-send', { key, ...replyInput });
+  let sent;
+  await tickAgentNotices(f.journal, f.api, async () => ({ id: 'binding-target', agentId: 'target', headlessSetupId: 'target-setup',
+    identity: { sessionId: 'ses_target' }, native: { snapshot: async () => ({ idle: true, inbox: [], messages: [] }), send: async invocation => {
+      assert.match(invocation.prompt, /Reply once/);
+      sent = (await reply()).receipt;
+    } }, observe: () => ({ state: 'finished', outcome: 'succeeded' }) }));
+  assert.equal(f.store.get('message', original.id).state, 'delivered');
+  assert.equal(f.store.get('message', original.id).delivery.bindingRevision, 1);
+  assert.equal(f.store.get('message', original.id).replyMessageId, sent.id);
+  assert.equal(sent.sender.conversationId, 'ses_target');
+  assert.equal(sent.replyPolicy, 'none');
+  assert.deepEqual((await reply()).receipt, sent);
+  await assert.rejects(reply('second-reply'), { code: 'message_reply_not_authorised' });
 });

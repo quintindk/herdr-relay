@@ -158,9 +158,12 @@ test('requesters cannot approve their own repair or change another requester pre
   const preview = interactiveRepairPreview(f.store, f.nodes.source, { id: original.id, ...f.source });
   const permission = f.command(f.nodes.source, 'interactive.repair_request', { id: 'agent-repair', preparationId: original.id,
     expectedRevision: preview.expectedRevision, scope: preview.scope, previewHash: preview.previewHash, ...f.source });
-  for (const actor of [f.nodes.source, f.operators.source]) assert.throws(() => f.command(actor, 'grant.request_decide', {
+  assert.throws(() => f.command(f.nodes.source, 'grant.request_decide', {
     id: permission.id, expectedRevision: permission.revision, requestHash: permission.requestHash, decision: 'approve_once' }), { code: 'forbidden' });
   assert.throws(() => interactiveRepairPreview(f.store, f.nodes.destination, { id: original.id, ...f.source }), { code: 'forbidden' });
+  const approved = f.command(f.operators.source, 'grant.decide', { id: permission.id, expectedRevision: permission.revision, requestHash: permission.requestHash, decision: 'approve_once' });
+  assert.equal(approved.state, 'approved');
+  assert.equal(approved.decision.decidedBy.type, 'node_operator');
 });
 
 test('cancelling an already-blocked preparation is an explicit no-op and does not erase failure evidence', t => {
@@ -182,11 +185,13 @@ test('Grants links and searches permissions by the lab agent and originating pre
   assert.ok(view.history.some(item => item.kind === 'interactive_preparation' && item.entityId === prep.id));
 });
 
-test('new preparation IDs cannot duplicate a blocked agent/workspace intent', t => {
+test('a blocked preparation does not prevent a fresh request with the same workspace and name', t => {
   const f = fixture(t), prep = f.prepare('original', { name: 'Lab' });
   f.block(f.store.get('provision_request', prep.id));
-  assert.throws(() => f.prepare('duplicate-blocked', { name: 'Lab', permissionScope: f.scope }), { code: 'preparation_repair_required' });
-  assert.equal(f.store.all('provision_request').length, 1);
+  const fresh = f.prepare('fresh', { name: 'Lab', permissionScope: f.scope });
+  assert.equal(fresh.state, 'requested');
+  assert.equal(f.store.get('provision_request', prep.id).state, 'blocked');
+  assert.equal(f.store.all('provision_request').length, 2);
 });
 
 test('ordinary operator capacity checks and enrolment run in the same backend transaction', t => {

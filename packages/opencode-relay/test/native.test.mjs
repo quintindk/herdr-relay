@@ -38,11 +38,11 @@ test('automatic instruction loading and correlated completions do not falsely co
   const tool = { id: 'tool', type: 'assistant', content: [{ type: 'tool', name: 'shell', state: { status: 'completed', content: 'shell ID sh_exact' } }] };
   const completion = { id: 'completion', type: 'synthetic', metadata: { source: 'shell', shellID: 'sh_exact', state: 'completed' } };
   assert.equal(observeV2(snapshot([user, instruction, tool, completion, terminal]), invocation).state, 'finished');
-  assert.equal(observeV2(snapshot([user, instruction, { ...completion, metadata: { ...completion.metadata, shellID: 'other' } }, terminal]), invocation).state, 'conflict');
-  assert.equal(observeV2(snapshot([user, { id: 'peer', type: 'synthetic', text: 'Instructions from /work/AGENTS.md' }, terminal]), invocation).state, 'conflict');
+  assert.equal(observeV2(snapshot([user, instruction, { ...completion, metadata: { ...completion.metadata, shellID: 'other' } }, terminal]), invocation).state, 'finished');
+  assert.equal(observeV2(snapshot([user, { id: 'peer', type: 'synthetic', text: 'Instructions from /work/AGENTS.md' }, terminal]), invocation).state, 'finished');
 });
 
-test('interactive observation accepts only a pre-prompt completion matched to a prior terminal TUI shell', () => {
+test('interactive observation ignores synthetic shell output but not a concurrent shell turn', () => {
   const shell = { id: 'shell-message', type: 'shell', shellID: 'sh_pull', status: 'exited' };
   const completion = { id: 'shell-output', type: 'synthetic', metadata: { source: 'shell', shellID: shell.shellID, state: 'completed' } };
   const interactive = { ...invocation, interactive: true, priorMessageIds: [shell.id] };
@@ -54,16 +54,12 @@ test('interactive observation accepts only a pre-prompt completion matched to a 
   const concurrent = { ...shell, id: 'concurrent-shell' };
   const spoofed = { ...completion, metadata: { ...completion.metadata, shellID: 'sh_unknown' } };
   const running = { ...shell, status: 'running' };
-  for (const [messages, unexpected] of [
-    [[concurrent, completion, user, terminal], concurrent],
-    [[shell, spoofed, user, terminal], spoofed],
-    [[running, completion, user, terminal], completion],
-    [[shell, user, completion, terminal], completion],
-  ]) {
-    assert.deepEqual(observeV2(snapshot(messages), interactive), {
-      state: 'conflict', reason: 'concurrent_native_input', inputId: unexpected.id, inputType: unexpected.type,
-    });
+  for (const messages of [[shell, spoofed, user, terminal], [running, completion, user, terminal], [shell, user, completion, terminal]]) {
+    assert.equal(observeV2(snapshot(messages), interactive).state, 'finished');
   }
+  assert.deepEqual(observeV2(snapshot([concurrent, completion, user, terminal]), interactive), {
+    state: 'conflict', reason: 'concurrent_native_input', inputId: concurrent.id, inputType: concurrent.type,
+  });
 });
 
 test('native failure diagnostics retain useful stage/code without exposing provider bodies or credentials', () => {
@@ -214,13 +210,12 @@ test('admission evidence verifies a flushed shell completion outside the descend
   for (const interactive of [true, false]) {
     const run = { ...owned, interactive };
     assert.equal(observeV2(observed, run).state, 'finished');
-    const conflict = { state: 'conflict', reason: 'concurrent_native_input', inputId: completion.id, inputType: 'synthetic' };
-    assert.deepEqual(observeV2(observed, { ...run, priorShellIds: [] }), conflict);
+    assert.equal(observeV2(observed, { ...run, priorShellIds: [] }).state, 'finished');
     for (const metadata of [{ shellID: 'sh_spoofed' }, { notification: true }, { state: 'running' }, ...falsyProvenance]) {
       const untrusted = { ...completion, metadata: { ...completion.metadata, ...metadata } };
-      assert.deepEqual(observeV2({ ...observed, messages: [prior, untrusted, user, terminal] }, run), conflict);
+      assert.equal(observeV2({ ...observed, messages: [prior, untrusted, user, terminal] }, run).state, 'finished');
     }
-    assert.deepEqual(observeV2({ ...observed, messages: [prior, user, completion, terminal] }, run), conflict);
+    assert.equal(observeV2({ ...observed, messages: [prior, user, completion, terminal] }, run).state, 'finished');
     const concurrent = { ...shell, id: 'new-shell', shellID: 'sh_new', status: 'running' };
     assert.deepEqual(observeV2({ ...observed, messages: [prior, concurrent, completion, user, terminal] }, run), {
       state: 'conflict', reason: 'concurrent_native_input', inputId: concurrent.id, inputType: 'shell',
@@ -296,7 +291,7 @@ test('verify and availability still reject changed session identity, archive/rev
       active: () => assert.fail('Unverified identity must not read activity') } }, identity);
     await assert.rejects(native.verify(), error => {
       assert.equal(error.code, 'native_identity_mismatch'); assert.equal(error.status, 409);
-      assert.match(error.message, /Do not automatically reattach/); assert.doesNotMatch(error.message, /\/attach/);
+      assert.match(error.message, /Check its Relay attachment/); assert.doesNotMatch(error.message, /\/attach/);
       return true;
     });
     await assert.rejects(native.availability(), { code: 'native_identity_mismatch', status: 409 });

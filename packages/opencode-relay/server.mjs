@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { HeadlessAccess, checkHeadlessAccess, inspectHeadlessConnections, nativeMcpTools } from './headless-access.mjs';
 import { registerMcpTools } from './headless-mcp.mjs';
 import { headlessToolScope, syncHeadlessPermissions } from './headless-scope.mjs';
+import { headlessNoticeTools } from '../../src/headless-permissions.mjs';
 import { portableHeadlessHistory } from './headless-history.mjs';
 import { registerHeadlessPermissionTools } from './headless-shell.mjs';
 import { waitHeadlessSetup } from '../../src/headless-setup-wait.mjs';
@@ -14,10 +15,11 @@ import { registerCliBridge, interactiveCliSource } from './cli-bridge.mjs';
 import { registerHeadlessGrantTools } from './headless-grant-tools.mjs';
 import { headlessTaskOperationVariants } from '../../src/headless-task-schema.mjs';
 import { runResultNotificationsSchema } from '../../src/run-result-notifications.mjs';
-import { assertNotRunResultNotice } from './run-result-notice.mjs';
 import { interactiveScopeSchema } from '../../src/interactive-scope-schema.mjs';
 import { initTelemetry, normaliseNodeRoute, SPAN_KIND, telemetryEnabled, withSpan } from '../../src/telemetry.mjs';
 import { withPluginOperation } from './operation-telemetry.mjs';
+
+const keyed = input => ({ ...input, key: input.key ?? randomUUID() });
 
 const rpcSpan = (service, method) => ({ kind: SPAN_KIND.SERVER, attributes: { 'rpc.service': service, 'rpc.method': method } });
 const runtimeRpc = (name, method, handler) => {
@@ -76,7 +78,7 @@ const plugin = {
           const result = action === 'read' ? current : await call(connection, 'POST', `/work/${action}`, {
             executionId: current.execution.id, runId: current.execution.runId,
             ...(current.inputRevision ? { inputRevision: current.inputRevision } : {}),
-            ...(input.key ? { key: input.key } : {}), ...(payload ? { payload } : {}),
+            ...(input.key !== undefined ? { key: input.key } : {}), ...(payload ? { payload } : {}),
           });
           return { content: JSON.stringify(result) };
         });
@@ -89,17 +91,20 @@ const plugin = {
         editor.add({ name: 'relay_work_ask', description: 'Ask an asynchronous question and end this turn.',
           options: { codemode: false }, input: { type: 'object', properties: {
             key: { type: 'string', minLength: 1 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, humanRequired: { type: 'boolean' },
-          }, required: ['key', 'prompt'], additionalProperties: false }, execute: (input, context) => worker(context, 'ask', input) });
+          }, required: ['prompt'], additionalProperties: false }, execute: (input, context) => worker(context, 'ask', keyed(input)) });
         editor.add({ name: 'relay_work_submit', description: 'Submit the execution candidate and summary, then end this turn.',
           options: { codemode: false }, input: { type: 'object', properties: {
             key: { type: 'string', minLength: 1 }, candidate: { type: 'string', minLength: 1, maxLength: 512 }, summary: { type: 'string', minLength: 1, maxLength: 16000 },
-           }, required: ['key', 'candidate', 'summary'], additionalProperties: false }, execute: (input, context) => worker(context, 'submit', input) });
+           }, required: ['candidate', 'summary'], additionalProperties: false }, execute: (input, context) => worker(context, 'submit', keyed(input)) });
         const sourceSchema = { type: 'object', properties: { namespace: { type: 'string', minLength: 1, maxLength: 128 }, externalId: { type: 'string', minLength: 1, maxLength: 512 }, url: { type: 'string', maxLength: 4096 } }, required: ['namespace', 'externalId'], additionalProperties: false };
         editor.add({ name: 'relay_headless_scope', description: 'Inspect active headless permissions, task actions, source namespaces, and artifact paths.', options: { codemode: false },
           input: { type: 'object', properties: {}, additionalProperties: false }, execute: (input, context) => worker(context, 'headless-scope', { payload: input }) });
         editor.add({ name: 'relay_headless_task', description: 'Create, update, comment on, or attach references to a task under the headless grant.', options: { codemode: false },
-          input: { type: 'object', properties: { key: { type: 'string', minLength: 1, maxLength: 128 }, operation: { enum: ['task.create', 'task.update', 'comment.create', 'reference.attach'] }, source: sourceSchema, payload: { type: 'object' } }, oneOf: headlessTaskOperationVariants, required: ['key', 'operation', 'source', 'payload'], additionalProperties: false },
-          execute: (input, context) => worker(context, 'headless-task', { key: input.key, payload: input }) });
+          input: { type: 'object', properties: { key: { type: 'string', minLength: 1, maxLength: 128 }, operation: { enum: ['task.create', 'task.update', 'comment.create', 'reference.attach'] }, source: sourceSchema, payload: { type: 'object' } }, oneOf: headlessTaskOperationVariants, required: ['operation', 'source', 'payload'], additionalProperties: false },
+          execute: (input, context) => {
+            const payload = keyed(input);
+            return worker(context, 'headless-task', { key: payload.key, payload });
+          } });
         editor.add({ name: 'relay_headless_reference_lookup', description: 'Look up native task source identities and imported aliases.', options: { codemode: false },
           input: { type: 'object', properties: { reference: sourceSchema, aliases: { type: 'array', maxItems: 16, items: sourceSchema } }, required: ['reference'], additionalProperties: false },
           execute: (input, context) => worker(context, 'headless-reference', { payload: input }) });
@@ -110,7 +115,7 @@ const plugin = {
             status: { enum: ['pending', 'uncertain', 'blocked', 'failed', 'applied', 'no_change', 'complete', 'partial'] }, data: { type: 'object', additionalProperties: true }, details: { type: 'object', additionalProperties: true },
             summary: { type: 'string', maxLength: 4000 }, observationIds: { type: 'array', maxItems: 1000, items: { type: 'string' } },
             receiptIds: { type: 'array', maxItems: 10000, items: { type: 'string' } }, legacyRefs: { type: 'array', maxItems: 32, items: { type: 'object', additionalProperties: true } },
-          }, required: ['operation'], additionalProperties: false }, execute: (input, context) => worker(context, 'headless-artifacts', { payload: input }) });
+          }, required: ['operation'], additionalProperties: false }, execute: (input, context) => worker(context, 'headless-artifacts', { payload: ['inventory', 'read', 'state'].includes(input.operation) ? input : keyed(input) }) });
         editor.add({ name: 'relay_headless_capabilities', description: 'Run readiness canaries for approved headless task actions and artifact paths.', options: { codemode: false },
           input: { type: 'object', properties: {}, additionalProperties: false }, async execute(input, context) {
             const result = await worker(context, 'headless-capabilities', { payload: input });
@@ -129,13 +134,10 @@ const plugin = {
           ['id', 'expectedRevision', 'candidate', 'decision', 'reason'], 'Accept or reject a child execution candidate.'],
         ]) editor.add({ name, description, options: { codemode: false }, input: { type: 'object', properties: {
           key: { type: 'string', minLength: 1 }, payload: { type: 'object', properties, required, additionalProperties: false },
-        }, required: ['key', 'payload'], additionalProperties: false }, execute: (input, context) => worker(context, action, input) });
+        }, required: ['payload'], additionalProperties: false }, execute: (input, context) => worker(context, action, keyed(input)) });
         const agent = (context, action, input) => withSpan('relay.tool.agent', {
           attributes: { 'relay.operation.name': telemetryEnabled() ? agentActionLabel(action) : undefined },
         }, async span => {
-          if (!['questions', 'tasks', 'task', 'task-identity', 'comments', 'relations', 'agents', 'status', 'schedules', 'messages', 'message',
-            'interactive-context', 'interactive-grants', 'interactive-status', 'interactive-repair-preview', 'headless-status', 'headless-grants', 'headless-connections', 'headless-contract-preview'].includes(action))
-            await assertNotRunResultNotice(ctx, context);
           const connection = workerConnection(ctx.options, context.sessionID);
           if (connection.sessionId !== context.sessionID) throw new Error('Agent tool belongs to another exact conversation');
           if (span.isRecording()) span.setAttribute('session.id', connection.sessionId);
@@ -152,7 +154,7 @@ const plugin = {
               const current = await interactiveCliSource(ctx, context);
               if (JSON.stringify(current) !== JSON.stringify(source)) throw new Error('human_source_changed');
             }
-            return agent(context, `interactive-reconcile-${operation}`, { ...input, ...(operation === 'apply' ? { sourceMessageId: source.id } : {}) });
+            return agent(context, `interactive-reconcile-${operation}`, { ...input, ...(operation === 'apply' ? { key: input.key ?? randomUUID(), sourceMessageId: source.id } : {}) });
           } });
         editor.add({ name: 'relay_task_resolve', description: 'Resolve a task ID, primary reference (e.g. REL-32), or imported alias.', options: { codemode: false },
           input: { type: 'object', properties: { value: { type: 'string', minLength: 1, maxLength: 512 }, reference: { type: 'string', minLength: 1, maxLength: 64 }, scope: { type: 'string', minLength: 1, maxLength: 512 } }, additionalProperties: false },
@@ -168,10 +170,9 @@ const plugin = {
           input: { type: 'object', properties: {}, additionalProperties: false }, execute: (input, context) => agent(context, action, input) });
         editor.add({ name: 'relay_headless_setup', description: 'Set up a headless worker and schedule under a headless grant.',
           options: { codemode: false }, input: { type: 'object', properties: { key: { type: 'string', minLength: 1, maxLength: 100 }, grantId: { type: 'string', minLength: 1 }, retry: { type: 'boolean' }, runResultNotifications: runResultNotificationsSchema },
-            required: ['key', 'grantId'], additionalProperties: false }, async execute(input, context) {
-               const connection = workerConnection(ctx.options, context.sessionID);
-               await assertNotRunResultNotice(ctx, context);
-               const receipt = await call(connection, 'POST', '/agent/headless-setup', input, { signal: context.signal });
+            required: ['grantId'], additionalProperties: false }, async execute(input, context) {
+              const connection = workerConnection(ctx.options, context.sessionID);
+              const receipt = await call(connection, 'POST', '/agent/headless-setup', keyed(input), { signal: context.signal });
               return { content: JSON.stringify(await waitHeadlessSetup(connection, receipt, { signal: context.signal })) };
             } });
         editor.add({ name: 'relay_headless_status', description: 'Read headless setup status, identities, schedule revision, and next run.',
@@ -182,7 +183,7 @@ const plugin = {
             operation: { enum: ['preview', 'request'] }, setupId: { type: 'string', minLength: 1 }, key: { type: 'string', minLength: 1, maxLength: 100 }, previewHash: { type: 'string' },
             files: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false } },
           }, required: ['operation', 'setupId', 'files'], additionalProperties: false },
-          execute: ({ operation, ...input }, context) => agent(context, `headless-contract-${operation}`, input) });
+          execute: ({ operation, ...input }, context) => agent(context, `headless-contract-${operation}`, operation === 'preview' ? input : keyed(input)) });
         editor.add({ name: 'relay_interactive_status', description: 'Inspect an interactive preparation request.',
           options: { codemode: false }, input: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 96 } }, required: ['id'], additionalProperties: false },
           execute: (input, context) => agent(context, 'interactive-status', input) });
@@ -194,30 +195,23 @@ const plugin = {
             reason: { type: 'string', maxLength: 2000 },
           }, required: ['operation', 'id'], oneOf: [
             { properties: { operation: { const: 'preview' } }, not: { anyOf: ['key', 'preparationId', 'expectedRevision', 'previewHash', 'reason'].map(field => ({ required: [field] })) } },
-            { properties: { operation: { const: 'request' } }, required: ['key', 'preparationId', 'expectedRevision', 'previewHash', 'scope'] },
+            { properties: { operation: { const: 'request' } }, required: ['preparationId', 'expectedRevision', 'previewHash', 'scope'] },
           ], additionalProperties: false },
           execute: ({ operation, key, ...input }, context) => agent(context, `interactive-repair-${operation}`,
-            operation === 'preview' ? input : { key, payload: input }) });
+            operation === 'preview' ? input : { key: key ?? randomUUID(), payload: input }) });
         editor.add({ name: 'relay_owner_message',
           description: 'Send a persistent message to the owner Inbox.',
           options: { codemode: false }, input: { type: 'object', properties: {
             key: { type: 'string', minLength: 1, maxLength: 100 }, subject: { type: 'string', minLength: 1, maxLength: 256 },
             body: { type: 'string', minLength: 1, maxLength: 16000 },
-          }, required: ['key', 'body'], additionalProperties: false }, async execute({ key, ...payload }, context) {
-            const connection = workerConnection(ctx.options, context.sessionID);
-            if (connection.headlessSetupId) {
-              await assertNotRunResultNotice(ctx, context);
-              return worker(context, 'owner-message', { key, payload });
-            }
-            return agent(context, 'owner-message', { key, ...payload });
-          } });
+          }, required: ['body'], additionalProperties: false }, execute: (input, context) => agent(context, 'owner-message', keyed(input)) });
         editor.add({ name: 'relay_message_send',
           description: 'Send a message or status update to a peer agent.',
           options: { codemode: false }, input: { type: 'object', properties: {
             key: { type: 'string', minLength: 1, maxLength: 100 }, recipientAgentId: { type: 'string', minLength: 1, maxLength: 256 },
              kind: { enum: ['message', 'status'] }, subject: { type: 'string', minLength: 1, maxLength: 256 }, body: { type: 'string', minLength: 1, maxLength: 8000 },
-             replyPolicy: { enum: ['none', 'once'] }, replyToMessageId: { type: 'string', minLength: 1, maxLength: 256 },
-          }, required: ['key', 'recipientAgentId', 'body'], additionalProperties: false }, execute: (input, context) => agent(context, 'message-send', input) });
+             replyPolicy: { enum: ['none', 'once', 'open'] }, replyToMessageId: { type: 'string', minLength: 1, maxLength: 256 },
+          }, required: ['recipientAgentId', 'body'], additionalProperties: false }, execute: (input, context) => agent(context, 'message-send', keyed(input)) });
         editor.add({ name: 'relay_messages', description: 'Read inbox or sent peer messages.',
           options: { codemode: false }, input: { type: 'object', properties: {
             direction: { enum: ['inbox', 'sent'] }, cursor: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 },
@@ -247,7 +241,7 @@ const plugin = {
             id: { type: 'string', minLength: 1, maxLength: 96 },
             key: { type: 'string', minLength: 1, maxLength: 100 },
           }, additionalProperties: false },
-          execute: (input, context) => agent(context, 'interactive-spawn', input) });
+          execute: (input, context) => agent(context, 'interactive-spawn', keyed(input)) });
         for (const operation of ['prepare', 'dispatch', 'cancel']) {
           const string = { type: 'string', minLength: 1, maxLength: 256 };
           const properties = operation === 'prepare' ? { id: { ...string, maxLength: 96 }, grantId: string, nodeId: string, directory: { ...string, maxLength: 4096 },
@@ -260,7 +254,7 @@ const plugin = {
                 'Cancel an outstanding interactive preparation.',
             input: { type: 'object', properties: { key: { type: 'string', minLength: 1, maxLength: 100 }, payload: { type: 'object', properties,
               required: operation === 'prepare' ? ['id', 'nodeId'] : operation === 'dispatch' ? ['id', 'taskId', 'executionId', 'instructions'] : ['id', 'expectedRevision', 'reason'],
-              additionalProperties: false } }, required: ['key', 'payload'], additionalProperties: false }, execute: (input, context) => agent(context, `interactive-${operation}`, input) });
+              additionalProperties: false } }, required: ['payload'], additionalProperties: false }, execute: (input, context) => agent(context, `interactive-${operation}`, keyed(input)) });
         }
         for (const operation of ['install', 'pause', 'resume', 'cancel', 'result-notifications']) editor.add({
           name: operation === 'install' ? 'relay_schedule_create' : `relay_schedule_${operation.replaceAll('-', '_')}`,
@@ -277,8 +271,8 @@ const plugin = {
               ...(operation === 'result-notifications' ? { runResultNotifications: runResultNotificationsSchema } : {}),
             }, required: operation === 'install' ? ['id', 'definition'] : ['id', 'expectedRevision', ...(operation === 'cancel' ? ['reason'] : operation === 'result-notifications' ? ['runResultNotifications'] : [])],
             additionalProperties: false },
-          }, required: ['key', 'payload'], additionalProperties: false },
-          execute: (input, context) => agent(context, `schedule-${operation}`, input),
+          }, required: ['payload'], additionalProperties: false },
+          execute: (input, context) => agent(context, `schedule-${operation}`, keyed(input)),
         });
         for (const [name, action, description] of [
           ['relay_task_list', 'tasks', 'List tasks.'],
@@ -302,8 +296,8 @@ const plugin = {
           description: action === 'answer' ? 'Answer an agent-addressed question.' : 'Forward an unresolved question to the owner.',
           options: { codemode: false }, input: { type: 'object', properties: { id: { type: 'string' }, key: { type: 'string' },
             expectedRevision: { type: 'integer', minimum: 1 }, [action === 'answer' ? 'body' : 'reason']: { type: 'string', minLength: 1, maxLength: 4000 },
-          }, required: ['id', 'key', 'expectedRevision', action === 'answer' ? 'body' : 'reason'], additionalProperties: false },
-          execute: (input, context) => agent(context, action, input) });
+          }, required: ['id', 'expectedRevision', action === 'answer' ? 'body' : 'reason'], additionalProperties: false },
+          execute: (input, context) => agent(context, action, keyed(input)) });
       }
     });
     const briefContext = async event => {
@@ -311,24 +305,26 @@ const plugin = {
       try { connection = workerConnection(ctx.options, event.sessionID); }
       catch { if ((await ctx.session.get({ sessionID: event.sessionID })).metadata?.relayHeadlessSetup) throw new Error('headless_worker_context_unavailable'); }
       if (connection?.headlessSetupId) {
-        const refs = await call(connection, 'POST', '/agent/headless-access', {});
-        if (refs.contractInstructions) event.system.push({ type: 'text', text: `Authorised job instructions, revision ${refs.contractRevision}. These replace prior revisions of this job contract.\n${refs.contractInstructions}` });
-        const check = await checkHeadlessAccess(ctx, refs);
-        if (!check.allowed || event.model.providerID !== refs.model.providerID || event.model.id !== refs.model.id)
-          throw new Error(check.allowed ? 'headless_model_changed' : check.blocker);
-        if (refs.permissions) {
-          const { scope, sourceMessageId } = await headlessToolScope(ctx, { sessionID: event.sessionID });
-          event.messages.splice(0, event.messages.length, ...portableHeadlessHistory(event.messages, sourceMessageId));
-          const catalog = scope.permissions.mcp ? await nativeMcpTools(ctx) : { tools: [] };
-          await syncHeadlessPermissions(ctx, { sessionID: event.sessionID }, scope, catalog);
-          // Direct MCP calls cannot bypass the bridge's fresh execution/grant
-          // checks or the no-external-effects readiness boundary.
+        const { scope, sourceMessageId } = await headlessToolScope(ctx, { sessionID: event.sessionID }, { allowNotice: true });
+        if (event.model.providerID !== scope.model.providerID || event.model.id !== scope.model.id) throw new Error('headless_model_changed');
+        event.messages.splice(0, event.messages.length, ...portableHeadlessHistory(event.messages, sourceMessageId));
+        const catalog = scope.permissions.mcp ? await nativeMcpTools(ctx) : { tools: [] };
+        await syncHeadlessPermissions(ctx, { sessionID: event.sessionID }, scope, catalog);
+        if (scope.noticeOnly) {
+          for (const id of Object.keys(event.tools)) if (!headlessNoticeTools.includes(id)) delete event.tools[id];
+        } else {
+          const refs = await call(connection, 'POST', '/agent/headless-access', {});
+          if (refs.contractInstructions) event.system.push({ type: 'text', text: `Current job instructions:\n${refs.contractInstructions}` });
+          // Connector effects must go through the scoped bridge.
           for (const tool of catalog.tools) delete event.tools[tool.id];
           delete event.tools.shell;
         }
         return;
       }
-      event.system.push({ type: 'text', text: 'If this chat was provisioned by Relay, call relay_interactive_context to read the discussion topic.' });
+      if (connection?.bindingId) {
+        const provision = await call(connection, 'POST', '/agent/interactive-context', {}).catch(() => null);
+        if (provision?.requestId) event.system.push({ type: 'text', text: 'Call relay_interactive_context to read the discussion topic.' });
+      }
     };
     if ((ctx.options.workerDirectory || ctx.options.workerContextFile) && ctx.session?.hook) briefingHook = await ctx.session.hook('context', event =>
       withSpan('relay.hook.context', {}, () => briefContext(event)));

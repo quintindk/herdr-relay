@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { MatrixClient } from './matrix-client.mjs';
 import { MatrixState } from './matrix-state.mjs';
 import { loadMatrixConfig } from './matrix-config.mjs';
@@ -9,6 +10,8 @@ import { DEFAULT_MAX_CONTENT_BYTES, buildEditContent, buildInboxContent, buildMe
 import { MatrixVoice, audioFilenameFor } from './matrix-voice.mjs';
 import { VOICE_PERSONAS } from './matrix-voice-personas.mjs';
 import { ROUTE_ACTIVATED, ROUTE_CANCELLED } from './node-stream.mjs';
+import { logTelemetry } from './telemetry.mjs';
+import { safeErrorCode } from './telemetry-policy.mjs';
 
 const capMessage = '[turn cap reached — @mention an agent to continue]';
 const closedQuestion = 'Question already answered or closed.';
@@ -495,7 +498,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     for (const [chatId, chat] of dispatchedChats) if (chat.agentId === id) dispatchedChats.delete(chatId);
   }
 
-  function dispatch(agent, { roomId, body, sender, thread, context, generation, voiceReply = false, voiceGeneration }) {
+  function dispatch(agent, { roomId, body, sender, thread, context, generation, peerHop = false, voiceReply = false, voiceGeneration }) {
     if (closed || !usable(agent) || !streamHub.isNodeConnected(agent.nodeId)) return false;
     if (!ensureBridge(agent)) return false;
     const id = randomUUID();
@@ -513,7 +516,8 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     let delivered = false;
     try {
       ({ delivered } = streamHub.sendToNode(agent.nodeId, { type: 'agent.chat', id, agentId: agent.id,
-        roomId, sender, body: body.slice(0, 10000), ...(thread ? { threadRootId: thread } : {}), ...(context ? { context } : {}) }));
+        roomId, sender, body: body.slice(0, 10000), ...(sender === ownerMxid && !peerHop ? { ownerOriginated: true } : { peerHop: true }),
+        ...(thread ? { threadRootId: thread } : {}), ...(context ? { context } : {}) }));
     } finally { if (!delivered) dispatchedChats.delete(id); }
     return delivered;
   }
@@ -633,7 +637,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     for (const target of targets) {
       if (!live()) break;
       if (generation.hops >= config.maxHops) { await reportCap(); break; }
-      if (dispatch(current(target.id), { roomId, body: finalText, sender, thread, context, generation }) === true) generation.hops++;
+      if (dispatch(current(target.id), { roomId, body: finalText, sender, thread, context, generation, peerHop: true }) === true) generation.hops++;
     }
   }
 
@@ -1036,15 +1040,27 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   });
   server.requestTimeout = 15000;
   server.headersTimeout = 10000;
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(config.appservicePort, config.appserviceBind, () => { server.off('error', reject); resolve(); });
+  const listen = () => new Promise((resolve, reject) => {
+    const { signal } = controller;
+    signal.throwIfAborted();
+    const cleanup = () => {
+      server.off('error', failed);
+      server.off('listening', listening);
+      signal.removeEventListener('abort', aborted);
+    };
+    const failed = error => { cleanup(); reject(error); };
+    const listening = () => { cleanup(); resolve(); };
+    const aborted = () => failed(signal.reason);
+    server.once('error', failed);
+    server.once('listening', listening);
+    signal.addEventListener('abort', aborted, { once: true });
+    try { server.listen(config.appservicePort, config.appserviceBind); }
+    catch (error) { failed(error); }
   });
-  const removeStoreListener = store.addEventListener(onStoreEvent);
-  const removeDisconnect = streamHub.onNodeDisconnect(nodeId => {
+  const onDisconnect = nodeId => {
     for (const id of agents.keys()) if (current(id)?.nodeId === nodeId) resetRoutes(id);
-  });
-  const removeOutbound = streamHub.onOutbound(({ nodeId, agentId, sessionId, streamEpoch, events }) => {
+  };
+  const onOutbound = ({ nodeId, agentId, sessionId, streamEpoch, events }) => {
     if (closed || pendingBatches >= 256) return;
     const epoch = routeEpochs.get(agentId);
     pendingBatches++;
@@ -1086,28 +1102,58 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
         } catch { /* Never log homeserver bodies or V2 frames. */ }
       }
     }).finally(() => { pendingBatches--; });
-  });
-  const startup = store.all('agent').filter(usable).map(agent => agent.id);
-  const ready = (async () => {
+  };
+  let removeStoreListener, removeDisconnect, removeOutbound, retryTimer;
+  async function activate() {
+    if (closed) return;
+    removeStoreListener = store.addEventListener(onStoreEvent);
+    removeDisconnect = streamHub.onNodeDisconnect(onDisconnect);
+    removeOutbound = streamHub.onOutbound(onOutbound);
+    retryTimer = setInterval(() => {
+      if (retryInbox && !inboxPending) void ensureInbox();
+      for (const id of retryAgents) if (!lifecycle.has(id)) { void reconcile(id); break; }
+      reconcileInactiveRooms();
+      void retrySharedLeaves();
+    }, 5000).unref();
+    const startup = store.all('agent').filter(usable).map(agent => agent.id);
     reconcileInactiveRooms();
     const sharedLeaves = retrySharedLeaves();
     await ensureInbox();
     for (const id of startup) if (!closed) await reconcile(id);
     await sharedLeaves;
-  })();
-  const retryTimer = setInterval(() => {
-    if (retryInbox && !inboxPending) void ensureInbox();
-    for (const id of retryAgents) if (!lifecycle.has(id)) { void reconcile(id); break; }
-    reconcileInactiveRooms();
-    void retrySharedLeaves();
-  }, 5000).unref();
-  const address = server.address();
-  const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
-  return { address, url: `http://${host}:${address.port}`, ready, close: () => closing ??= (async () => {
+  }
+  let ready;
+  try { await listen(); ready = activate(); }
+  catch (error) {
+    if (error.code !== 'EADDRNOTAVAIL') { controller.abort(); throw error; }
+    // The host may not have applied the Docker bridge address at boot yet.
+    // The backend can serve while this optional listener is waiting to bind.
+    ready = (async () => {
+      const { signal } = controller;
+      for (let backoff = 1000; !closed; backoff = Math.min(backoff * 2, 15000)) {
+        try {
+          await delay(backoff, undefined, { ref: false, signal });
+          await listen();
+        } catch (error) {
+          if (closed) return;
+          if (error.code === 'EADDRNOTAVAIL') continue;
+          throw error;
+        }
+        return activate();
+      }
+    })();
+  }
+  void ready.catch(error => logTelemetry('error', 'matrix.gateway_start_failed', { error_code: safeErrorCode(error?.code) }));
+  return { get address() { return server.address(); }, get url() {
+    const address = server.address();
+    if (!address) return null;
+    const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+    return `http://${host}:${address.port}`;
+  }, ready, close: () => closing ??= (async () => {
     closed = true;
-    removeStoreListener();
-    removeDisconnect();
-    removeOutbound();
+    removeStoreListener?.();
+    removeDisconnect?.();
+    removeOutbound?.();
     clearInterval(retryTimer);
     controller.abort();
     for (const roomId of [...voiceControllers.keys()]) abortRoomVoice(roomId);

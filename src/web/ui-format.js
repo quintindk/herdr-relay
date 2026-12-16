@@ -7,7 +7,8 @@ export const parentTaskOptions = tasks => [['', '(None)'], ...tasks.filter(task 
 export const agentName = agent => agent.displayName || agent.rawName || agent.name;
 export const closed = task => ['done', 'cancelled'].includes(task.status);
 export const statuses = ['backlog', 'todo', 'in_progress', 'blocked', 'in_review', 'done', 'cancelled'];
-export const canMessage = agent => agent.mode === 'interactive' && Boolean(agent.standingGrant && agent.bindingId && !agent.deletedAt);
+export const canMessage = agent => !agent.deletedAt && (agent.mode === 'headless' || agent.headlessSetupId ? Boolean(agent.conversationId) :
+  agent.mode === 'interactive' && Boolean(agent.standingGrant && agent.bindingId));
 export const matrixStatus = (agent, gateway) => gateway || agent.remote ? agent.remote && agent.matrixUsername ? `@${agent.matrixUsername}` : 'off' : null;
 export const canToggleMatrix = (agent, gateway) => (gateway || agent.remote) && agent.mode === 'interactive' && !agent.deletedAt;
 export const canonicalMarkdown = ({ task, comments }) => [

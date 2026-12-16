@@ -50,13 +50,13 @@ export const nativeHelp = `herdr-relay native (Tasks and Collaboration)
   agent relocate --agent ID --session ID --generation N --from-directory OLD --directory NEW --context OWNER_JSON
     [--config NODE_JSON] [--apply --key KEY --preview-hash HASH]  [same root chat; preview first, no replay]
   interactive grant|request|dispatch --file PAYLOAD_JSON --key KEY --context OWNER_JSON
-  interactive repair-preview --file JSON --context CONTEXT  [read-only permission/checkpoint preview]
-  interactive repair-request --file JSON --key KEY --context OWNER_JSON  [request human approval, never approves]
+  interactive repair-preview --file JSON --context CONTEXT
+  interactive repair-request --file JSON --key KEY --context OWNER_JSON  [request a permission repair]
   interactive list|inspect [ID] --context OWNER_JSON
   interactive revoke|cancel ID --revision N --key KEY [--reason TEXT] --context OWNER_JSON
   node install|run --config PRIVATE_NODE_JSON
   node ensure --config PRIVATE_NODE_JSON --session ID  [reuse the running node, otherwise install/start it]
-  node configure-interactive --config PRIVATE_NODE_JSON --file POLICY_JSON  [local operator only, restart node afterwards]
+  node configure-interactive --config PRIVATE_NODE_JSON --file POLICY_JSON  [restart the node afterwards]
   inbox install --here|--session HUMAN_SESSION_ID --context OWNER_JSON [--config-dir DIR] [--evidence-file FILE]
   task|comment|agent|node|execution|schedule|occurrence list [--limit N] [--cursor TOKEN]
   task|comment|agent|node|execution|schedule|occurrence inspect ID
@@ -69,21 +69,21 @@ export const nativeHelp = `herdr-relay native (Tasks and Collaboration)
   task detach TASK ATTACHMENT --revision N --key KEY [--reason TEXT]
   task-reference grant|revoke --file PAYLOAD_JSON --key KEY --context OWNER_JSON  [backend-root namespace approval]
   task-reference list|inspect [ID] --context CONTEXT  [inspect namespace-grant revisions]
-  task complete|cancel ID --revision N --key KEY  [human task status only, not native execution settlement]
+  task complete|cancel ID --revision N --key KEY  [changes task status]
   execution request --file PAYLOAD_JSON --key KEY
   execution cancel ID --revision N --reason TEXT --key KEY
-  execution handback ID --revision N --reason TEXT --key KEY  [human withdrawal, no native completion/termination claim]
+  execution handback ID --revision N --reason TEXT --key KEY  [withdraw the assignment]
   node recover list|work|publication|attachment ...  [audited local recovery; node recover --help]
   schedule preview --cron EXPR [--timezone Africa/Johannesburg]
   schedule create --file PAYLOAD_JSON --key KEY  [payload: {id,definition}, enabled must be explicit]
   schedule pause|resume ID --revision N --key KEY
   schedule cancel ID --revision N --reason TEXT --key KEY
   schedule result-notifications ID --revision N --inbox true|false --requester true|false --key KEY
-    Run result notifications only: persistent Inbox and online-only requester messages. No run-start alerts.
+    Run results go to the Inbox and the online requester.
   work read|submit|ask|... --context WORKER_JSON --execution ID --run ID [--key KEY] [--file PAYLOAD_JSON]
   board [--context OWNER_JSON] [--json]  [Tasks, Agents, Inbox, Grants, Schedules]
   command --file COMMAND_JSON  [advanced native {key,action,payload}]
-Backend commands require --context or RELAY_NATIVE_CONTEXT. Node operators cannot perform backend administration.
+Set --context or RELAY_NATIVE_CONTEXT for backend commands.
 Board prefers the joined node's scoped operator.json, otherwise the local backend owner.json.
 Grants manages security requests, standing permissions and revocation. Inbox manages work decisions.
 Worker commands use scoped worker credentials, never an owner context.
@@ -91,7 +91,7 @@ Payload files contain the exact native backend fields documented by each command
 Task-independent messaging: work message-send|messages|message uses --context PRIVATE_WORKER_JSON,
 with --key for sends and --file for message/query fields. No task/execution/run is required.
 Plain owner Inbox: work owner-message --context PRIVATE_WORKER_JSON --key KEY --file MESSAGE_JSON
-with {subject?,body}. Headless workers also supply --execution ID --run ID. No question, notification or model turn is created.
+with {subject?,body}. Headless workers may supply --execution ID --run ID for run attribution.
 Enrolment never starts/restarts OpenCode or grants permissions. Start the node separately.
 Run-now for an existing native cron is not implemented. Use an explicit execution request.
 Pause must be acknowledged by the owner node. Already admitted work is not interrupted.`;

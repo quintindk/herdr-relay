@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.2.0 — 16 December 2026
+
+- Rediscover OpenCode's loopback endpoint on startup, `ECONNREFUSED` or HTTP
+  `401`. Share concurrent probes and rotate changed credentials atomically in
+  a file with mode `0600`. Reattach to the same session with open work, restart
+  Relay-owned headless runtimes without replaying prompts, and reconnect the
+  OpenCode terminal interface on `server.connected`.
+- Retry Matrix appservice binds that return `EADDRNOTAVAIL` without taking the
+  backend API offline.
+- Run `archiveStaleAgents` periodically to archive stale agents without deleting
+  them. Revoke `autoTrustedRoot` grants on `agent.delete`, keep up to 400 recent
+  `MatrixState.inboxQuestions`, and order task comments deterministically when
+  they share a millisecond timestamp.
+- Let scheduled headless workers delegate without a task, with a limit of 16
+  children, one level of delegation and 32 automatic waits per occurrence.
+  Child waits time out after 15 minutes, with a retry for clock skew. Enable
+  `wait-children`, `delay` and `relay_review_child` for these workers.
+- Deliver peer and owner messages to headless chats. An idle notice hook keeps
+  Model Context Protocol (MCP) and shell access disabled. Enable direct
+  `relay_owner_message`, `relay_interactive_spawn` within trusted roots,
+  `relay_cli` task and read operations, and `task.attach`.
+- Let the owner and node operators decide grants directly. Require a verified
+  current human turn, including positive Matrix owner-origin evidence across
+  rolling upgrades. Allow direct headless `SKILL.md` edits alongside formal and
+  cross-node contract updates, and let parents review children without a
+  `review_grant`.
+- Start fresh interactive spawns without `preparation_repair_required` and
+  make `/agent/interactive-spawn` retries idempotent when they reuse an explicit
+  key. Support multi-turn peer threads with `replyPolicy: 'open'`, generate tool
+  keys where optional, and show the `relay_interactive_context` hint only where
+  relevant. Rewrite the Relay skills and `docs/security.md` for a single-owner
+  fleet.
+- Use OpenCode `2.5.1` for the software development kits, `doctor`, continuous
+  integration and release verification. The production dependency audit found
+  no vulnerabilities. Remove the `0.2.x` download fixtures and validate package
+  contents independently of live checks.
+- Stop running live `npm audit` in `stageRelease` and stop creating new
+  `pluginReloadDeferred` stalls. Keep support for resuming deferred `1.1.0`
+  upgrades and retain the `scheduledDelegation: 1` rollback safeguards.
+- Add `PgUp`/`PgDn`, `Ctrl+U`/`Ctrl+D`, `Home`/`End` and `g`/`G` in the Relay
+  Board terminal interface. Navigate Tasks, Agents, Inbox, Schedule, Grants,
+  line-aware agent pickers and detail and dialogue windows without intercepting
+  text input.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.1.0 — 15 December 2026
 
 - Add Matrix voice notes in one-to-one direct messages (DMs) through the

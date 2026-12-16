@@ -9,8 +9,8 @@ import { setupTerminal, headlessProbeId, headlessAccessBlockers } from './headle
 import { headlessSessionPermissions } from './headless-permissions.mjs';
 import { inspectContract } from './node-headless-contract.mjs';
 
-export async function assertHeadlessAccess(api, client, setupId, directory) {
-  const authority = await api('GET', `/v1/headless_setups/${encodeURIComponent(setupId)}/authority`);
+export async function assertHeadlessAccess(api, client, setupId, directory, authority) {
+  authority ??= await api('GET', `/v1/headless_setups/${encodeURIComponent(setupId)}/authority`);
   const check = await client.rpc(HeadlessAccess).check(accessReferences(authority.grant), { location: { directory } });
   requireValue(check.allowed, check.blocker, 'Existing authorised integration is unavailable or changed');
   return { ...authority, check };
@@ -24,7 +24,11 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
     if (setupTerminal.includes(setup.state) && !recoveringAccess) continue;
     let op = records.get(`headless-op:${setup.id}`) ?? { phase: 'requested', attempt: setup.attempt ?? 1 };
     if ((setup.attempt ?? 1) > (op.attempt ?? 1)) op = { ...op, attempt: setup.attempt, phase: op.binding ? 'binding' : 'requested' };
-    const save = patch => { op = records.put(`headless-op:${setup.id}`, { ...op, ...patch }); };
+    const save = patch => {
+      const current = records.get(`headless-op:${setup.id}`);
+      const binding = current?.binding?.id === op.binding?.id ? current?.binding : op.binding;
+      op = records.put(`headless-op:${setup.id}`, { ...op, ...(binding && { binding }), ...patch });
+    };
     const command = async (action, payload = { id: setup.id }) => {
       const key = `headless:${setup.id}:${setup.attempt ?? 1}:${action}`;
       journal.queue({ key, action, payload }); await journal.flush(api);
@@ -41,7 +45,6 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
       const contract = join(setup.directory, grant.contract);
       requireValue(existsSync(contract) && realpathSync(contract) === contract && statSync(contract).isFile(), 'job_contract_missing', 'Exact workspace job skill must exist without symlink redirection');
       const contractDigest = digest(readFileSync(contract, 'utf8'));
-      requireValue(!op.contractDigest || op.contractDigest === contractDigest, 'job_contract_changed', 'Job contract changed during setup; do not activate against stale approval');
       if (recoveringAccess) {
         // The owning node recovers access without a live coordinator or grant
         // rewrite. Never retry a business run or an unrelated readiness failure.
@@ -68,6 +71,7 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
         writePrivateJson(authFile, { password: connection.password });
         const binding = { id: setup.bindingId, agentId: setup.agentId, name: setup.name, mode: 'headless', harness: 'opencode-v2', reserved: true,
           headlessSetupId: setup.id, url: connection.url, authFile, directory: setup.directory, sessionPermissions: permissions,
+          ...(config.headless?.serviceRegistration && { serviceRegistration: config.headless.serviceRegistration }),
           identity: { sessionId: session.id, projectId: session.projectID, directory: setup.directory, createdAt: session.time.created } };
         // Journal the complete binding before registration/hot-loading. No node.json rewrite/restart.
         save({ binding, contractDigest, accessDigest: check.accessDigest, phase: 'binding' });

@@ -8,7 +8,7 @@ import { registerHerdrSession, renameHerdrWorkspace } from '../herdr-session.mjs
 
 async function fixture(t, { wrongDirectory = false, wrongPane = false } = {}) {
   const root = mkdtempSync('/tmp/opencode/herdr-report-'), socket = join(root, 'herdr.sock');
-  const f = { selected: 'ses_a', requests: [], records: [] };
+  const f = { selected: 'ses_a', requests: [], records: [], drivers: [], events: new Map() };
   const server = createServer(connection => connection.on('data', data => {
     const request = JSON.parse(String(data)); f.requests.push(request);
     const result = request.method === 'session.snapshot' ? { snapshot: { panes: [{ pane_id: wrongPane ? 'other' : 'w1:p1',
@@ -16,7 +16,10 @@ async function fixture(t, { wrongDirectory = false, wrongPane = false } = {}) {
     connection.write(`${JSON.stringify({ id: request.id, result })}\n`);
   }));
   await new Promise(resolve => server.listen(socket, resolve));
-  const ctx = { data: { session: { status: () => 'idle' } }, client: { session: { get: async () => ({ location: { directory: wrongDirectory ? '/elsewhere' : root } }) } } };
+  const ctx = { data: { session: { status: () => 'idle' }, location: { default: () => ({ directory: root }) },
+    on: (name, callback) => { f.events.set(name, callback); return () => f.events.delete(name); } },
+  client: { session: { get: async () => ({ location: { directory: wrongDirectory ? '/elsewhere' : root } }) },
+    rpc: () => ({ interactiveDriver: async input => f.drivers.push(input) }) } };
   f.stop = registerHerdrSession(ctx, { selectedSession: () => f.selected, record: e => f.records.push(e),
     environment: { HERDR_ENV: '1', HERDR_SOCKET_PATH: socket, HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HERDR_TAB_ID: 'w1:t1' },
     interval: callback => { f.tick = callback; return {}; }, clear: () => {} });
@@ -46,6 +49,16 @@ test('reporter is inert outside an explicitly identified Herdr TUI', () => {
   let timer = false;
   const close = registerHerdrSession({}, { selectedSession: () => 'session', environment: {}, interval: () => { timer = true; } });
   close(); assert.equal(timer, false);
+});
+
+test('an OpenCode reconnect re-reports the unchanged selected Herdr chat and driver', async t => {
+  const f = await fixture(t);
+  f.events.get('server.connected')();
+  for (let i = 0; i < 100 && f.drivers.length < 2; i++) await setImmediate();
+  assert.equal(f.requests.filter(r => r.method === 'pane.report_agent_session').length, 2);
+  assert.deepEqual(f.drivers.map(item => item.sessionId), ['ses_a', 'ses_a']);
+  f.stop();
+  assert.equal(f.events.size, 0);
 });
 
 function renameFixture() {

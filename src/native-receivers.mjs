@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { renameSync, writeFileSync } from 'node:fs';
 import { digest, now, requireValue } from './protocol.mjs';
 
+const bindingScope = ({ url: _url, authFile: _auth, serviceRegistration: _registration, ...scope }) => digest(scope);
+
 export function onReceiverSettingsChange(journal, refresh, clock = Date.now) {
   let lastVersion, failure;
   return async () => {
@@ -22,11 +24,12 @@ export function onReceiverSettingsChange(journal, refresh, clock = Date.now) {
   };
 }
 
-export function receiverWorkerIndex({ path, nodeId, bindings, historicalBindings, contextFiles }) {
+export function receiverWorkerIndex({ path, nodeId, bindings, historicalBindings, contextFiles, recoveringBindings = new Map() }) {
   let previousDigest;
   return (deleted, retired = new Set()) => {
     const sessions = {};
     const visible = binding => !deleted.has(binding.agentId) && !retired.has(binding.id);
+    for (const binding of recoveringBindings.values()) if (visible(binding)) sessions[binding.identity.sessionId] = contextFiles.get(binding.id);
     for (const binding of historicalBindings.values()) if (visible(binding)) sessions[binding.identity.sessionId] = contextFiles.get(binding.id);
     for (const binding of bindings.values()) if (binding.receiverGeneration && visible(binding)) sessions[binding.identity.sessionId] = contextFiles.get(binding.id);
     const value = { nodeId, sessions }, hash = digest(value);
@@ -83,8 +86,13 @@ export function receiverRefresh({ receivers, bindings, historicalBindings, nativ
     let complete = true;
     const retrySkipped = entry => !receivers.isDeleted(entry.agentId) && !receivers.get(`retired-binding:${entry.id}`);
     for (const entry of registry.loadable) {
-      if (retired.has(entry.id) || historicalBindings.has(entry.id)) continue;
-      try { if (await loadBinding(entry) === undefined && retrySkipped(entry)) complete = false; }
+      if (retired.has(entry.id)) continue;
+      try {
+        const loaded = historicalBindings.get(entry.id);
+        if (loaded) {
+          if (await loaded.syncNativeEndpoint?.() === false) complete = false;
+        } else if (await loadBinding(entry) === undefined && retrySkipped(entry)) complete = false;
+      }
       catch (error) { complete = false; reportError(error); }
     }
     const extras = extraBindings ? extraBindings(registry) : [];
@@ -178,13 +186,13 @@ export class NativeReceivers {
       if (!linked?.length || linked.some(operation => operation.state !== 'refused')) return true;
       // A rejected preparation is retained evidence, not a historical receiver.
       // Validate its identity and absence of pins before excluding it from loading.
-      const matching = linked.find(operation => digest(operation.binding) === digest(binding));
+      const matching = linked.find(operation => bindingScope(operation.binding) === bindingScope(binding));
       requireValue(matching, 'attachment_recovery_ineligible', 'Retained binding has no matching refused attachment evidence');
       this.refusedAttachment(matching.key);
       return false;
     });
   }
-  prepare({ agentId, identity, url, authFile, expectedGeneration, key, relocation }) {
+  prepare({ agentId, identity, url, authFile, expectedGeneration, key, relocation, serviceRegistration }) {
     return this.journal.transaction(() => {
       const enrolment = this.get(`enrolment:${agentId}`);
       requireValue(enrolment && enrolment.directory === (relocation?.previousDirectory ?? identity.directory), 'enrolment_scope_mismatch', 'Select an enrolment for this exact workspace');
@@ -202,9 +210,11 @@ export class NativeReceivers {
       if (relocation) requireValue(current?.state === 'active' && currentBinding?.id === relocation.previousBindingId &&
         currentBinding.identity.sessionId === identity.sessionId && currentBinding.identity.createdAt === identity.createdAt && identity.directory !== enrolment.directory,
       'invalid_relocation', 'Only this agent\'s unchanged designated chat can relocate');
-      if (current?.state === 'active' && currentBinding?.url === url && currentBinding.authFile === authFile &&
+      if (current?.state === 'active' && currentBinding?.agentId === agentId &&
         digest(currentBinding.identity) === digest(identity)) {
-        return this.put(`attachment:${key}`, { key, digest: digest(request), expectedGeneration, state: 'existing', binding: currentBinding });
+        const binding = { ...currentBinding, url, authFile, ...(serviceRegistration && { serviceRegistration }) };
+        if (digest(binding) !== digest(currentBinding)) this.put(`native-binding:${binding.id}`, binding);
+        return this.put(`attachment:${key}`, { key, digest: digest(request), expectedGeneration, state: 'existing', binding });
       }
       requireValue(!this.journal.openWorkForConversation(identity.sessionId).some(work => work.execution.state !== 'in_review'),
         'native_session_reserved', 'This historical chat still has pinned work. Resume it without claiming a new binding', 409);
@@ -215,7 +225,8 @@ export class NativeReceivers {
       const id = this.get(`retired-binding:${originalId}`) ? `binding_${digest([agentId, generation, identity.sessionId, key])}` : originalId;
       const binding = { id, agentId,
         name: enrolment.name, mode: 'interactive', harness: 'opencode-v2', reserved: true,
-        workerTransport: enrolment.transport, url, authFile, identity, receiverGeneration: generation };
+        workerTransport: enrolment.transport, url, authFile, identity, receiverGeneration: generation,
+        ...(serviceRegistration && { serviceRegistration }) };
       const operation = { key, digest: digest(request), expectedGeneration, state: 'pending', binding, previousBindingId: current?.bindingId ?? null,
         ...(relocation ? { relocation } : {}),
         previousReceiver: current ?? null,
@@ -264,8 +275,9 @@ export class NativeReceivers {
     const command = { key: `attach:${key}`, action: operation.relocation ? 'agent.relocate' : 'agent.attach', payload: {
       id: binding.agentId, expectedBindingRevision: operation.expectedGeneration, conversationId: binding.identity.sessionId,
       directory: binding.identity.directory, bindingId: binding.id, ...(operation.relocation ?? {}) } };
+    const retained = this.get(`native-binding:${binding.id}`);
     requireValue(operation.digest === digest(request) && operation.command && digest(operation.command) === digest(command) &&
-      digest(this.get(`native-binding:${binding.id}`)) === digest(binding),
+      retained && bindingScope(retained) === bindingScope(binding),
     'attachment_recovery_ineligible', 'Refused attachment identity, command and retained binding must match');
     const linked = this.list('attachment').filter(item => item.binding?.id === binding.id);
     requireValue(linked.every(item => item.state === 'refused' && !item.receipt) &&
@@ -275,7 +287,7 @@ export class NativeReceivers {
       !this.journal.db.prepare("SELECT 1 FROM notices WHERE json_extract(data,'$.bindingId')=? LIMIT 1").get(binding.id),
     'attachment_recovery_ineligible', 'A designated, confirmed, uncertain or work-pinned binding cannot be retired');
     return { operation, proof: { kind: 'definitive_attachment_refusal', attachmentKey: key, bindingId: binding.id,
-      agentId: binding.agentId, error: operation.error, bindingDigest: digest(binding), linkedAttachmentsDigest: digest(linked),
+      agentId: binding.agentId, error: operation.error, bindingDigest: digest(retained), linkedAttachmentsDigest: digest(linked),
       receiverDigest: digest(this.receiver(binding.agentId) ?? null), workPinned: false, noticePinned: false } };
   }
   retireRefusedAttachment(id, { key, reason, expectedDigest, proof, backup, actor = 'local_operator' }) {

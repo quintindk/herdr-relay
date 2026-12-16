@@ -71,12 +71,17 @@ test('single-call interactive-spawn auto-generates IDs, Simpsons name, git workt
     throw Error(`Unhandled API ${method} ${path}`);
   };
 
-  const service = await startNodeService({ journal, socketPath, workers: [worker], api, getBackendFeatures: async () => ({ grantsManagement: true }) });
+  let modelReads = 0;
+  const service = await startNodeService({ journal, socketPath, workers: [worker], api, getBackendFeatures: async () => ({ grantsManagement: true }),
+    getNativeModel: async () => { modelReads++; return { providerID: 'fixture', id: 'model-1' }; } });
   t.after(async () => { await service.close(); journal.close(); store.close(); rmSync(root, { recursive: true, force: true }); });
 
-  const spawned = await call({ socketPath, token: 'tok' }, 'POST', '/agent/interactive-spawn', {
-    directory: repo, ephemeral: true, worktree: true, instructions: 'Audit the README and report back.',
-  });
+  const spawn = body => call({ socketPath, token: 'tok' }, 'POST', '/agent/interactive-spawn', body);
+  const initial = { key: 'spawn-retry', directory: repo, ephemeral: true, worktree: true, instructions: 'Audit the README and report back.' };
+  const spawned = await spawn(initial);
+  assert.deepEqual(await spawn(initial), spawned, 'retry reuses the saved name, preparation, task, execution and model');
+  assert.equal(modelReads, 1);
+  await assert.rejects(spawn({ ...initial, instructions: 'Changed instructions' }), { code: 'operation_conflict' });
   assert.equal(spawned.state, 'recorded');
   const req = spawned.receipt;
   assert.equal(req.state, 'requested');

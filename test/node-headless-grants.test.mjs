@@ -139,7 +139,7 @@ test('node routes discover and manage owner setups across coordinators without r
   const status = await remote.post('headless-status', { id: setup.id });
   assert.equal(status.state, 'requested'); assert.equal(status.blocker, null); assert.equal(status.nextFiring, null);
   assert.deepEqual(accessChecks, ['peer']);
-  await assert.rejects(remote.post('headless-contract-preview', { setupId: setup.id, files: [] }), { code: 'headless_requester_scope' });
+  await assert.rejects(remote.post('headless-contract-preview', { setupId: setup.id, files: [] }), { code: 'invalid_contract_update' });
   await assert.rejects(f.apis.surface('POST', '/v1/commands', { key: 'remote-register', action: 'headless.register', payload: { id: setup.id } }), { code: 'forbidden' });
   const agent = f.command(f.nodes.evo, 'register', 'headless.register', { id: setup.id });
   f.command(f.nodes.evo, 'advertise', 'agent.advertise', { id: agent.id, expectedRevision: agent.revision,

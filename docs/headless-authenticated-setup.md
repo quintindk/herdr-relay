@@ -200,9 +200,14 @@ node scripts/verify-headless-setup.mjs --connection-change --cron --capabilities
 node scripts/verify-headless-setup.mjs --connection-bound-responses --capabilities --shell
 ```
 
-### Updating approved instructions
+### Updating instructions
 
-Use any enrolled interactive coordinator on the setup node, with the existing setup:
+Edit `.opencode/skills/<job>/SKILL.md` on the worker node for routine changes.
+The worker reads the current files when it builds model context. No approval or
+restart is required.
+
+To stage a multi-file update for review, use an enrolled coordinator on any
+joined node:
 
 ```text
 relay_headless_contract({operation:"preview", setupId:"SETUP_ID", files:[
@@ -215,18 +220,20 @@ relay_headless_contract({operation:"request", setupId:"SETUP_ID", files:[...],
 
 CLI equivalents are `headless contract-preview --file JSON` and
 `headless contract-request --file JSON`. Outside a chat they use the joined node
-operator by default and accept `--context OPERATOR_JSON`. Use the setup node's
-operator context and `--config NODE_JSON`. The workspace must be in that node's
-trusted roots. The preview reads its local journal without writing to it.
-The payload has `setupId` and `files`;
-the request additionally needs `key` and `previewHash`. Candidate files are supplied
-as content. Do not edit the live approved skill to prepare a preview. All pinned
-resources must be included on later revisions. Markdown files must remain within
-the original skill directory, with canonical parents and no symlink redirection.
-Include any collection protocol the skill relies on instead of leaving it mutable.
+operator by default and accept `--context OPERATOR_JSON`. Use the source node's
+`--config NODE_JSON`. The workspace must be in the destination's trusted roots.
+CLI requests need `key` and `previewHash`. The plugin can generate the key.
+Include all previously recorded resources and keep the Markdown files in the
+job's skill directory.
 
-The saved proposal appears in **Grants → Pending**, with complete approved/proposed
-content and the exact preview digest. **Approve instruction revision** authorises
+A local preview reads the live files, including edits made before the preview.
+A remote preview uses the last recorded revision, or the original setup if no
+revision has been recorded. The destination checks that its files still match
+that baseline before writing. Use a local preview if the files have unrecorded
+edits. Relay flags a stale approved update without overwriting the files.
+
+The saved proposal appears in **Grants → Pending**, with the proposed content,
+baseline and preview digest. **Approve instruction revision** authorises
 that content only. It does not ask for approval of the unchanged business scope
 again, create a standing permission, change capabilities or approve itself. The
 human decision is recorded in Grants history and resumes the saved update.
@@ -242,12 +249,9 @@ file through a durable atomic rename. Interrupted multi-file activation resumes
 the same approved bundle. Unexpected edits block it rather than being overwritten.
 The backend acknowledges the exact digest before new runs are admitted.
 
-Each new run pins the applied contract revision. Runtime checks cover every pinned
-resource, and the context hook supplies the currently verified instructions on
-every model turn, replacing older job revisions in context. The same worker,
-session, binding, grant, authenticated connections and schedule remain intact.
-No OpenCode restart is involved. Rollback is another preview and approval of the
-desired previous content, not a journal reset or a capability change.
+The activation record identifies the last staged revision. Work uses the live
+content of those resource files. The worker, grant, connectors and schedule stay
+in place.
 
 Permissions and other grant changes require their proper security flow. An equal
 capability digest does not prove that arbitrary new prose preserves business

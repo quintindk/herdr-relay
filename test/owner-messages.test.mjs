@@ -94,6 +94,7 @@ async function fixture(t, { diskJournal = false } = {}) {
   f.serviceOptions = { journal, socketPath, workers,
     getBackendFeatures: async () => ({ ownerInboxMessages: f.supported }),
     api: async (method, path, body) => {
+      if (f.noHeadlessContractReads) assert.doesNotMatch(path, /^\/v1\/headless(?:\/read|_setups)/);
       if (method === 'POST' && path === '/v1/commands') f.writes.push(body);
       const result = await api(method, path, body);
       if (body?.action === 'owner_message.send' && f.loseReply) { f.loseReply = false; throw Error('Lost owner message reply'); }
@@ -120,8 +121,7 @@ async function fixture(t, { diskJournal = false } = {}) {
       invocation: { messageId: 'headless-input' } });
     workers.push({ token: 'headless-token', agentId, sessionId, headlessSetupId: setupId });
     const connection = { socketPath, token: 'headless-token', sessionId, headlessSetupId: setupId };
-    return { connection, work, send: (key = 'headless-status') => call(connection, 'POST', '/work/owner-message', {
-      executionId: execution.id, runId: execution.runId, key, payload: { subject: 'Checkpoint', body: 'Reached the requested state.' } }) };
+    return { connection, work, direct: key => call(connection, 'POST', '/agent/owner-message', { key, body: 'Direct headless update.' }) };
   };
   t.after(async () => { await f.service.close(); decisions.close(); f.journal.close(); await backend.close(); rmSync(root, { recursive: true, force: true }); });
   return f;
@@ -247,24 +247,25 @@ test('the plugin and actual CLI expose the same task-independent owner message p
   assert.equal(f.store.all('question').length, 0); assert.equal(f.store.all('notification').length, 0);
 });
 
-test('accepted headless runs can message their owner without MCP/shell grants, but readiness, cancellation, staged outcomes and revocation cannot', async t => {
+test('headless workers can message their owner with a staged outcome or no execution, but readiness still cannot', async t => {
   const f = await fixture(t), headless = f.headless();
-  assert.equal((await headless.send()).state, 'recorded');
+  f.noHeadlessContractReads = true;
   assert.ok(headlessSessionPermissions({ directory: f.root, contract: 'SKILL.md', permissions: { mcp: false, shell: false } })
     .some(rule => rule.action === 'relay_owner_message' && rule.effect === 'allow'));
   headless.work.staged = { kind: 'submit' }; f.journal.save(headless.work);
-  await assert.rejects(headless.send('staged'), { code: 'headless_execution_inactive' });
-  delete headless.work.staged; f.journal.save(headless.work);
-  const execution = f.store.get('execution','business-run'); f.store.save('execution',{ ...execution, cancellationRequested: true });
-  await assert.rejects(headless.send('cancelled'), { code: 'headless_execution_inactive' });
-  f.store.save('execution',execution);
-  const grant = f.store.get('headless_grant','headless-grant'); f.store.save('headless_grant',{ ...grant, state: 'revoked' });
-  await assert.rejects(headless.send('revoked'), { code: 'headless_grant_inactive' });
-  f.store.save('headless_grant',grant);
+  const active = (await headless.direct('staged')).receipt;
+  assert.equal(active.executionId, 'business-run');
+  assert.equal(active.runId, 'headless-run');
+  const execution = headless.work.execution;
+  f.journal.save({ ...headless.work, state: 'settled', execution: { ...execution, state: 'completed' } });
+  const direct = (await headless.direct('without-execution')).receipt;
+  assert.equal(direct.executionId, undefined);
+  assert.equal(direct.sender.agentId, 'headless-sender');
   const probe = { ...execution, id: 'probe_headless-setup_1', runId: 'probe-run' };
   f.store.save('execution',probe); f.journal.save({ ...headless.work, id: probe.id, execution: probe });
+  await assert.rejects(headless.direct('probe-direct'), { code: 'headless_probe_forbidden' });
   await assert.rejects(call(headless.connection,'POST','/work/owner-message',{ executionId: probe.id, runId: probe.runId, key: 'probe', payload: { body: 'Must not reach the owner' } }), { code: 'headless_probe_forbidden' });
-  assert.equal(f.store.all('owner_message').length, 1);
+  assert.equal(f.store.all('owner_message').length, 2);
 });
 
 test('owner read acknowledgements survive a lost reply and decision-journal reopen under the original key', async t => {
@@ -294,15 +295,20 @@ test('owner message pagination is complete and its cursors bind unread/read scop
   await assert.rejects(f.ownerApi('GET',`/v1/owner_messages?${new URLSearchParams({limit:'1',status:'read',cursor:first.nextCursor})}`), {code:'invalid_cursor'});
 });
 
-test('the same plugin and CLI message API accepts only the exact active headless run', async t => {
+test('the plugin and CLI both support direct headless owner messages, with exact optional run attribution', async t => {
   const f = await fixture(t), headless = f.headless(), file = join(f.root,'headless-worker.json'), tools=[];
+  f.noHeadlessContractReads = true;
   writeFileSync(file,JSON.stringify(headless.connection),{mode:0o600});
   const close = await plugin.setup({options:{workerContextFile:file},tool:{transform:async fn=>{fn({add:tool=>tools.push(tool)});return{dispose(){}};}},rpc:{register:async()=>({dispose(){}})}}); t.after(close);
   const tool = tools.find(tool=>tool.name==='relay_owner_message');
-  assert.equal(JSON.parse((await tool.execute({key:'headless-plugin',body:'Headless plugin checkpoint'},{sessionID:'ses_headless'})).content).state,'recorded');
+  const invoke = async key => JSON.parse((await tool.execute({key, body:'Headless plugin checkpoint'},{sessionID:'ses_headless'})).content);
+  assert.equal((await invoke('headless-plugin-active')).receipt.runId,'headless-run');
   const payload = join(f.root,'headless-message.json'); writeFileSync(payload,JSON.stringify({body:'Headless CLI checkpoint'}));
   const args=[join(packageDirectory,'src/cli.mjs'),'native','work','owner-message','--context',file,'--key','headless-cli','--file',payload];
-  await assert.rejects(execute(process.execPath,args));
-  assert.equal(JSON.parse((await execute(process.execPath,[...args,'--execution','business-run','--run','headless-run'])).stdout).state,'recorded');
-  assert.equal(f.store.all('owner_message').length,2);
+  await assert.rejects(execute(process.execPath,[...args,'--execution','business-run','--run','wrong-run']));
+  assert.equal(JSON.parse((await execute(process.execPath,[...args,'--execution','business-run','--run','headless-run'])).stdout).receipt.runId,'headless-run');
+  f.journal.save({ ...headless.work, state: 'settled', execution: { ...headless.work.execution, state: 'completed' } });
+  assert.equal((await invoke('headless-plugin-idle')).receipt.runId,undefined);
+  assert.equal(JSON.parse((await execute(process.execPath,args)).stdout).receipt.runId,undefined);
+  assert.equal(f.store.all('owner_message').length,4);
 });

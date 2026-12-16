@@ -45,17 +45,15 @@ export function nativeAttention({ tasks, executions, questions, agents, nodes = 
     title: n.kind === 'run_result' ? `Run result · ${n.scheduleId}` : 'Reminder', summary: n.kind === 'run_result' ? n.summary : n.message,
     ...location(n.nodeId),
     ...(n.kind === 'run_result' ? { scheduleId: n.scheduleId, occurrenceId: n.occurrenceId, resultDigest: n.resultDigest,
-      context: `Scheduled: ${n.intendedAt}. Result recorded: ${n.completedAt}. Run: ${n.occurrenceId}. ` +
-        (n.requesterDelivery ? `Requester delivery: ${n.requesterDelivery.state} (${n.requesterDelivery.reason}). ` : '') +
-        (n.failure ? `Failure: ${n.failure.stage}/${n.failure.code}: ${n.failure.message}. ` : '') +
-        'Execution outcome is not proof of complete business coverage.' } : {}),
+      context: [`Scheduled: ${n.intendedAt}. Recorded: ${n.completedAt}. Run: ${n.occurrenceId}.`,
+        n.requesterDelivery && `Requester delivery: ${n.requesterDelivery.state} (${n.requesterDelivery.reason}).`,
+        n.failure && `Failure: ${n.failure.stage}/${n.failure.code}: ${n.failure.message}`].filter(Boolean).join(' ') } : {}),
     from: 'Relay', stateLabel: n.kind === 'run_result' ? `${n.outcome} · Unread result` : 'Needs acknowledgement', action: 'notification.acknowledge',
-    effect: n.kind === 'run_result' ? 'Mark this result read. This does not approve the work, change the outcome or start a run.' : 'Acknowledge this reminder. No model turn is started.' });
+    effect: n.kind === 'run_result' ? 'Mark this result read.' : 'Acknowledge this reminder.' });
   for (const message of owner_messages.filter(item => item.userId === userId && item.state === 'unread')) inbox.push({
     id: `owner-message:${message.id}`, kind: 'owner_message', entityId: message.id, revision: message.revision,
     title: message.subject, summary: message.body, from: message.sender.name, ...location(message.sender.nodeId),
     senderAgentId: message.sender.agentId, createdAt: message.createdAt, stateLabel: 'Unread message',
-    context: 'Plain agent-authored message. No answer, approval or model continuation is requested.',
     action: 'owner_message.read', effect: 'Mark this message read. Its full text and sender history remain unchanged.' });
   const attention = task => {
     const candidates = executions.filter(e => e.taskId === task.id).sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '') ||

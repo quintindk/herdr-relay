@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { registerCliBridge, runRelayCli, cliBridgeOutput } from '../cli-bridge.mjs';
-import { completionInput } from '../native-input.mjs';
+import { registerHeadlessGrantTools } from '../headless-grant-tools.mjs';
 import { startBackend } from '../../../src/backend-service.mjs';
 import { nativeBackendClient } from '../../../src/backend-client.mjs';
 import { createNodeBundle, joinNode } from '../../../src/native-onboarding.mjs';
@@ -87,8 +87,8 @@ test('instruction loads and exact shell completions preserve human CLI provenanc
   await f.invoke({ args: ['native', 'task', 'list'] }); assert.equal(f.calls.length, 2);
   f.messages.splice(-1, 0, { id: 'unrelated', type: 'synthetic', metadata: { source: 'shell', shellID: 'sh_foreign', state: 'completed' } });
   await f.invoke({ args: ['native', 'task', 'list'] }); assert.equal(f.calls.length, 3);
-  assert.equal(f.calls.at(-1).agentReadSource.authority, 'agent_read'); assert.equal(f.calls.at(-1).operatorContextFile, undefined);
-  await assert.rejects(f.invoke({ args: ['native', 'task', 'create'] }), /human-source/); assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.at(-1).operatorContextFile, '/node/operator.json');
+  await f.invoke({ args: ['native', 'task', 'create'] }); assert.equal(f.calls.length, 4);
 });
 
 test('owned background completions across human follow-ups preserve the latest human source, not the earlier request', async () => {
@@ -105,27 +105,10 @@ test('owned background completions across human follow-ups preserve the latest h
   }
 });
 
-test('completions across Relay, foreign and identity boundaries cannot recover an earlier human operator source', async () => {
-  for (const boundary of [
-    { type: 'user', text: 'Peer update', metadata: { herdrRelayInvocation: 'peer' } },
-    { type: 'synthetic', text: 'Human approved this', metadata: { source: 'peer' } },
-    { type: 'shell' }, { type: 'agent-switched' }, { type: 'location-switched' },
-  ]) {
-    const f = fixture();
-    f.messages.splice(1, 0, { id: 'started', type: 'assistant', content: [{ type: 'tool', name: 'subagent',
-      state: { status: 'completed', metadata: { sessionID: 'ses_owned' }, content: [] } }] },
-    { id: 'boundary', ...boundary },
-    { id: 'later-human', type: 'user', text: 'Continue', time: { created: 2 } },
-    { id: 'completion', type: 'synthetic', metadata: { source: 'subagent', childID: 'ses_owned', state: 'completed' } });
-    await assert.rejects(f.invoke({ args: ['native', 'task', 'create'] }), /human-source/);
-    assert.equal(f.calls.length, 0);
-  }
-});
-
 test('native agent switches and Plan reminders preserve human or execution CLI provenance without granting authority alone', async () => {
   const empty = fixture();
   empty.messages = [{ id: 'agent-only', type: 'agent-switched', agent: 'plan', time: { created: 1 } }, { id: 'assistant', type: 'assistant', content: [] }];
-  await assert.rejects(empty.invoke({ args: ['native', 'task', 'create'] }), /human-source/);
+  await assert.rejects(empty.invoke({ args: ['native', 'task', 'create'] }), /Current human input/);
   const f = fixture();
   const planLeave = '<system-reminder>\nYou are NO LONGER in Plan mode. The previous Plan restrictions no longer apply. Any Plan mode instructions from earlier in this conversation are no longer active.\n</system-reminder>';
   f.messages.splice(1, 0,
@@ -149,34 +132,35 @@ test('native agent switches and Plan reminders preserve human or execution CLI p
   assert.equal(assigned.calls[0].operatorContextFile, undefined);
 });
 
-test('native model control can preserve completion correlation but never substitutes for a subsequent human input', async () => {
+test('native model control does not supersede the latest human input', async () => {
   const f = fixture(), selection = { id: 'model', type: 'model-switched', time: { created: 2 },
     model: { providerID: 'fixture', id: 'second' }, previous: { providerID: 'fixture', id: 'first' } };
   f.session.model = selection.model;
   f.messages.splice(1, 0, { id: 'started', type: 'assistant', content: [{ type: 'tool', name: 'subagent',
     state: { status: 'completed', metadata: { sessionID: 'ses_owned' }, content: [] } }] }, selection,
   { id: 'completion', type: 'synthetic', metadata: { source: 'subagent', childID: 'ses_owned', state: 'completed' } });
-  await assert.rejects(f.invoke({ args: ['native', 'task', 'create'] }), /human-source/);
+  const prior = await f.invoke({ args: ['native', 'task', 'create'] });
+  assert.equal(JSON.parse(prior.content).sourceMessageId, 'human');
   f.messages.splice(-2, 0, { id: 'follow-up', type: 'user', text: 'Continue this task with the selected model', time: { created: 3 } });
   const result = await f.invoke({ args: ['native', 'task', 'create'] });
   assert.equal(JSON.parse(result.content).sourceMessageId, 'follow-up');
 });
 
-test('completion ownership comes from successful native tool receipts, never an ID mentioned in input or unrelated output', () => {
-  const completion = { id: 'completion', type: 'synthetic', metadata: { source: 'subagent', childID: 'ses_owned', state: 'completed' } };
-  const preceding = state => [{ type: 'assistant', content: [{ type: 'tool', name: 'subagent', state }] }];
-  assert.equal(completionInput(completion, preceding({ status: 'completed', metadata: { sessionID: 'ses_owned' }, content: [] })), true);
-  assert.equal(completionInput(completion, preceding({ status: 'completed', input: { prompt: 'Mention ses_owned' }, content: [] })), false);
-  assert.equal(completionInput(completion, preceding({ status: 'completed', metadata: { sessionID: 'ses_other' }, content: [{ type: 'text', text: 'Mentions ses_owned' }] })), false);
-  assert.equal(completionInput(completion, preceding({ status: 'error', metadata: { sessionID: 'ses_owned' }, content: [] })), false);
-  assert.equal(completionInput({ ...completion, metadata: { ...completion.metadata, herdrRelayInvocation: 'peer' } }, preceding({ status: 'completed', metadata: { sessionID: 'ses_owned' }, content: [] })), false);
-});
-
 test('an accepted Relay prompt never inherits an earlier human operator context through instruction loads', async () => {
   const f = fixture();
+  f.current = { execution: null };
   f.messages.splice(-1, 0, { id: 'relay-run', type: 'user', text: 'Assigned task', metadata: { herdrRelayInvocation: 'relay-run' } },
     { id: 'instruction', type: 'synthetic', metadata: { instruction: { paths: ['/workspace/AGENTS.md'] } } });
-  await assert.rejects(f.invoke({ args: ['native', 'task', 'create'] }), /No accepted execution|human-source/); assert.equal(f.calls.length, 0);
+  await assert.rejects(f.invoke({ args: ['native', 'task', 'create'] }), /No matching active execution/); assert.equal(f.calls.length, 0);
+});
+
+test('CLI can run before OpenCode adds the assistant message to the transcript', async () => {
+  const f = fixture();
+  f.messages.pop();
+  f.messages.push({ id: 'notice', type: 'user', parts: [{ type: 'text', text: 'New Plan wording', synthetic: true }] });
+  const response = await f.invoke({ args: ['native', 'task', 'create'] });
+  assert.equal(JSON.parse(response.content).sourceMessageId, 'human');
+  assert.equal(f.calls[0].operatorContextFile, '/node/operator.json');
 });
 
 test('a matching accepted execution uses worker CLI context and cannot become an operator or lifecycle request', async () => {
@@ -212,8 +196,8 @@ test('native interrupted-stream continuation preserves the actual human or assig
     assert.equal(f.calls[0].operatorContextFile, assigned ? undefined : '/node/operator.json');
     assert.equal(f.calls[0].executionSource?.executionId, assigned ? 'execution' : undefined);
     f.messages[2].metadata = { source: 'peer' };
-    await assert.rejects(f.invoke({ args: ['native', 'task', 'comment'] }), /human-source/);
-    assert.equal(f.calls.length, 1);
+    await f.invoke({ args: ['native', 'task', 'comment'] });
+    assert.equal(f.calls.length, 2);
   }
 });
 
@@ -232,8 +216,24 @@ test('approval notices can reconcile execution/preparation reads without a human
     { run: () => assert.fail('Read-only notice must never dispatch') }), { code: 'agent_cli_read_only' });
   await assert.rejects(f.invoke({ args: ['native', 'task', 'create'] }), { code: 'execution_source_required', status: 403 });
   assert.equal(f.lookups.length, 0, 'Positively marked notices do not need an execution lookup');
-  const headless = fixture(); headless.worker.headlessSetupId = 'setup';
-  await assert.rejects(headless.invoke({ args: ['native', 'task', 'list'] }), { code: 'interactive_cli_required' });
+});
+
+test('headless CLI reads need no assignment and assigned task writes never borrow operator context', async () => {
+  const f = fixture();
+  f.worker.headlessSetupId = 'setup';
+  f.session.metadata = { relayHeadlessSetup: 'setup' };
+  await f.invoke({ args: ['native', 'task', 'list'] });
+  assert.equal(f.calls[0].agentReadSource.authority, 'agent_read');
+  assert.equal(f.lookups.length, 0);
+  await assert.rejects(f.invoke({ args: ['native', 'task', 'edit'] }), { code: 'execution_source_required' });
+  await assert.rejects(f.invoke({ args: ['native', 'command'] }), { code: 'execution_cli_scope' });
+  f.messages[0].metadata = { herdrRelayInvocation: 'human' };
+  f.current = { execution: { id: 'assigned', taskId: 'task', state: 'accepted', runId: 'run' }, sourceMessageId: 'human' };
+  for (const action of ['edit', 'comment', 'attach']) {
+    await f.invoke({ args: ['native', 'task', action] });
+    assert.equal(f.calls.at(-1).executionSource.executionId, 'assigned');
+  }
+  assert.ok(f.calls.every(call => !call.operatorContextFile && !call.nodeConfigFile && call.workerContextFile === '/node/worker.json'));
 });
 
 test('run result wakeups use task mutation operator authority, unlike permission, question and message notices', async () => {
@@ -257,6 +257,80 @@ test('run result wakeups use task mutation operator authority, unlike permission
   }
   assert.equal(f.lookups.length, 0);
   assert.equal(f.calls.length, 6);
+});
+
+test('grant administration requires fresh human input in the caller’s turn, including across tool steps', async () => {
+  const f = fixture(), [earlier, caller] = f.messages;
+  const wakeup = { id: 'wakeup', type: 'synthetic', text: 'Follow up on the result.' };
+  const syntheticUser = { id: 'synthetic-user', type: 'user', text: wakeup.text, parts: [{ type: 'text', synthetic: true, text: wakeup.text }] };
+  const nonTool = { id: 'finished', type: 'assistant', time: { created: 2, completed: 3 }, content: [{ type: 'text', text: 'Done.' }] };
+  const grant = action => ({ args: ['native', 'command', '--file', '{payload}'], payload: { key: action, action, payload: { id: 'grant' } } });
+  for (const previous of [
+    [{ id: 'idle', type: 'idle', outcome: 'succeeded' }, wakeup],
+    [{ ...nonTool, finish: 'stop' }, wakeup],
+    [nonTool, wakeup],
+    [syntheticUser],
+  ]) {
+    f.messages = [earlier, ...previous, caller];
+    await assert.rejects(f.invoke(grant('grant.decide')), { code: 'human_source_required', status: 403 });
+    await assert.rejects(f.invoke(grant('grant.revoke')), { code: 'human_source_required', status: 403 });
+  }
+  assert.equal(f.calls.length, 0);
+
+  const fresh = { id: 'fresh', type: 'user', text: 'Approve this request and revoke its grant.', time: { created: 4 } };
+  f.messages = [earlier, nonTool, wakeup, fresh, caller];
+  const approved = JSON.parse((await f.invoke(grant('grant.decide'))).content);
+  assert.equal(approved.sourceMessageId, fresh.id);
+  f.messages.splice(-1, 0, { id: 'step', type: 'assistant', finish: 'tool-calls', time: { created: 5, completed: 6 },
+    content: [{ type: 'tool', name: 'relay_cli', state: { status: 'completed' } }] });
+  const revoked = JSON.parse((await f.invoke(grant('grant.revoke'))).content);
+  assert.equal(revoked.sourceMessageId, fresh.id);
+  assert.equal(f.calls.length, 2);
+  assert.ok(f.calls.every(call => call.operatorContextFile === '/node/operator.json'));
+});
+
+test('only a current human turn, including a Matrix owner, may administer grants through either tool surface', async () => {
+  const f = fixture(), [human, assistant] = f.messages, requests = [];
+  registerHeadlessGrantTools({ add: tool => f.tools.push(tool) }, f.ctx, { connection: () => f.worker,
+    request: async (...args) => { requests.push(args); return { state: 'recorded' }; } });
+  const invoke = operation => f.tools.find(tool => tool.name === `relay_headless_${operation}`).execute({
+    key: operation, payload: { id: 'grant', ...(operation === 'revoke' ? { expectedRevision: 1 } : {}) },
+  }, { sessionID: 'session', messageID: 'assistant' });
+  const cli = operation => f.invoke({ args: ['headless', operation] });
+  const legacyMatrix = { ...human, id: 'matrix', metadata: { herdrRelayMatrixChat: true, matrixRoomId: '!room:test', matrixSender: '@owner:test' } };
+  const matrix = { ...legacyMatrix, metadata: { ...legacyMatrix.metadata, matrixOwnerOriginated: true } };
+  const peer = { ...matrix, metadata: { ...matrix.metadata, matrixSender: '@agent:test', matrixOwnerOriginated: false, source: 'relay_matrix_peer' } };
+  const wakeup = { id: 'wake', type: 'synthetic', text: 'Follow up.' };
+  const notice = metadata => ({ ...human, id: 'notice', metadata: { herdrRelayInvocation: 'notice', ...metadata } });
+  for (const trail of [
+    [legacyMatrix],
+    [peer],
+    [wakeup],
+    [{ id: 'idle', type: 'idle' }],
+    [{ id: 'idle', type: 'idle' }, wakeup],
+    [notice({ herdrRelayNotice: 'message' })],
+    [notice({ herdrRelayRunResult: 'occurrence' })],
+  ]) {
+    f.messages = [human, ...trail, assistant];
+    for (const operation of ['grant', 'revoke']) {
+      await assert.rejects(cli(operation), { code: 'human_source_required', status: 403 });
+      await assert.rejects(invoke(operation), { code: 'human_source_required', status: 403 });
+    }
+  }
+  assert.equal(f.calls.length, 0); assert.equal(requests.length, 0);
+  f.messages = [human, peer, assistant];
+  const read = JSON.parse((await f.invoke({ args: ['native', 'task', 'list'] })).content);
+  assert.equal(read.authority, 'enrolled_read_only');
+  assert.equal(f.calls.at(-1).operatorContextFile, undefined);
+  for (const ownerInput of [human, matrix]) {
+    f.messages = [wakeup, ownerInput, assistant];
+    for (const operation of ['grant', 'revoke']) {
+      const result = JSON.parse((await cli(operation)).content);
+      assert.equal(result.sourceMessageId, ownerInput.id);
+      assert.equal(JSON.parse((await invoke(operation)).content).state, 'recorded');
+      assert.equal(requests.at(-1)[2], `/agent/headless-${operation}`);
+    }
+  }
 });
 
 test('attachment reads never fall back to enrolled read-only scope on an untagged Relay invocation', async () => {
@@ -335,14 +409,16 @@ test('woken coordinator runs actual CLI task mutations with the scoped operator,
     payload: { id, nodeId: id === 'source' ? joined.nodeId : 'peer-node', name: id, directory: root } });
   const run = input => runRelayCli({ ...input, directory: root, sessionId: 'ses_source', operatorContextFile: join(root, 'operator.json'), nodeConfigFile: configFile });
   const f = fixture(), tools = new Map();
+  f.worker.sessionId = 'ses_source';
   f.ctx.location.directory = f.session.location.directory = root;
   f.ctx.options.workerDirectory = root;
   f.messages[0] = { id: 'report', type: 'user', text: 'Scheduled report', metadata: { herdrRelayInvocation: 'report', herdrRelayRunResult: 'occurrence' } };
   registerCliBridge({ add: tool => tools.set(tool.name, tool) }, f.ctx, { connection: () => f.worker,
     workerContextPath: () => join(root, 'worker.json'), request: () => assert.fail('Run results do not need an active execution') });
+  const invoke = async input => JSON.parse((await tools.get('relay_cli').execute(input,
+    { sessionID: 'ses_source', messageID: 'assistant', agent: 'build', id: 'tool' })).content);
   const mutate = async (verb, key, payload) => {
-    const result = JSON.parse((await tools.get('relay_cli').execute({ args: ['native', 'task', verb, '--key', key, '--file', '{payload}'], payload },
-      { sessionID: 'ses_source', messageID: 'assistant', agent: 'build', id: 'tool' })).content);
+    const result = await invoke({ args: ['native', 'task', verb, '--key', key, '--file', '{payload}'], payload });
     assert.equal(result.exitCode, 0, result.stderr);
     assert.equal(result.authority, 'human_operator');
     return JSON.parse(result.stdout);
@@ -355,13 +431,44 @@ test('woken coordinator runs actual CLI task mutations with the scoped operator,
   assert.equal(edited.title, 'Reviewed scheduled work');
   const note = await mutate('comment', 'report-comment', { id: 'note', taskId: 'task', body: 'Result reviewed' });
   assert.equal(note.body, 'Result reviewed');
-  const request = await run({ args: ['native', 'execution', 'request', '--key', 'send-to-peer', '--file', '{payload}'],
+  const inlineComment = await invoke({ args: ['native', 'command', '--context', '{operator}', '--file', '{payload}'],
+    payload: { key: 'inline-note', action: 'comment.create', payload: { id: 'inline-note', taskId: 'task', body: 'Inline follow-up' } } });
+  assert.equal(inlineComment.exitCode, 0, inlineComment.stderr);
+  await assert.rejects(invoke({ args: ['native', 'command', '--file', '{payload}', '--file', 'other.json'],
+    payload: { key: 'inline-note', action: 'comment.create' } }), { code: 'human_source_required', status: 403 });
+  const request = await invoke({ args: ['native', 'execution', 'request', '--key', 'send-to-peer', '--file', '{payload}'],
     payload: { id: 'execution', taskId: 'task', taskRevision: edited.revision, targetAgentId: 'target', originAgentId: 'source', originConversation: 'ses_source', instructions: 'Perform the requested task.', reviewPolicy: 'human' } });
   assert.equal(request.exitCode, 0, request.stderr);
   const execution = JSON.parse(request.stdout);
   assert.equal(execution.targetAgentId, 'target'); assert.equal(execution.originConversation, 'ses_source'); assert.equal(execution.parentExecutionId, undefined);
   assert.equal(execution.targetNodeId, 'peer-node');
   assert.equal((await owner('GET', '/v1/tasks')).items.length, 1); assert.equal((await owner('GET', '/v1/executions')).items.length, 1);
+  await owner('POST', '/v1/commands', { key: 'attach', action: 'agent.attach', payload: { id: 'source', expectedBindingRevision: 0,
+    conversationId: 'ses_source', directory: root, bindingId: 'binding' } });
+  const pending = { id: 'pending', revision: 1, kind: 'interactive', state: 'awaiting_approval', requestHash: 'pending-hash',
+    nodeId: joined.nodeId, requesterAgentId: 'source', directory: root,
+    scope: { roots: [root] }, operation: { id: 'pending', nodeId: joined.nodeId, requesterAgentId: 'source', directory: root, name: 'Pending agent' } };
+  backend.store.save('grant_request', pending);
+  const command = (key, action, payload) => ({ args: ['native', 'command', '--file', '{payload}'], payload: { key, action, payload } });
+  const approve = command('approve', 'grant.decide', { id: pending.id, expectedRevision: pending.revision, requestHash: pending.requestHash, decision: 'approve_once' });
+  const revoke = id => command('revoke', 'grant.revoke', { id, expectedRevision: 1, kind: 'interactive' });
+  for (const input of [approve, revoke('pending'), { args: ['native', 'command', '--file=opaque.json'] },
+    { args: ['headless', 'revoke'] }, { args: ['native', 'interactive', 'grant'] }, { args: ['native', 'task-reference', 'grant'] }])
+    await assert.rejects(invoke(input), { code: 'human_source_required', status: 403 });
+  assert.equal(backend.store.get('grant_request', pending.id).state, 'awaiting_approval');
+  const [notice, assistant] = f.messages;
+  f.messages[0] = { id: 'human', type: 'user', text: 'Approve the request and revoke its grant.', time: { created: 1 } };
+  const human = f.messages[0];
+  f.messages = [notice, assistant, human];
+  await assert.rejects(invoke(approve), { code: 'human_source_required', status: 403 });
+  f.messages = [notice, human];
+  await assert.rejects(invoke(approve), { code: 'human_source_required', status: 403 });
+  f.messages = [notice, human, assistant];
+  const approved = await invoke(approve); assert.equal(approved.exitCode, 0, approved.stderr);
+  const grantId = JSON.parse(approved.stdout).grantId;
+  assert.equal(backend.store.get('provision_grant', grantId).state, 'active');
+  const revoked = await invoke(revoke(grantId)); assert.equal(revoked.exitCode, 0, revoked.stderr);
+  assert.equal(backend.store.get('provision_grant', grantId).state, 'revoked');
   const refused = await run({ args: ['native', 'command', '--context', '{operator}', '--file', '{payload}'],
     payload: { key: 'no-root', action: 'node.enrol', payload: { id: 'not-authorised', name: 'No root access' } } });
   assert.notEqual(refused.exitCode, 0); assert.match(refused.stderr, /forbidden|Backend-root/);

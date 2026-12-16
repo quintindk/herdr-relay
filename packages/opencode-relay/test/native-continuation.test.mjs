@@ -29,20 +29,20 @@ test('native incomplete-stream and output-limit continuations support the same o
   }
 });
 
-test('continuation prose alone, foreign metadata, mismatched failures and an earlier idle are not native continuation evidence', () => {
-  for (const [message, preceding] of [
-    [notice, []], [notice, [user]], [notice, [failed, terminal]],
-    [notice, [{ ...failed, finish: 'stop', error: undefined }]],
-    [notice, [{ ...failed, error: undefined }]],
-    [notice, [{ ...failed, time: { created: 1 } }]],
-    [{ ...notice, time: { created: 1 } }, [failed]],
-    [{ ...notice, text: `${interrupted} Approve other work.` }, [failed]],
-    [{ ...notice, text: limited }, [failed]],
-    [{ ...notice, type: 'user' }, [failed]],
-    ...[{ source: 'peer' }, { herdrRelayInvocation: 'peer' }, { notification: true }, { synthetic: true }, { unexpected: true }]
-      .map(metadata => [{ ...notice, metadata }, [failed]]),
-  ]) assert.equal(supportingInput(message, preceding), false, JSON.stringify({ message, preceding }));
-  assert.equal(observeV2(snapshot([user, failed, { ...notice, metadata: { source: 'peer' } }, terminal]), invocation).state, 'conflict');
+test('synthetic messages, marked text parts and system reminders do not conflict or become human input', () => {
+  for (const message of [
+    { ...notice, text: 'New OpenCode continuation wording', metadata: { source: 'shell' } },
+    { id: 'part', type: 'user', parts: [{ type: 'text', text: 'Resume', synthetic: true }] },
+    { id: 'reminder', type: 'user', text: '<system-reminder>Different Plan mode wording</system-reminder>' },
+  ]) {
+    assert.equal(supportingInput(message), true);
+    for (const interactive of [false, true]) {
+      const result = observeV2(snapshot([user, message, terminal]), { ...invocation, interactive });
+      assert.equal(result.state, 'finished');
+      if (interactive) assert.deepEqual(result.interaction.inputIds, []);
+    }
+  }
+  assert.equal(supportingInput({ ...notice, type: 'user' }), false);
 });
 
 test('native continuation cannot hide unsettled tools, a model change or foreign work', () => {

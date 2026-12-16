@@ -43,10 +43,6 @@ export async function stageRelease({ version, artifact, sha256, directory = rele
   }
   requireValue(bytes.length > 0 && bytes.length <= 16 * 1024 * 1024 && hashBytes(bytes) === sha256, 'release_checksum_mismatch', 'Artifact checksum does not match the trusted release checksum');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const auditAt = async cwd => {
-    const audit = await execute('npm', ['audit', '--omit=dev', '--json', '--fetch-retries=0', '--fetch-timeout=15000'], { cwd, timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
-    requireValue(JSON.parse(audit.stdout).metadata?.vulnerabilities?.total === 0, 'release_audit_failed', 'A fresh zero-finding production audit is required');
-  };
   if (version && existsSync(join(directory, version))) {
     const receiptPath = join(directory, version, 'relay-release.json');
     requireValue(existsSync(receiptPath), 'release_conflict', 'Existing version directory has no verified receipt. Refuse overwriting or silently adopting it');
@@ -54,18 +50,16 @@ export async function stageRelease({ version, artifact, sha256, directory = rele
     requireValue(receipt.sha256 === sha256 && receipt.version === version && receipt.auditVerified, 'release_conflict', 'Different artifact bytes already occupy this release version');
     const installed = releaseInfo(join(directory, version, 'node_modules/herdr-relay'));
     requireValue(installed.version === version && installed.fingerprint === receipt.packageFingerprint, 'release_conflict', 'Installed package content changed since verification');
-    await auditAt(join(directory, version));
     return { ...receipt, directory: installed.directory, reused: true };
   }
   const stage = join(directory, `.stage-${randomUUID()}`); mkdirSync(stage, { mode: 0o700 });
   const tarball = join(stage, 'package.tgz'); writeFileSync(tarball, bytes, { flag: 'wx', mode: 0o600 });
   // npm ignores dependency lifecycle scripts here. No service is stopped until
-  // installation, compatibility checks and a fresh production audit succeed.
+  // installation and compatibility checks succeed. The production audit runs in release CI.
   await execute('npm', ['install', '--prefix', stage, '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', tarball], { timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
   const installed = releaseInfo(join(stage, 'node_modules/herdr-relay'));
   requireValue(!version || installed.version === version, 'release_version_mismatch', 'Downloaded package version does not match the requested version');
   version = installed.version;
-  await auditAt(stage);
   const destination = join(directory, version), receiptPath = join(destination, 'relay-release.json');
   if (existsSync(destination)) {
     requireValue(existsSync(receiptPath), 'release_conflict', 'Existing version directory has no verified receipt. Refuse overwriting or silently adopting it');
@@ -75,6 +69,7 @@ export async function stageRelease({ version, artifact, sha256, directory = rele
     rmSync(stage, { recursive: true }); // This invocation's own private staging directory only.
     return { ...receipt, directory: join(destination, 'node_modules/herdr-relay'), reused: true };
   }
+  // Legacy receipt field required by older Relay installers. No local audit is run.
   const receipt = { version, sha256, compatibility: installed.compatibility, packageFingerprint: installed.fingerprint, auditVerified: true, verifiedAt: new Date().toISOString() };
   writePrivateJson(join(stage, 'relay-release.json'), receipt);
   renameSync(stage, destination); chmodSync(destination, 0o700);

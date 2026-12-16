@@ -1,5 +1,6 @@
 import { now, requireValue } from './protocol.mjs';
-import { headlessRunAuthority, headlessProbeId } from './headless-setup-contract.mjs';
+import { isHeadlessProbe } from './headless-setup-contract.mjs';
+import { isHeadlessWorker } from './agent-lifecycle.mjs';
 
 const fields = (value, allowed, required) => requireValue(value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => allowed.includes(key)) && required.every(key => Object.hasOwn(value, key)),
@@ -28,12 +29,17 @@ export function applyOwnerMessage(store, actor, action, p, { created, changed })
     requireValue(sender.ownerId === store.owner && sender.conversationId === p.sourceConversationId,
       'stale_binding', 'Only the exact sending conversation may message its owner', 409);
     let execution;
-    if (sender.headlessSetupId) {
+    if (isHeadlessWorker(sender)) {
       if (p.executionId !== undefined || p.runId !== undefined) {
-        const authority = headlessRunAuthority(store, actor, p);
-        requireValue(authority.agent.id === sender.id && authority.execution.id !== headlessProbeId(authority.setup),
+        requireValue(typeof p.executionId === 'string' && typeof p.runId === 'string',
+          'invalid_owner_message', 'Execution and run metadata must be supplied together');
+        requireValue(!isHeadlessProbe(p.executionId, sender.headlessSetupId),
           'headless_probe_forbidden', 'Readiness cannot send real owner messages', 403);
-        execution = authority.execution;
+        execution = store.get('execution', p.executionId);
+        requireValue(execution.targetAgentId === sender.id && execution.targetNodeId === actor.id && execution.runId === p.runId &&
+          (!execution.targetConversationId || execution.targetConversationId === sender.conversationId) &&
+          execution.bindingId && (!sender.bindingId || sender.bindingId === execution.bindingId),
+        'headless_execution_inactive', 'Execution metadata must match the sender and run', 403);
       }
     } else requireValue(sender.standingGrant && sender.mode === 'interactive' && sender.bindingId &&
       sender.bindingRevision === p.sourceBindingRevision && p.executionId === undefined && p.runId === undefined,

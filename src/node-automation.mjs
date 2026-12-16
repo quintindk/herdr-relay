@@ -3,6 +3,8 @@ import { installLocalSchedule, tickLocalSchedules } from './node-schedules.mjs';
 import { reconcileObservationConflict } from './native-observation-recovery.mjs';
 import { abandonedWork, hasActiveNoticeForBinding, hasBackendExecution, reservesBinding } from './node-journal.mjs';
 import { deferSnapshot, saveIncompleteSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
+import { checkWaitingExecution, peerOutcomes } from './node-execution.mjs';
+import { childTerminal, peerExecutions, scheduledWaitAvailable } from './collaboration.mjs';
 
 export const DEFAULT_OCCURRENCE_CONFLICT_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_OCCURRENCE_OBSERVATION_TIMEOUT_MS = 60_000;
@@ -37,7 +39,7 @@ export function reconcileScheduleDefinitions(journal, clock = Date.now()) {
         const value = { ...JSON.parse(local.data), state: 'transferring' };
         journal.db.prepare('UPDATE schedules SET data=? WHERE id=?').run(JSON.stringify(value), schedule.id);
       }
-      const outstanding = journal.db.prepare("SELECT 1 FROM occurrences WHERE schedule_id=? AND state IN ('pending','admitted','uncertain','waiting_question') LIMIT 1").get(schedule.id);
+      const outstanding = journal.db.prepare("SELECT 1 FROM occurrences WHERE schedule_id=? AND state IN ('pending','admitted','uncertain','waiting_question','waiting_continuation') LIMIT 1").get(schedule.id);
       if (!outstanding) {
         journal.queue({ key: `transfer-fenced:${schedule.id}:${schedule.revision}`, action: 'schedule.transfer_fenced',
           payload: { id: schedule.id, expectedRevision: schedule.revision } });
@@ -95,7 +97,7 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
   reconcileScheduleDefinitions(journal, clock);
   tickLocalSchedules(journal, clock);
   await reconcileRefusedFailures(journal, api);
-  for (const row of journal.db.prepare("SELECT data FROM occurrences WHERE state IN ('pending','admitted','uncertain','waiting_question') ORDER BY id").all()) {
+  for (const row of journal.db.prepare("SELECT data FROM occurrences WHERE state IN ('pending','admitted','uncertain','waiting_question','waiting_continuation') ORDER BY id").all()) {
     let snapshotScope;
     try {
     let occurrence = JSON.parse(row.data);
@@ -213,6 +215,16 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
     if (work?.execution.cancellationRequested && !work.invocation) {
       settleCancellation(work.observation?.state === 'finished' ? work.observation : null); continue;
     }
+    if (occurrence.state === 'waiting_continuation' && work?.execution.state === 'failed') {
+      journal.archive(work);
+      journal.save({ ...work, state: 'settled' });
+      saveOccurrence('failed', { reason: work.execution.failure?.reason, evidence: work.execution.failure?.evidence });
+      continue;
+    }
+    if (occurrence.state === 'waiting_continuation' && ['waiting_children', 'waiting_time'].includes(work?.execution.state) && !work.execution.cancellationRequested) {
+      if (api) await checkWaitingExecution(journal, api, work.execution, clock);
+      continue;
+    }
     const snapshotKey = `occurrence:${occurrence.id}`;
     const backedOff = () => snapshotBackedOff(journal, snapshotKey, clock, snapshotScope);
     // Snapshot backoff suppresses native reads, never the conflict deadline.
@@ -286,7 +298,7 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       settleCancellation(observation);
       continue;
     }
-    if (occurrence.state === 'waiting_question') {
+    if (['waiting_question', 'waiting_continuation'].includes(occurrence.state)) {
       if (!api || work.execution.cancellationRequested) continue;
       let execution = work.execution;
       let receipt = work.continuationCommandKey && journal.receipt(work.continuationCommandKey);
@@ -305,9 +317,12 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       }
       if (receipt?.state !== 'recorded') continue;
       execution = receipt.receipt;
-      const question = await api('GET', `/v1/questions/${encodeURIComponent(execution.answerQuestionId)}`);
+      const answer = execution.answerQuestionId === execution.continuationId ?
+        (await api('GET', `/v1/questions/${encodeURIComponent(execution.answerQuestionId)}`)).answer : null;
+      const children = execution.childContinuationId === execution.continuationId && execution.childExecutionIds?.length ?
+        await Promise.all(execution.childExecutionIds.map(id => api('GET', `/v1/executions/${encodeURIComponent(id)}`))) : [];
       journal.archive(work);
-      work = journal.save({ ...work, execution, answer: question.answer, invocation: null, observation: null, interruption: null,
+      work = journal.save({ ...work, execution, answer, children, invocation: null, observation: null, interruption: null,
         staged: null, state: 'pending', continuationCommandKey: null, conflictAt: null });
       recoveredObservation = undefined;
       saveOccurrence('pending');
@@ -407,7 +422,10 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
       const invocation = { runId: work.execution.runId, messageId: `msg_${digest([occurrence.id, work.execution.runId])}`, priorMessageIds: snapshot.messages.map(message => message.id),
         ...(snapshot.passiveShellIds?.length ? { priorShellIds: snapshot.passiveShellIds } : {}),
         ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: now(), prompt:
-          `Relay ${work.answer ? 'scheduled continuation' : 'local occurrence'} ${occurrence.id}.\n${occurrence.definition.instructions}\n${work.answer ? `Answer: ${work.answer.body}\n` : ''}${binding.workerInstructions?.(work.execution) ?? ''}` };
+          `Relay ${fresh.continuationId ? 'scheduled continuation' : 'local occurrence'} ${occurrence.id}, run ${fresh.runId}.\n` +
+          `${occurrence.definition.instructions}\n${work.answer ? `Answer: ${work.answer.body}\n` : ''}` + peerOutcomes(work.children) +
+          (fresh.timeContinuationId && fresh.timeContinuationId === fresh.continuationId ? `Delayed continuation: ${fresh.delayReason}\n` : '') +
+          (binding.workerInstructions?.({ ...fresh, allowDelegation: fresh.allowDelegation || fresh.headlessScheduled }) ?? '') };
       work = journal.save({ ...work, invocation, state: 'intent' }); saveOccurrence('admitted', recoveredAdmission());
       if (abandonedWork(journal.work(work.id))) continue;
       try { await binding.native.send(invocation); }
@@ -453,6 +471,24 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
     const fail = reason => settleFailedOccurrence(reason, { observation, failure: observation.failure,
       evidence: `Native terminal ${observation.messageId}, run ${work.execution.runId}, outcome ${observation.outcome}` });
     if (observation.outcome !== 'succeeded') { fail(`native_${observation.outcome}`); continue; }
+    let childIds = work.staged?.kind === 'children' ? work.staged.payload.childExecutionIds : null;
+    if (api && work.execution.headlessScheduled && work.staged?.kind === 'result') {
+      const peers = await peerExecutions(api, work.id);
+      if (peers.some(child => !childTerminal(child))) childIds = peers.map(child => child.id);
+    }
+    if (childIds || work.staged?.kind === 'delay') {
+      if (!scheduledWaitAvailable(work.execution)) { fail('scheduled_wait_limit'); continue; }
+      journal.transaction(() => {
+        const { id, revision, runId } = work.execution;
+        journal.queue({ key: `schedule-wait:${digest([id, runId, work.staged, childIds])}`,
+          action: childIds ? 'execution.wait_children' : 'execution.delay', payload: {
+            id, expectedRevision: revision, ...(childIds ? { childExecutionIds: childIds } : work.staged.payload),
+          } });
+        journal.save({ ...work, observation, state: 'settled_waiting' });
+        saveOccurrence('waiting_continuation');
+      });
+      continue;
+    }
     if (work.staged?.kind === 'question') {
       journal.transaction(() => {
         journal.queue({ key: `schedule-question:${occurrence.id}:${work.execution.runId}:${work.staged.key}`, action: 'schedule.ask', payload: {

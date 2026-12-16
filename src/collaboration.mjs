@@ -1,5 +1,12 @@
 import { canonical, requireValue } from './protocol.mjs';
 
+export const MAX_SCHEDULED_AUTOMATIC_WAITS = 32;
+export const scheduledWaitAvailable = execution => !execution.headlessScheduled || (execution.automaticWaitCount ?? 0) < MAX_SCHEDULED_AUTOMATIC_WAITS;
+export const DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS = 15 * 60;
+export const childWaitExpired = (execution, clock = Date.now()) => Boolean(execution.headlessScheduled &&
+  clock >= (execution.childWaitDeadline ? Date.parse(execution.childWaitDeadline) :
+    Date.parse(execution.updatedAt) + DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS * 1000));
+
 export const collaborationSchema = {
   type: 'object', properties: {
     peerAgentIds: { type: 'array', minItems: 1, maxItems: 16, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 256 } },

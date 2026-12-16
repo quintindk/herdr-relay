@@ -307,12 +307,13 @@ test('broadcast creation does not attach until this TUI selects it, and disposal
   f.stop(); assert.equal(f.events.size, 0); assert.equal(f.cleared, true);
 });
 
-test('new-chat continuity survives Home and native creation arriving after route selection', async t => {
+test('new-chat continuity survives Home, server reconnect and creation arriving after route selection', async t => {
   const f = fixture(t);
   let confirmations = 0;
   f.enrolments[0].matrixAvailable = true;
   f.confirm = async () => { confirmations++; return true; };
   f.session = 'ses_old'; await setImmediate();
+  f.events.get('server.connected')();
   f.session = null; f.track(null);
   f.session = 'ses_new'; f.track('ses_new');
   await setImmediate();
