@@ -1,7 +1,7 @@
 export const SIMPSONS_POOL = Object.freeze([
   'bart', 'marge', 'moe', 'flanders',
   'milhouse', 'ralph', 'nelson', 'krusty', 'wiggum',
-  'apu', 'burns', 'scorpio', 'troy', 'lionel', 'frink', 'hibbert', 'nick', 'gil',
+  'apu', 'burns', 'scorpio', 'troy', 'lionel', 'hibbert', 'nick', 'gil',
   'duffman', 'moleman', 'snake', 'kent', 'kang', 'kodos', 'chalmers', 'jasper',
   'abe', 'selma', 'patty', 'martin', 'lou', 'eddie', 'fattony', 'itchy',
   'scratchy', 'maggie', 'herb', 'mona',
