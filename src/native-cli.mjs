@@ -23,6 +23,7 @@ import { relocateInteractive } from './native-agent-relocation.mjs';
 import { executionCliInvocation, readOnlyCliInvocation, nativeCliCollections } from './native-cli-surface.mjs';
 import { attachTaskFile, listTaskAttachments, downloadTaskAttachment, detachTaskAttachment } from './task-attachments-cli.mjs';
 import { withinRoots } from './interactive-contract.mjs';
+import { memoryHelp, nativeMemoryCli } from './native-memory-cli.mjs';
 
 function executionFileScope(context, contextPath) {
   const active = process.env.RELAY_CLI_WORKSPACE_DIR ? resolve(process.env.RELAY_CLI_WORKSPACE_DIR) : undefined;
@@ -81,6 +82,7 @@ export const nativeHelp = `herdr-relay native (Tasks and Collaboration)
   schedule result-notifications ID --revision N --inbox true|false --requester true|false --key KEY
     Run results go to the Inbox and the online requester.
   work read|submit|ask|... --context WORKER_JSON --execution ID --run ID [--key KEY] [--file PAYLOAD_JSON]
+${memoryHelp}
   board [--context OWNER_JSON] [--json]  [Tasks, Agents, Inbox, Grants, Schedules]
   command --file COMMAND_JSON  [advanced native {key,action,payload}]
 Set --context or RELAY_NATIVE_CONTEXT for backend commands.
@@ -113,6 +115,7 @@ export async function main(args) {
     const { main: worker } = await import('./node-worker-cli.mjs');
     return worker(args.slice(1));
   }
+  if (args[0] === 'memory') return nativeMemoryCli(args.slice(1));
   if (await nativeAdmin(args)) return;
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     ...Object.fromEntries(['context', 'file', 'key', 'revision', 'reason', 'cron', 'timezone', 'limit', 'cursor', 'config', 'directory', 'session', 'transport', 'service-registration', 'config-dir', 'evidence-file', 'name', 'agent', 'generation', 'reference', 'scope', 'inbox', 'requester', 'from-directory', 'preview-hash', 'output', 'mime', 'status', 'matrix-username', 'username'].map(k => [k, { type: 'string' }])),
@@ -304,6 +307,7 @@ export async function main(args) {
         requireValue(process.stdin.isTTY && process.stdout.isTTY, 'terminal_required', 'Interactive board requires a TTY, or use --json');
         const { watchTaskBoardInk } = await import('./task-board-ink.mjs');
         await watchTaskBoardInk(board.read, { inspectTask: board.inspectTask, detailTask: board.detailTask, detailRoutine: board.detailRoutine,
+          listMemories: board.listMemories, searchMemories: board.searchMemories, approveMemory: board.approveMemory, pinMemory: board.pinMemory, deleteMemory: board.deleteMemory,
           detailAgent: board.detailAgent, statusTask: board.statusTask, reviewTask: board.reviewTask, detailInbox: board.detailInbox,
            decideInbox: board.decideInbox, markInboxRead: board.markInboxRead, pendingDecisions: board.pendingDecisions, dispatchTask: board.dispatchTask,
            prepareHandback: board.prepareHandback, handbackTask: board.handbackTask,

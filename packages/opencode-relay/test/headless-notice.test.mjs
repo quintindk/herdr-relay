@@ -19,6 +19,7 @@ test('the plugin context hook handles idle managed notice turns and enables peer
   const worker = { agentId: 'headless', headlessSetupId: 'setup', sessionId: 'ses_worker', socketPath: join(root, 'node.sock'), token: 'fixture-worker' };
   const model = { providerID: 'fixture', id: 'model' }, bindingId = 'binding-worker';
   const setup = { id: worker.headlessSetupId, agentId: worker.agentId, sessionId: worker.sessionId, directory: root, bindingId, state: 'ready' };
+  const activeBinding = { id: bindingId, agentId: worker.agentId, headlessSetupId: setup.id, identity: { sessionId: worker.sessionId } };
   const grant = { model, permissions: { mcp: true, shell: true } };
   store.save('agent', { id: worker.agentId, nodeId: node.id, ownerId: owner.id, name: 'Headless', mode: 'headless', headlessSetupId: setup.id,
     conversationId: worker.sessionId, bindingId, revision: 1 });
@@ -26,10 +27,14 @@ test('the plugin context hook handles idle managed notice turns and enables peer
   const api = async (method, path, body) => {
     if (method === 'POST' && path === '/v1/commands') return store.command(node, body);
     if (path === `/v1/headless_setups/${setup.id}/authority`) return { setup, grant };
+    if (method === 'GET' && path === `/v1/memories/boot-context?agentId=${worker.agentId}`) {
+      return { effectiveMemoryInject: 'pinned', block: '- Shared memory' };
+    }
     if (path.startsWith('/v1/messages/')) return store.get('message', path.split('/').at(-1));
     assert.fail(`Unexpected API request: ${method} ${path}`);
   };
-  const service = await startNodeService({ journal, api, socketPath: worker.socketPath, workers: [worker], getBackendFeatures: () => ({ agentMessageReplies: true }) });
+  const service = await startNodeService({ journal, api, socketPath: worker.socketPath, workers: [worker],
+    resolveActiveBinding: id => id === worker.agentId ? activeBinding : null, getBackendFeatures: () => ({ agentMessageReplies: true }) });
   t.after(async () => { await service.close(); journal.close(); store.close(); rmSync(root, { recursive: true, force: true }); });
   const contextFile = join(root, 'worker.json'); writeFileSync(contextFile, JSON.stringify(worker), { mode: 0o600 });
   const tools = new Map(), hooks = new Map(), permissions = [];
@@ -46,16 +51,18 @@ test('the plugin context hook handles idle managed notice turns and enables peer
   const ownerMessage = cmd(owner, 'owner-message', 'message.send', { id: 'owner-incoming', recipientAgentId: worker.agentId, body: 'Owner update.' });
   journal.reconcileSnapshot(store.snapshot());
   const run = { sessionID: worker.sessionId };
-  const available = ['relay_message_send', 'relay_owner_message', 'relay_agents', 'relay_cli', 'relay_interactive_spawn'];
+  const available = ['relay_message_send', 'relay_owner_message', 'relay_agents', 'relay_cli', 'relay_interactive_spawn',
+    'relay_memory_put', 'relay_memory_search', 'relay_memory_list', 'relay_memory_delete'];
   const denied = ['relay_mcp_call', 'relay_mcp_tools', 'relay_shell_call', 'relay_headless_permissions', 'relay_review_child', 'connector_fetch', 'shell'];
-  await tickAgentNotices(journal, api, async () => ({ id: bindingId, agentId: worker.agentId, headlessSetupId: setup.id,
-    identity: { sessionId: worker.sessionId }, observe: () => ({ state: 'finished', outcome: 'succeeded' }),
+  await tickAgentNotices(journal, api, async () => ({ ...activeBinding, observe: () => ({ state: 'finished', outcome: 'succeeded' }),
     native: { snapshot: async () => ({ idle: true, inbox: [], messages: [] }), send: async invocation => {
       const event = { ...run, system: [], model, messages: [{ id: invocation.messageId, role: 'user', content: [{ type: 'text', text: invocation.prompt }] }],
         tools: Object.fromEntries([...available, ...denied].map(id => [id, tools.get(id) ?? {}])) };
       await hooks.get('context')(event);
       assert.deepEqual(Object.keys(event.tools), available);
-      assert.deepEqual(event.system, [], 'an idle notice must not start the scheduled job');
+      assert.equal(event.system.length, 2, 'an idle notice gets memory instructions but must not start the scheduled job');
+      assert.match(event.system[0].text, /^Operational memory:/);
+      assert.deepEqual(event.system[1], { type: 'text', text: '- Shared memory' });
       assert.deepEqual(permissions.at(-1)[0], { action: '*', resource: '*', effect: 'deny' });
       assert.ok(!permissions.at(-1).some(rule => denied.includes(rule.action) && rule.effect === 'allow'));
       if (invocation.prompt.includes(peer.body)) {

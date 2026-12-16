@@ -89,6 +89,7 @@ export const KNOWN_ERROR_CODES = new Set(`
   invalid_task_lookup invalid_task_reference invalid_timezone invalid_topic invalid_transfer invalid_transport invalid_upgrade_record invalid_user
   invalid_worker_context invalid_worker_transport invalid_workspace_label invalid_worktree job_contract_changed job_contract_missing
   legacy_cli_not_supported maintenance maintenance_active mcp_namespace_conflict mcp_permission_alias_forbidden message_delivery_ineligible
+  memory_content_too_long memory_secret_rejected
   message_fanout_limit message_publication_pending message_queue_full message_reply_not_authorised missing_access_credentials model_connection_changed
   model_connection_unavailable model_integration_mismatch model_unavailable monitor_expired monitor_not_expired
   native_create_uncertain native_decision_inspection_unavailable native_delivery_uncertain native_delivery_unproven native_disconnected
@@ -185,17 +186,18 @@ export function httpSpanName(method, route, role) {
 
 const COLLECTION_ROUTES = new Set(('tasks task_attachments task_reference_grants review_grants grant_requests grant_decisions ' +
   'executions questions agents nodes comments schedules occurrences notifications monitor_results artifacts provision_grants ' +
-  'provision_requests headless_grants headless_setups messages owner_messages').split(' '));
+  'provision_requests headless_grants headless_setups memories messages owner_messages').split(' '));
 const STATIC_ROUTES = new Set(['info', 'identity', 'snapshot', 'task-identity', 'activity', 'references', 'events', 'commands',
   'interactive-repair-preview', 'grants/ui-session', 'node-credentials', 'node-credentials/rotate', 'node-bootstrap',
-  'headless/read', 'run-result-messages/take']);
+  'headless/read', 'run-result-messages/take', 'memories/search', 'memories/boot-context']);
 
 // Exact node-service.mjs paths, not arbitrary actions after /agent or /work.
 const NODE_ROUTES = new Set([
   ...`agents answer comments forward headless-access headless-connections headless-contract-preview headless-contract-request
     headless-grant headless-grants headless-revoke headless-setup headless-status interactive-cancel interactive-context
     interactive-dispatch interactive-driver interactive-grants interactive-prepare interactive-reconcile-apply interactive-reconcile-preview
-    interactive-repair-preview interactive-repair-request interactive-status message messages message-send native-api notifications
+    interactive-repair-preview interactive-repair-request interactive-status memory-boot-context memory-delete memory-list memory-put memory-search
+    message messages message-send native-api notifications
     owner-message questions relations schedule-cancel schedule-install schedule-pause schedule-result-notifications schedule-resume
     schedules status task task-identity tasks`.split(/\s+/).map(action => `/agent/${action}`),
   ...`ask blob children current delay delegate headless-access headless-artifacts headless-capabilities headless-observation

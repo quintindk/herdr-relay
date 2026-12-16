@@ -62,6 +62,10 @@ test('keyed tools generate UUIDs and preserve caller keys; only provisioned chat
     for await (const chunk of req) data.push(chunk);
     const input = JSON.parse(Buffer.concat(data));
     requests.push({ path: req.url, input });
+    if (req.url === '/agent/memory-boot-context') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ code: 'not_found' }));
+    }
     const result = req.url === '/work/current' ? { execution: { id: 'execution', runId: 'run' } } :
       req.url === '/agent/interactive-context' ? (provisioned ? { requestId: 'provision', topic: '' } : { topic: null }) : {};
     res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(result));

@@ -383,6 +383,7 @@ try {
       return binding;
     };
     service = await startNodeService({ journal, socketPath, workers, api, tasks, maintenance,
+      resolveActiveBinding: agentId => bindings.get(agentId),
       resolveBinding: async (agentId, pinned) => { const binding = historicalBindings.get(pinned.bindingId); return binding?.agentId === agentId ? binding : null; },
       getBackendFeatures: async () => (await api('GET', '/v1/info')).features,
       getHeadlessConnections: async worker => {

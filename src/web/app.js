@@ -1,20 +1,23 @@
 import { agentName, canMessage, canToggleMatrix, canonicalMarkdown, closed, matrixStatus, parentTaskOptions, ref, sast, statuses } from './ui-format.js';
 import { encodeEntitySegment } from './entity-path.js';
+import { loadMemoryRange, memorySelection } from './memory-view.js';
 
 const $ = id => document.getElementById(id);
 const enc = encodeURIComponent;
 const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Johannesburg', timeStyle: 'medium', hourCycle: 'h23' });
-const tabs = ['Tasks', 'Agents', 'Inbox', 'Grants', 'Schedule'];
+const tabs = ['Tasks', 'Agents', 'Inbox', 'Grants', 'Schedule', 'Memory'];
 const state = { tab: 'Tasks', selected: {}, filter: 'Open', grantSection: 'pending', includeDone: false, folded: new Set(),
-  board: null, visible: [], panel: null, connection: 'CONNECTING', drafts: new Map() };
-const creationPanels = ['taskCreate', 'grantCreate', 'scheduleCreate'];
+  board: null, visible: [], panel: null, connection: 'CONNECTING', drafts: new Map(),
+  memory: { status: 'active', scope: '', kind: '', items: [], nextCursor: null, selectedItem: null, pending: false, error: null } };
+const creationPanels = ['taskCreate', 'grantCreate', 'scheduleCreate', 'memoryCreate'];
+const memoryKinds = ['fact', 'preference', 'decision', 'person', 'thread'];
 const filters = { Open: task => !closed(task) || state.includeDone, Active: task => task.status === 'in_progress',
   Blocked: task => task.status === 'blocked', 'In review': task => task.status === 'in_review' };
 const attentionNames = { question: 'Question', review: 'Review', owner_message: 'Message', run_result: 'Run result', reminder: 'Reminder' };
 const rowTitle = item => item.title || item.entityId || item.id;
 const pretty = value => String(value ?? '—').replaceAll('_', ' ');
 const conditions = { in_progress: 't-active', blocked: 't-blocked', in_review: 't-review', done: 't-done', active: 't-done',
-  question: 't-blocked', review: 't-review', owner_message: 't-active', available: 't-done', busy: 't-active', offline: 't-blocked' };
+  question: 't-blocked', review: 't-review', owner_message: 't-active', available: 't-done', busy: 't-active', offline: 't-blocked', proposed: 't-review' };
 const selected = () => state.selected[state.tab];
 const getAgent = id => state.board.agents.find(agent => agent.id === id);
 const shortWorkspace = directory => directory?.split('/').filter(Boolean).at(-1) || 'No workspace';
@@ -40,10 +43,10 @@ function feedback(text, error = false) {
   $('feedback').className = error ? 'error' : '';
   $('feedback').textContent = text || '';
 }
-async function request(path, body) {
-  const reply = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+async function request(path, body, signal) {
+  const reply = await fetch(path, body === undefined ? { signal } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const data = await reply.json();
-  if (!reply.ok) throw new Error(data.message || `Request failed (${reply.status})`);
+  if (!reply.ok) throw Object.assign(new Error(data.message || `Request failed (${reply.status})`), { status: reply.status });
   return data;
 }
 const taskUrl = id => `/api/tasks/${encodeEntitySegment(id)}`;
@@ -85,6 +88,12 @@ function form(fields, label, submit, extras = [], draftScope = label, showResult
         if (data?.grantRequestId) {
           state.grantSection = 'pending'; state.selected.Grants = `request:${data.grantRequestId}`; $('search').value = '';
         }
+        if (data?.newMemory && !state.panel) {
+          const item = data.newMemory, filter = state.memory;
+          if (filter.status !== 'all' && filter.status !== item.status && !(filter.status === 'pinned' && item.pinned)) filter.status = item.status;
+          filter.scope = ''; filter.kind = ''; $('search').value = '';
+          state.selected.Memory = item.id;
+        }
         feedback(data?.message || 'Saved.');
         await reload(true);
       } else if (!showResult) { feedback(data?.message || 'Saved.'); await reload(); }
@@ -119,7 +128,7 @@ const statusPill = task => pill(task.blocked?.action || (task.actions?.some(a =>
   task.actions?.some(a => a.kind === 'question') ? 'question' : task.status);
 const unread = item => ['owner_message', 'run_result', 'reminder'].includes(item.kind);
 const counts = () => [state.board.tasks.filter(t => !closed(t)).length, state.board.agents.length, state.board.inbox.length,
-  state.board.grants.pending.length, state.board.routines.filter(s => !s.cancelled).length];
+  state.board.grants.pending.length, state.board.routines.filter(s => !s.cancelled).length, state.board.counts?.memories?.proposed ?? 0];
 const match = (...parts) => {
   const query = $('search').value.trim().toLowerCase();
   return !query || parts.some(part => String(part ?? '').toLowerCase().includes(query));
@@ -138,6 +147,11 @@ function highlight() {
 }
 function select(tab, id, focus = false) {
   const changedTab = state.tab !== tab;
+  if (changedTab && (tab === 'Memory' || state.tab === 'Memory')) {
+    $('search').value = '';
+    invalidateMemory();
+    Object.assign(state.memory, { items: [], nextCursor: null, selectedItem: null, error: null, pending: tab === 'Memory' && state.board.features?.operationalMemory });
+  }
   if (id && (changedTab || !state.visible.includes(id))) {
     const { tasks, inbox } = state.board;
     const task = tab === 'Tasks' && tasks.find(item => item.id === id);
@@ -154,14 +168,19 @@ function select(tab, id, focus = false) {
     }
   }
   state.tab = tab;
-  if (id !== undefined) state.selected[tab] = id;
+  if (id !== undefined) {
+    state.selected[tab] = id;
+    if (tab === 'Memory' && state.memory.selectedItem?.id !== id) state.memory.selectedItem = null;
+  }
   state.panel = null;
   if (changedTab || id && !state.visible.includes(id)) paint();
   else { highlight(); paintFleet(); }
   inspect();
+  if (changedTab && tab === 'Memory') void refreshMemoryView();
   if (focus) $('inspector').focus();
 }
 function setPanel(name) {
+  if (name.startsWith('memory') && !memoryActionsAvailable()) return;
   state.panel = state.panel === name ? null : name;
   inspect();
 }
@@ -246,13 +265,30 @@ function paintRows({ keepSelection = false, fallback } = {}) {
     row(item, rowTitle(item), item.summary, pill(pretty(item.stateLabel), item.section === 'pending' ? 'review' : item.section)));
   if (state.tab === 'Schedule') rows = board.routines.filter(item => match(item.id, item.cron, item.target)).map(item =>
     row(item, item.id, `${item.cron} · ${item.timezone}`, pill(item.cancelled ? 'cancelled' : pretty(item.state), item.state)));
-  if (!keepSelection && !state.visible.includes(selected())) state.selected[state.tab] = state.visible.includes(fallback) ? fallback : state.visible[0];
-  $('rows').replaceChildren(...rows, ...(state.visible.length ? [] : [p('No matching records.', 'empty')]));
+  if (state.tab === 'Memory') {
+    const create = $('memory-create');
+    if (create) create.disabled = !memoryActionsAvailable();
+    rows = state.memory.items.map(item => {
+      state.visible.push(item.id);
+      const preview = item.content.replace(/\s+/gu, ' ');
+      return button([e('span', { className: 'memory-main' }, item.key && e('strong', {}, item.key),
+        e('span', { className: 'inline' }, pill(item.scope), pill(item.kind), pill(item.status, item.status), item.pinned && pill('Pinned', 'question')),
+        e('span', {}, preview.length > 150 ? `${preview.slice(0, 149)}…` : preview),
+        e('span', { className: 'small mono' }, [...item.tags, sast(item.updatedAt)].join(' · ')))],
+      () => select('Memory', item.id), { className: 'other-row', 'data-id': item.id });
+    });
+    if (state.memory.nextCursor) rows.push(button('Load more memories', () => refreshMemoryView(state.memory.nextCursor), { className: 'memory-more' }));
+  }
+  if (state.tab !== 'Memory' && !keepSelection && !state.visible.includes(selected())) state.selected[state.tab] = state.visible.includes(fallback) ? fallback : state.visible[0];
+  const empty = state.tab !== 'Memory' ? 'No matching records.' : !board.features?.operationalMemory ? 'Memory is unavailable on this backend.' :
+    state.memory.pending ? 'Loading memories…' : 'No matching memories.';
+  const loadError = state.tab === 'Memory' && state.memory.error;
+  $('rows').replaceChildren(...rows, ...(state.visible.length ? [] : [loadError ? e('p', { className: 'empty', role: 'alert' }, loadError) : p(empty, 'empty')]));
   highlight();
 }
 function paint(options) {
   const values = counts();
-  $('views').replaceChildren(...tabs.map((tab, i) => button([tab, pill(values[i], tab === 'Inbox' && values[i] ? 'blocked' : undefined)],
+  $('views').replaceChildren(...tabs.map((tab, i) => button([tab, (tab !== 'Memory' || values[i] > 0) && pill(values[i], ['Inbox', 'Memory'].includes(tab) && values[i] ? 'blocked' : undefined)],
     () => select(tab), { 'aria-current': state.tab === tab ? 'page' : undefined })));
   const control = (text, action, active) => button(text, action, { 'aria-pressed': active === undefined ? undefined : String(active) });
   let filterControls = [];
@@ -267,6 +303,19 @@ function paint(options) {
   if (state.tab === 'Schedule') filterControls = [control('+ Schedule', () => setPanel('scheduleCreate'))];
   if (state.tab === 'Agents') filterControls = [e('span', { className: 'label' }, 'Enrolled fleet · n rename · x delete inactive')];
   if (state.tab === 'Inbox') filterControls = [e('span', { className: 'label' }, 'Actionable inbox · m mark read')];
+  if (state.tab === 'Memory' && state.board.features?.operationalMemory) {
+    const filter = (name, label, values) => {
+      const picker = field(name, label, { values, value: state.memory[name] });
+      picker.addEventListener('change', event => { state.memory[name] = event.target.value; queueMemory(); });
+      return picker;
+    };
+    filterControls = [filter('status', 'Status', [['active', 'Active'], ['proposed', 'Proposed'], ['pinned', 'Pinned'], ['all', 'All']]),
+      filter('scope', 'Scope', [['', 'All'], 'owner', 'agent:*', 'domain:*', 'task:*']),
+      filter('kind', 'Kind', [['', 'All'], ...memoryKinds]), button('+ Memory', () => setPanel('memoryCreate'), { id: 'memory-create', disabled: !memoryActionsAvailable() })];
+  }
+  const search = $('search');
+  search.placeholder = state.tab === 'Memory' ? '/ Search memory…' : '/ Search tasks, agents, inbox…';
+  search.setAttribute('aria-label', state.tab === 'Memory' ? 'Search memory' : 'Search tasks, agents and inbox');
   $('filters').replaceChildren(...filterControls);
   $('user').hidden = !state.board.authenticatedUser;
   $('user').textContent = state.board.authenticatedUser || '';
@@ -552,6 +601,97 @@ function scheduleCreate() {
   return section('Create schedule', editor, preview);
 }
 
+let memoryTimer, memoryRequest;
+const memoryActionsAvailable = () => state.board.features?.operationalMemory && !state.memory.pending && !state.memory.error;
+function invalidateMemory() {
+  clearTimeout(memoryTimer);
+  memoryTimer = undefined;
+  memoryRequest?.abort();
+  memoryRequest = undefined;
+}
+function queueMemory() {
+  invalidateMemory();
+  state.panel = null;
+  Object.assign(state.memory, { items: [], nextCursor: null, selectedItem: null, pending: true, error: null });
+  paintRows();
+  void inspect();
+  memoryTimer = setTimeout(() => { memoryTimer = undefined; void refreshMemoryView(); }, 150);
+}
+async function fetchMemories(cursor) {
+  if (state.tab !== 'Memory') return false;
+  invalidateMemory();
+  const controller = memoryRequest = new AbortController();
+  const { status, scope, kind, items } = state.memory;
+  const params = new URLSearchParams({ status: status === 'pinned' ? 'all' : status });
+  const q = $('search').value.trim();
+  if (scope) params.set('scope', scope);
+  if (kind) params.set('kind', kind);
+  if (status === 'pinned') params.set('pinnedOnly', '1');
+  const verifySelected = q ? undefined : (id, signal) => request(`/api/memories/${encodeEntitySegment(id)}?${params}`, undefined, signal);
+  const result = !state.board.features?.operationalMemory ? { items: [], nextCursor: null, selectedItem: null, error: null } :
+    await loadMemoryRange((pageCursor, limit, signal) => {
+      const page = new URLSearchParams(params);
+      if (q) page.set('q', q);
+      page.set('limit', limit);
+      if (pageCursor) page.set('cursor', pageCursor);
+      return request(`/api/memories?${page}`, undefined, signal);
+    }, { items, cursor, selectedId: state.selected.Memory, verifySelected, signal: controller.signal });
+  if (controller.signal.aborted) return false;
+  memoryRequest = undefined;
+  state.selected.Memory = memorySelection(result.items, state.selected.Memory, result.selectedItem);
+  Object.assign(state.memory, { ...result, selectedItem: result.selectedItem?.id === state.selected.Memory ? result.selectedItem : null, pending: false });
+  if (result.error || !state.selected.Memory && state.panel === 'memoryEdit') state.panel = null;
+  return true;
+}
+async function refreshMemoryView(cursor) {
+  if (await fetchMemories(cursor)) { paintRows(); await inspect(); }
+}
+function memoryEditor(item) {
+  const counter = e('span', { className: 'small mono', 'aria-live': 'polite' });
+  const editor = form([
+    !item && field('scope', 'Scope (owner, agent:<id>, domain:<name> or task:<id>)', { value: 'owner', required: true, max: 262 }),
+    !item && field('key', 'Key (optional)'),
+    field('kind', 'Kind', { values: memoryKinds, value: item?.kind ?? 'fact' }),
+    field('content', 'Content', { value: item?.content, textarea: true, required: true, max: 500 }), counter,
+    field('tags', 'Tags (comma-separated)', { value: item?.tags.join(', ') }),
+    field('pinned', 'Pinned', { checkbox: true, value: item?.pinned }),
+    field('status', 'Status', { values: ['active', 'proposed'], value: item?.status ?? 'active' }),
+    field('expiresAt', 'Expires at (optional ISO 8601)', { value: item?.expiresAt }),
+  ], item ? 'Save memory' : 'Create memory', async data => {
+    const payload = { kind: data.kind, status: data.status, content: data.content,
+      tags: data.tags.split(',').map(tag => tag.trim()).filter(Boolean), pinned: data.pinned === '1', expiresAt: data.expiresAt.trim() || null };
+    if (!item) Object.assign(payload, { scope: data.scope.trim(), key: data.key.trim() || null });
+    const result = await request(item ? `/api/memories/${encodeEntitySegment(item.id)}/update` : '/api/memories', payload);
+    return item ? { message: 'Memory updated.' } : { message: 'Memory saved.', newMemory: result.memory };
+  }, [button('Cancel', () => setPanel(item ? 'memoryEdit' : 'memoryCreate'))]);
+  const content = editor.elements.content;
+  const count = () => { counter.textContent = `${content.value.length}/500 characters`; };
+  content.addEventListener('input', count); count();
+  return editor;
+}
+const memoryCreate = () => section('New memory', memoryEditor());
+function memoryInspector(item) {
+  if (!item) return [p('Select a memory to inspect it.', 'empty')];
+  const url = `/api/memories/${encodeEntitySegment(item.id)}`;
+  const mutate = (operation, payload, message) => async event => {
+    if (!memoryActionsAvailable() || state.tab !== 'Memory' || selected() !== item.id) return;
+    if (operation === 'delete' && !window.confirm(`Delete memory ${item.key || item.id}? This cannot be undone.`)) return;
+    const action = event.currentTarget;
+    action.disabled = true;
+    try { await request(`${url}/${operation}`, payload); feedback(message); await reload(true); }
+    catch (error) { feedback(error.message, true); }
+    finally { action.disabled = false; }
+  };
+  return [e('h1', {}, item.key || 'Memory'), e('div', { className: 'inline' },
+    item.status === 'proposed' && button('Approve', mutate('update', { status: 'active' }, 'Memory approved.')),
+    button(item.pinned ? 'Unpin' : 'Pin', mutate('update', { pinned: !item.pinned }, item.pinned ? 'Memory unpinned.' : 'Memory pinned.')),
+    button('Edit', () => setPanel('memoryEdit')), button('Delete', mutate('delete', {}, 'Memory deleted.'))),
+  state.panel === 'memoryEdit' ? section('Edit memory', memoryEditor(item)) : section('Content', p(item.content)),
+  section('Details', meta([['Scope', item.scope], ['Kind', item.kind], ['Status', item.status], ['Pinned', item.pinned ? 'Yes' : 'No'],
+    ['Tags', item.tags.join(', ') || '—'], ['Source agent', item.sourceAgentId], ['Created', sast(item.createdAt)], ['Updated', sast(item.updatedAt)],
+    ['Expires', sast(item.expiresAt)], ['ID', item.id]]))];
+}
+
 let inspection = 0, inspected = '';
 async function inspect() {
   const epoch = ++inspection, dock = $('inspector'), id = selected();
@@ -560,8 +700,12 @@ async function inspect() {
   inspected = selection;
   delete dock.dataset.deleteEligible;
   dock.querySelector('[data-outside-filter]')?.remove();
+  if (state.tab === 'Memory' && !memoryActionsAvailable()) {
+    dock.replaceChildren(p(state.memory.pending ? 'Loading memories…' : 'No memory selected.', 'empty'));
+    return;
+  }
   if (creationPanels.includes(state.panel)) {
-    const creator = { taskCreate, grantCreate, scheduleCreate }[state.panel];
+    const creator = { taskCreate, grantCreate, scheduleCreate, memoryCreate }[state.panel];
     dock.replaceChildren(creator());
     dock.querySelector('input, select')?.focus();
     return;
@@ -580,6 +724,7 @@ async function inspect() {
       result = agentInspector(detail, messages.items);
     } else if (state.tab === 'Inbox') result = inboxInspector(state.board.inbox.find(item => item.id === id));
     else if (state.tab === 'Grants') result = grantInspector(state.board.grants[state.grantSection].find(item => item.id === id));
+    else if (state.tab === 'Memory') result = memoryInspector(state.memory.items.find(item => item.id === id) ?? state.memory.selectedItem);
     else {
       const item = await request(scheduleUrl(id));
       if (epoch !== inspection) return;
@@ -600,13 +745,16 @@ async function reload(force = false) {
     const board = await request('/api/board');
     if (seq !== refreshSeq) return;
     state.board = board;
+    if (state.tab === 'Memory') await fetchMemories();
+    if (seq !== refreshSeq) return;
     const dock = $('inspector');
     const editing = state.panel || dock.querySelector('form[data-dirty], form[aria-busy="true"], [data-repair-preview]') ||
       dock.contains(document.activeElement) && document.activeElement.matches('form :is(input, textarea, select):not([readonly])');
-    const keepSelection = !force && Boolean(editing);
+    const keepSelection = !force && Boolean(editing) && (state.tab !== 'Memory' ||
+      memoryActionsAvailable() && (selected() || state.panel === 'memoryCreate'));
     paint({ keepSelection });
     if (!keepSelection) await inspect();
-    else if (selected() && !state.visible.includes(selected()) && !creationPanels.includes(state.panel)) {
+    else if (selected() && !state.visible.includes(selected()) && !(state.tab === 'Memory' && state.memory.selectedItem) && !creationPanels.includes(state.panel)) {
       if (!dock.querySelector('[data-outside-filter]')) dock.prepend(e('p', { className: 'record small', role: 'status', 'data-outside-filter': true },
         'This record left the current list. The inspector is keeping your editor open.'));
     } else dock.querySelector('[data-outside-filter]')?.remove();
@@ -644,14 +792,17 @@ setInterval(() => {
 }, 5000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) onChange(); });
 $('new-task').addEventListener('click', () => { if (state.board) setPanel('taskCreate'); });
-$('search').addEventListener('input', () => { if (state.board) { state.panel = null; paintRows(); inspect(); } });
+$('search').addEventListener('input', () => { if (state.board) {
+  if (state.tab === 'Memory') queueMemory();
+  else { state.panel = null; paintRows(); inspect(); }
+} });
 document.addEventListener('keydown', event => {
   const key = event.key.toLowerCase();
   if (key === 'k' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); $('search').focus(); return; }
   if (!state.board || event.metaKey || event.ctrlKey || event.altKey) return;
   if (key === 'escape') {
     if (state.panel) { state.panel = null; inspect(); $('inspector').focus(); }
-    else if ($('search').value) { $('search').value = ''; paintRows(); inspect(); }
+    else if ($('search').value) { $('search').value = ''; if (state.tab === 'Memory') queueMemory(); else { paintRows(); inspect(); } }
     $('search').blur();
     return;
   }
@@ -665,7 +816,7 @@ document.addEventListener('keydown', event => {
   } else if (key === 'enter' && (event.target === document.body || event.target.closest('#rows'))) { event.preventDefault(); $('inspector').focus(); }
   else if (key === ' ' && tab === 'Tasks' && id && (event.target === document.body || event.target.closest('#rows'))) { event.preventDefault(); fold(id); }
   else if (key === '/') { event.preventDefault(); $('search').focus(); }
-  else if (/^[1-5]$/.test(key)) select(tabs[Number(key) - 1]);
+  else if (/^[1-6]$/.test(key)) select(tabs[Number(key) - 1]);
   else if (key === 'r') reload();
   else if (tab === 'Tasks' && key === 'h') toggleDone();
   else if (tab === 'Tasks' && key === 'a' && id) setPanel('assign');

@@ -139,7 +139,8 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
   const readBoard = async signal => {
     const { tasks, agents, nodes, schedules, inbox, attention, info, grants, nodePolicies, headless_setups } = await load(signal);
     return { companies: [{ id: 'native', name: 'Relay' }], projects: [], nodes, routines: schedules.map(s => routine(s, agents, headless_setups)),
-      info: { features: { matrixGateway: Boolean(info.features?.matrixGateway) } },
+      info: { features: { matrixGateway: Boolean(info.features?.matrixGateway), operationalMemory: Boolean(info.features?.operationalMemory) } },
+      memoryAvailable: Boolean(info.features?.operationalMemory),
       inbox, grants, grantsAvailable: !!info.features?.grantsManagement, collaborationAvailable: !!info.features?.boundedCollaboration,
       interactiveRecoveryAvailable: !!info.features?.interactiveRecovery, agentRenamingAvailable: !!info.features?.agentRename,
       agentDeletionAvailable: !!info.features?.agentDeletion, scheduleManagementAvailable: !!info.features?.humanScheduleManagement, nodePolicies,
@@ -151,6 +152,18 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
   };
   const board = {
     ...nativeBoardLifecycle(api, { decisionJournal, all }),
+    listMemories({ scope, scopes, kind, status, pinnedOnly, cursor, limit } = {}) {
+      const params = new URLSearchParams(Object.entries({ scope, scopes, kind, status, pinnedOnly, cursor, limit }).filter(([, value]) => value !== undefined));
+      return api('GET', `/v1/memories?${params}`);
+    },
+    searchMemories({ query, scope, scopes, kinds, tags, status, pinnedOnly, limit } = {}) {
+      const params = new URLSearchParams(Object.entries({ q: query, scope, scopes, kinds, tags, status, pinnedOnly, limit }).filter(([, value]) => value !== undefined));
+      return api('GET', `/v1/memories/search?${params}`);
+    },
+    approveMemory: ({ id }) => api('PATCH', `/v1/memories/${encodeURIComponent(id)}`, { status: 'active' }),
+    pinMemory: ({ id, pinned }) => api('PATCH', `/v1/memories/${encodeURIComponent(id)}`, { pinned }),
+    deleteMemory: ({ id }) => api('DELETE', `/v1/memories/${encodeURIComponent(id)}`),
+    putMemory: payload => api('POST', '/v1/memories', payload),
     read(signal) {
       return withSpan('board.read', {}, async () => {
         const started = performance.now();

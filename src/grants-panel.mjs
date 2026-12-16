@@ -10,10 +10,10 @@ import { boardRowViewport } from './board-row-layout.mjs';
 import { boardListPage, boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 
 const h = React.createElement, clean = value => decisionText(value).trim();
-export const nativeBoardViews = ['tasks', 'agents', 'inbox', 'grants', 'schedules'];
+export const nativeBoardViews = ['tasks', 'agents', 'inbox', 'grants', 'schedules', 'memory'];
 export const nativeBoardTabs = (board, offline, loaded) => [['tasks', 'Tasks'], ['agents', 'Agents'],
   ['inbox', `Inbox (${offline ? '?' : !loaded ? '…' : board.inbox?.length ?? 0})`],
-  ['grants', `Grants (${offline ? '?' : !loaded ? '…' : !board.grantsAvailable ? '?' : board.grants?.pending?.length ?? 0})`], ['schedules', 'Schedule']];
+  ['grants', `Grants (${offline ? '?' : !loaded ? '…' : !board.grantsAvailable ? '?' : board.grants?.pending?.length ?? 0})`], ['schedules', 'Schedule'], ['memory', 'Memory']];
 
 function GrantDialog({ modal, setModal, submit, board, width, height }) {
   const item = modal.item, creating = modal.creating;

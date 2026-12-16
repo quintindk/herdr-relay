@@ -15,6 +15,7 @@ import { runResultDeliveryView, runResultDeliveryViews } from './run-result-noti
 import { previewCron } from './cron-schedule.mjs';
 import { interactiveRepairPreview } from './interactive-repair.mjs';
 import { decodeEntitySegment } from './web/entity-path.js';
+import { handleMemoryRequest, memoryRoute } from './memory-api.mjs';
 
 const collections = new Set(['task', 'task_attachment', 'comment', 'agent', 'node', 'schedule', 'question', 'execution', 'occurrence',
   'notification', 'owner_message', 'monitor_result', 'headless_setup', 'provision_grant', 'headless_grant', 'task_reference_grant',
@@ -68,15 +69,20 @@ async function readJson(req) {
 // These calls never leave the process. In particular the Grants transport uses
 // the store's root-owner authority directly. There is no browser or synthetic
 // parent credential to mint a grant_approval token against.
-export function createBoardTransport(store, { matrixGateway = false } = {}) {
+export function createBoardTransport(store, { matrixGateway = false, memoryStore } = {}) {
   const owner = { type: 'user', id: store.owner };
   const info = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner, version: releaseVersion,
-    features: { ...features, matrixGateway: Boolean(matrixGateway) } };
+    features: { ...features, matrixGateway: Boolean(matrixGateway), operationalMemory: Boolean(memoryStore) } };
   const api = async (method, path, body) => {
     // Native board calls are trusted, in-process native paths, not web URLs.
     // Split without WHATWG normalisation and use the native URI encoding here.
     const queryAt = path.indexOf('?'), pathname = queryAt === -1 ? path : path.slice(0, queryAt);
     const [, , collection, id, operation, extra] = pathname.split('/').map(decodeURIComponent);
+    if (memoryStore && memoryRoute.test(pathname)) {
+      const url = new URL(path, 'http://relay');
+      requireValue(url.pathname === pathname, 'invalid_request', 'Invalid memory path');
+      return handleMemoryRequest({ store, memoryStore, actor: owner, url, method, readJson: async () => body });
+    }
     if (method === 'POST' && path === '/v1/commands') return store.command(owner, body);
     if (method === 'POST' && path === '/v1/interactive-repair-preview') return interactiveRepairPreview(store, owner, body);
     if (method === 'GET' && !extra) {
@@ -185,8 +191,34 @@ async function downloadAttachment(store, res, attachment, inline) {
   await pipeAttachmentDownload(Readable.from(chunks), res);
 }
 
-export function createWebApi({ store, maintenanceFile, matrixGateway }) {
-  const { board, owner } = createBoardTransport(store, { matrixGateway });
+export function createWebApi({ store, maintenanceFile, matrixGateway, memoryStore }) {
+  const { board, owner } = createBoardTransport(store, { matrixGateway, memoryStore });
+  const readBoard = () => board.read();
+  function memoryFilters(params) {
+    const scope = params.get('scope') || undefined, kind = params.get('kind') || undefined, pin = params.get('pinnedOnly');
+    requireValue(!pin || ['true', 'false', '1', '0'].includes(pin), 'invalid_query', 'Invalid memory boolean filter');
+    const scopes = /^(agent|domain|task):\*$/.test(scope) ? memoryStore.scopes().filter(item => item.startsWith(scope.slice(0, -1))) : undefined;
+    return { scope: scopes ? undefined : scope, scopes, kind, status: params.get('status') || 'all', pinnedOnly: truthy(pin) };
+  }
+  function readMemories(params, id) {
+    const { kind, ...filters } = memoryFilters(params);
+    const kinds = kind ? [kind] : undefined;
+    if (id) {
+      requireValue([...params.keys()].every(name => ['scope', 'kind', 'status', 'pinnedOnly'].includes(name) && params.getAll(name).length === 1),
+        'invalid_query', 'Unsupported or repeated memory lookup filter');
+      const memory = memoryStore.get(id);
+      requireValue(memory, 'not_found', 'Memory not found', 404);
+      return { memory, matches: memoryStore.matches(id, { ...filters, kinds }) };
+    }
+    const q = params.get('q')?.trim(), cursor = params.get('cursor') || undefined, rawLimit = params.get('limit');
+    requireValue(!rawLimit || /^\d+$/.test(rawLimit), 'invalid_query', 'Memory limit must be an integer');
+    const limit = rawLimit ? Number(rawLimit) : 50;
+    if (q) {
+      requireValue(!cursor, 'invalid_query', 'Search results do not have a cursor');
+      return { items: memoryStore.search({ ...filters, query: q, kinds, limit }), nextCursor: null };
+    }
+    return memoryStore.list({ ...filters, kind, cursor, limit });
+  }
   let downloadsInFlight = 0;
   const send = (action, payload, key = randomUUID()) => store.command(owner, { key, action, payload });
   const getTask = value => {
@@ -218,7 +250,7 @@ export function createWebApi({ store, maintenanceFile, matrixGateway }) {
   };
   const executionMap = () => new Map(store.all('execution').filter(active).map(execution => [execution.taskId, execution]));
   const boardRead = async () => {
-    const data = await board.read();
+    const data = await readBoard();
     const executions = executionMap(), agentTasks = new Map();
     for (const [taskId, execution] of executions) {
       const ids = agentTasks.get(execution.targetAgentId) ?? [];
@@ -228,7 +260,10 @@ export function createWebApi({ store, maintenanceFile, matrixGateway }) {
     const localHost = hostname().toLowerCase();
     const nodes = data.nodes.map(node => ({ ...node, locality: node.machine?.hostname ? node.machine.hostname.toLowerCase() === localHost ? 'local' : 'remote' : 'unknown' }));
     const localities = new Map(nodes.map(node => [node.id, node.locality]));
-    return { ...data, matrixGateway: Boolean(data.info?.features?.matrixGateway), nodes,
+    return { ...data, features: data.info.features, counts: { memories: {
+      total: memoryStore?.list({ status: 'all', limit: 1 }).total ?? 0,
+      proposed: memoryStore?.list({ status: 'proposed', limit: 1 }).total ?? 0,
+    } }, matrixGateway: Boolean(data.info?.features?.matrixGateway), nodes,
       agents: data.agents.map(agent => ({ ...agent, locality: localities.get(agent.nodeId) ?? 'unknown', activeTaskIds: agentTasks.get(agent.id) ?? [] })),
       tasks: data.tasks.map(task => taskAssignment(task, executions.get(task.id))) };
   };
@@ -269,7 +304,7 @@ export function createWebApi({ store, maintenanceFile, matrixGateway }) {
       result: detail.result ? { ...detail.result, outcome: resultExecution?.state ?? task.status } : null, review: detail.review ?? null };
   };
   const inboxItem = async id => {
-    const { inbox } = await board.read();
+    const { inbox } = await readBoard();
     const item = inbox.find(item => item.id === id) ?? inbox.find(item => item.entityId === id);
     requireValue(item, 'decision_unavailable', 'Inbox item changed or was resolved', 404);
     return item;
@@ -295,6 +330,8 @@ export function createWebApi({ store, maintenanceFile, matrixGateway }) {
         const authenticatedUser = accessIdentity(req);
         result = { ...await boardRead(), maintenance: webMaintenance(maintenanceFile), version: releaseVersion, protocol: backendProtocol,
           ...(authenticatedUser ? { authenticatedUser } : {}) };
+      } else if (collection === 'memories' && memoryStore) {
+        result = readMemories(params, id);
       } else if (collection === 'tasks') {
         result = id ? await taskDetail(getTask(id)) : listTasks((await boardRead()).tasks, params);
       } else if (collection === 'agents') {
@@ -307,22 +344,30 @@ export function createWebApi({ store, maintenanceFile, matrixGateway }) {
         } else result = { matrixGateway: data.matrixGateway, items: data.agents.filter(agent => ['nodeId', 'mode', 'availability'].every(field => !params.get(field) ||
           agent[field] === params.get(field) || field === 'availability' && agent.reportedAvailability === params.get(field))) };
       } else if (collection === 'messages' && !id) result = { items: messageFeed(store, params.get('agentId'), params.get('order')) };
-      else if (collection === 'inbox' && !id) result = { items: (await board.read()).inbox };
+      else if (collection === 'inbox' && !id) result = { items: (await readBoard()).inbox };
       else if (collection === 'grants' && !id) {
-        const grants = (await board.read()).grants;
+        const grants = (await readBoard()).grants;
         result = { ...grants, items: [...grants.pending, ...grants.active, ...grants.history] };
       } else if (collection === 'schedules') {
         if (id) {
           const schedule = store.get('schedule', id);
           result = { ...await board.detailRoutine({ scheduleId: id }), instructions: schedule.definition.instructions, requesterAgentId: schedule.requesterAgentId };
-        } else result = { items: (await board.read()).routines };
+        } else result = { items: (await readBoard()).routines };
       }
       else if (collection === 'schedule-preview' && !id) result = previewCron(params.get('cron'), params.get('timezone') ?? 'Africa/Johannesburg');
       else unknown();
     } else if (method === 'POST' && !attachmentId && !content) {
       const key = randomUUID();
       requireValue(!webMaintenance(maintenanceFile), 'maintenance', 'Backend maintenance is active', 503);
-      if (collection === 'tasks' && !id && !operation) {
+      if (collection === 'memories' && memoryStore) {
+        if (!id && !operation) {
+          requireValue(Object.keys(body).every(field => ['scope', 'key', 'kind', 'status', 'content', 'tags', 'pinned', 'expiresAt'].includes(field)),
+            'invalid_request', 'Unsupported memory field');
+          result = memoryStore.put(body);
+        } else if (id && operation === 'update') result = memoryStore.update(id, body);
+        else if (id && operation === 'delete') result = memoryStore.delete({ id });
+        else unknown();
+      } else if (collection === 'tasks' && !id && !operation) {
         const parentId = taskParent(body);
         const creation = mutationIdentity('task', 'task.create', body.key);
         const taskPayload = { ...pick(body, ['title']), description: body.description ?? '', parentId, status: body.status ?? 'todo',
@@ -390,7 +435,7 @@ export function createWebApi({ store, maintenanceFile, matrixGateway }) {
         result = await board.requestInteractiveRepair({ id, key: body.key ?? key, preview: body.preview, reason: body.reason });
         result = { ...result, grantRequestId: id };
       } else if (collection === 'grants' && id && operation === 'decide') {
-        const { grants } = await board.read();
+        const { grants } = await readBoard();
         const view = [...grants.pending, ...grants.active, ...grants.history];
         const item = view.find(item => item.id === id) ?? view.find(item => item.entityId === id && (item.section === 'pending' || item.canRevoke));
         requireValue(item, 'grant_unavailable', 'Unknown grant item', 404);

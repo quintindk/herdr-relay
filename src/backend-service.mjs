@@ -19,6 +19,8 @@ import { authoriseAttachmentRead, authoriseBlobUpload, validateAttachmentSize } 
 import { decodeAttachmentReceiptKey, pipeAttachmentDownload } from './attachment-transport.mjs';
 import { NodeStreamHub, NODE_STREAM_BODY_LIMIT, validateNodeStreamBatch } from './node-stream.mjs';
 import { startWebConsole } from './web-server.mjs';
+import { isClosedMemoryTask, MemoryStore } from './memory-store.mjs';
+import { handleMemoryRequest, memoryRoute } from './memory-api.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseBackendRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan, withSpanSync } from './telemetry.mjs';
 
@@ -28,7 +30,7 @@ const equal = (a, b) => {
 };
 
 export async function startBackend({ database, userId = 'owner', port = 0, webPort = null, webAllowedHosts, ingressKeys = [], maintenanceFile, blobDirectory,
-  ageOutIntervalMs = 5 * 60 * 1000, matrixConfig }) {
+  ageOutIntervalMs = 5 * 60 * 1000, matrixConfig, memoryDatabase, memorySweepIntervalMs = 5 * 60_000 }) {
   const stateDir = database === ':memory:' ? null : dirname(resolve(database));
   const defaultMatrix = stateDir ? join(stateDir, 'matrix.json') : null;
   const matrixInput = matrixConfig ?? (defaultMatrix && existsSync(defaultMatrix) ? defaultMatrix : null);
@@ -37,7 +39,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   const store = new BackendStore(database, { userId, blobDirectory });
   const streamHub = new NodeStreamHub();
-  let matrixGateway, webConsole;
+  let matrixGateway, webConsole, memoryStore, unsubscribeMemory;
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
     let requestBytes = 0, responseBytes = 0, commandAction, errorCode, failed = false;
     const endJson = value => {
@@ -86,7 +88,8 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       let result;
       if (req.method === 'GET' && url.pathname === '/v1/info') result = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner,
         version: releaseVersion, compatibility, maintenance,
-        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true, nodeEventStream: true, matrixGateway: Boolean(matrixGateway) } };
+        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true, nodeEventStream: true, operationalMemory: true, matrixGateway: Boolean(matrixGateway) } };
+      else if (memoryRoute.test(url.pathname)) result = await handleMemoryRequest({ store, memoryStore, actor, url, method: req.method, readJson });
       else if (req.method === 'GET' && url.pathname === '/v1/identity') result = { type: actor.type, id: actor.id,
         credentialId: actor.credentialId, scope: actor.scope ?? null, instanceId: store.instance };
       else if (streamNodeId !== undefined) {
@@ -284,7 +287,19 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
     server.close(() => { clearTimeout(deadline); resolve(); });
     server.closeIdleConnections();
   });
+  const closeStores = () => {
+    unsubscribeMemory?.();
+    try { memoryStore?.close(); } finally { store.close(); }
+  };
+  const pruneMemory = action => {
+    try { action(); }
+    catch { logTelemetry('error', 'backend.memory_prune_failed'); }
+  };
   try {
+    memoryStore = new MemoryStore({ stateDir, database: memoryDatabase });
+    unsubscribeMemory = store.addEventListener(event => {
+      if (event.type.startsWith('task.') && isClosedMemoryTask(event.data)) pruneMemory(() => memoryStore.pruneTask(event.data.id));
+    });
     if (matrix?.enabled) {
       const { startMatrixGateway } = await import('./matrix-gateway.mjs');
       matrixGateway = await startMatrixGateway({ config: matrix, store, streamHub,
@@ -295,11 +310,11 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
     });
     if (webPort != null && webPort !== false) webConsole = await startWebConsole({ port: webPort, webAllowedHosts, store, streamHub, maintenanceFile,
-      matrixGateway: Boolean(matrixGateway) });
+      memoryStore, matrixGateway: Boolean(matrixGateway) });
   } catch (error) {
     streamHub.close();
     try { await Promise.allSettled([matrixGateway?.close(), webConsole?.close(), server.listening && closeApi()]); }
-    finally { store.close(); }
+    finally { closeStores(); }
     throw error;
   }
   const ageOutTimer = ageOutIntervalMs > 0 ? setInterval(() => {
@@ -310,12 +325,18 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       console.error(JSON.stringify({ code: 'agent_age_out_failed' }));
     }
   }, ageOutIntervalMs).unref() : null;
+  const memorySweepTimer = memorySweepIntervalMs > 0 ? setInterval(() => {
+    if (maintenanceFile && existsSync(maintenanceFile)) return;
+    pruneMemory(() => memoryStore.pruneExpired());
+    pruneMemory(() => memoryStore.pruneClosedTasks(store.all('task').filter(isClosedMemoryTask).map(task => task.id)));
+  }, memorySweepIntervalMs).unref() : null;
   let closing;
-  return { store, streamHub, matrixGateway, webConsole, webOrigin: webConsole?.origin ?? null,
+  return { store, memoryStore, streamHub, matrixGateway, webConsole, webOrigin: webConsole?.origin ?? null,
     origin: `http://127.0.0.1:${server.address().port}`, close: () => closing ??= (async () => {
     clearInterval(ageOutTimer);
+    clearInterval(memorySweepTimer);
     streamHub.close();
     const httpClosed = Promise.all([closeApi(), webConsole?.close()]);
-    try { await matrixGateway?.close(); } finally { try { await httpClosed; } finally { store.close(); } }
+    try { await matrixGateway?.close(); } finally { try { await httpClosed; } finally { closeStores(); } }
   })() };
 }

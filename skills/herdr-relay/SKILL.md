@@ -27,3 +27,17 @@ work without asking for approval twice.
 
 Confirm irreversible external actions with the owner. Do not expose secrets.
 Keep delegation, retries and scheduling within the fleet's limits.
+
+## Operational memory
+
+- Use `relay_memory_search` to find facts by keyword and `relay_memory_list`
+  to browse by scope or filter before asking again.
+- Use `relay_memory_put` for one durable fact, preference, decision, person or
+  thread per entry (at most 500 characters). Reuse a stable key to update an
+  entry. Use `relay_memory_delete` with its ID or both scope and key.
+- Choose `owner` for fleet-wide context, `agent:<id>` for your own notes,
+  `domain:<name>` for shared subject notes or `task:<id>` for a task scratchpad.
+- Store file paths instead of transcripts or long documents. Store secret
+  pointers, never credentials or tokens.
+- Owners can manage entries with `herdr-relay native memory ...`; see
+  `herdr-relay native memory --help`.
