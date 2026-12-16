@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.1 — 16 December 2026
+
+- Add built-in Matrix voice personas for `homer` (Homer Simpson), `frink`
+  (Professor John Frink), `carl` (Carl Carlson), and `bob` (Sideshow Bob)
+  alongside the existing six character prompts.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.3.0 — 16 December 2026
 
 - Store cross-machine operational memory in `stateDir/memory.sqlite`, a SQLite
