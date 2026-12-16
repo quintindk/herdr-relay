@@ -65,6 +65,7 @@ Published versions and their assets are immutable.
 | Architecture and state ownership | [Architecture](docs/architecture.md) |
 | Authority, credentials and failure boundaries | [Security](docs/security.md) |
 | Durable agents and receiving chats | [Receiving chats](docs/native-receivers.md) |
+| Shared facts, preferences and decisions | [Operational memory](docs/operational-memory.md) |
 | Tasks, Inbox and result decisions | [Task Inbox](docs/native-task-inbox.md) |
 | Plain agent-to-owner correspondence | [Owner Inbox messages](docs/owner-inbox-messages.md) |
 | Task references and imported aliases | [Task identity](docs/native-task-references.md) |

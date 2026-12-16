@@ -32,6 +32,22 @@ const preparationRecovery = Object.freeze({
   native_model_unavailable: 'Select a model in the requesting chat, then retry with the same ID and key.',
 });
 const maxTrackedPeerMessageNotices = 256;
+const memoryReads = ['/agent/memory-search', '/agent/memory-list', '/agent/memory-boot-context'];
+const memoryWrites = ['/agent/memory-put', '/agent/memory-delete'];
+
+function memoryQuery(body, agentId, search) {
+  const lists = search ? ['scopes', 'kinds', 'tags'] : ['scopes'];
+  const text = search ? ['q', 'query', 'status'] : ['scope', 'status', 'kind', 'cursor'];
+  const params = new URLSearchParams({ agentId });
+  requireValue(body.q === undefined || body.query === undefined, 'invalid_request', 'Use q or query, not both');
+  for (const [key, value] of Object.entries(body)) {
+    requireValue(lists.includes(key) ? Array.isArray(value) && value.every(item => typeof item === 'string' && item.length && !item.includes(',')) :
+      text.includes(key) ? typeof value === 'string' : key === 'limit' ? Number.isSafeInteger(value) :
+        !search && key === 'pinnedOnly' && typeof value === 'boolean', 'invalid_request', 'Invalid memory filter');
+    params.set(key === 'query' ? 'q' : key, value);
+  }
+  return params;
+}
 
 async function preparationModel(worker, getNativeModel) {
   try { return await getNativeModel?.(worker); }
@@ -45,13 +61,14 @@ async function preparationModel(worker, getNativeModel) {
 
 // Worker credentials are exact agent scopes. They confer neither owner backend
 // access nor authority over a different node's execution.
-export async function startNodeService({ journal, socketPath, workers, api, tasks, resolveBinding, getNativeModel, getHeadlessConnections, getHeadlessAccess, getBackendFeatures,
+export async function startNodeService({ journal, socketPath, workers, api, tasks, resolveBinding, resolveActiveBinding, getNativeModel, getHeadlessConnections, getHeadlessAccess, getBackendFeatures,
   maxPeerMessagesPerNotice = 10, maintenance = () => false }) {
   const collect = telemetryEnabled();
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-node', serviceVersion: releaseVersion });
   tasks ??= api ? { ...nativeTasksProvider(api), type: 'native' } : null;
   requireValue(!existsSync(socketPath), 'socket_exists', 'Node socket already exists. Verify the old service before removing it');
   const peerMessageKeysByNotice = new Map();
+  const memoryBootCache = new Map();
   let matrixAvailable = false, featuresRefreshAt = 0, featureRefresh;
   const attachmentMatrixAvailability = async () => {
     if (!getBackendFeatures || Date.now() < featuresRefreshAt) return matrixAvailable;
@@ -83,6 +100,8 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       const ownsWork = work => work?.execution.targetAgentId === worker.agentId &&
         (!worker.sessionId || !work.nativeConversationId || work.nativeConversationId === worker.sessionId) &&
         (!worker.bindingId || work.bindingId === worker.bindingId);
+      const runningWorkerWork = () => journal.openWorkForAgent(worker.agentId).filter(w => ownsWork(w) && w.invocation &&
+        ['intent', 'observing', 'uncertain', 'native_finished', 'conflict'].includes(w.state));
       const lookupWork = async ({ executionId, runId, inputRevision }, { read = false, scoped = false, checkBinding } = {}) => {
         let work = journal.work(executionId);
         requireValue(ownsWork(work) && work.execution.runId === runId, 'forbidden', 'Exact current worker execution required', 403);
@@ -184,11 +203,81 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       const readOnly = ['/agent/interactive-repair-preview', '/agent/interactive-reconcile-preview', '/agent/headless-contract-preview', '/agent/native-api', '/work/native-api', '/work/current', '/work/read', '/work/children', '/agent/interactive-context', '/agent/interactive-grants', '/agent/interactive-status',
         '/agent/status', '/agent/schedules', '/agent/notifications', '/agent/tasks', '/agent/agents', '/agent/task', '/agent/task-identity', '/agent/comments', '/agent/relations',
         '/agent/questions', '/agent/messages', '/agent/message', '/agent/headless-status', '/agent/headless-grants', '/agent/headless-access', '/agent/headless-connections'];
-      if (!readOnly.includes(path)) checkMaintenance();
+      if (!readOnly.includes(path) && !memoryReads.includes(path)) checkMaintenance();
       const currentReceiver = () => {
         requireValue(worker.bindingId && worker.bindingRevision, 'standing_enrolment_required', 'Stable agent enrolment required', 403);
         journal.assertReceiver({ id: worker.bindingId, agentId: worker.agentId, receiverGeneration: worker.bindingRevision });
       };
+      const assertBindingNotRetired = bindingId => {
+        requireValue(!journal.db.prepare('SELECT 1 FROM settings WHERE key=?').get(`retired-binding:${bindingId}`),
+          'stale_binding', 'Receiving binding has retired', 409);
+        return bindingId;
+      };
+      const currentInteractiveReceiver = () => {
+        try { currentReceiver(); }
+        catch (error) {
+          if (error.code !== 'receiver_replaced') throw error;
+          throw new RelayError('stale_binding', 'Receiving conversation changed', 409);
+        }
+        return assertBindingNotRetired(worker.bindingId);
+      };
+      if (memoryReads.includes(path) || memoryWrites.includes(path)) {
+        const { agentId } = worker;
+        requireValue(typeof agentId === 'string' && agentId.length, 'forbidden', 'Enrolled worker required', 403);
+        const headless = isHeadlessWorker(worker);
+        if (headless && memoryWrites.includes(path)) {
+          requireValue(!runningWorkerWork().some(w => isHeadlessProbe(w.id, worker.headlessSetupId)),
+            'headless_probe_forbidden', 'Readiness cannot change operational memory', 403);
+        }
+        const assertMemoryReceiver = () => {
+          if (!headless) return currentInteractiveReceiver();
+          journal.assertReceiver(worker); // Includes the local deletion tombstone.
+          const active = resolveActiveBinding?.(agentId);
+          requireValue(active?.id && active.agentId === agentId && isHeadlessWorker(active) &&
+            active.headlessSetupId === worker.headlessSetupId && worker.sessionId &&
+            (active.identity?.sessionId ?? active.conversationId) === worker.sessionId,
+          'stale_binding', 'Current headless receiver required', 409);
+          return assertBindingNotRetired(active.id);
+        };
+        const activeId = assertMemoryReceiver();
+        requireValue(api, 'backend_unavailable', 'Native backend required', 503);
+        requireValue(!url.search, 'invalid_query', 'Pass memory filters in the request body');
+        const identity = new URLSearchParams({ agentId });
+        let result;
+        if (path === '/agent/memory-put') {
+          result = await api('POST', '/v1/memories', { ...body, agentId });
+          memoryBootCache.clear();
+        } else if (path === '/agent/memory-delete') {
+          const byId = body.id !== undefined;
+          requireValue(byId ? Object.keys(body).length === 1 && typeof body.id === 'string' && body.id.length > 0 && !['.', '..'].includes(body.id) :
+            Object.keys(body).length === 2 && typeof body.scope === 'string' && typeof body.key === 'string',
+          'invalid_request', 'Choose memory ID or scope and key');
+          if (!byId) { identity.set('scope', body.scope); identity.set('key', body.key); }
+          result = await api('DELETE', `/v1/memories${byId ? `/${encodeURIComponent(body.id)}` : ''}?${identity}`);
+          memoryBootCache.clear();
+        } else if (path === '/agent/memory-boot-context') {
+          requireValue(Object.keys(body).length === 0, 'invalid_request', 'Boot context takes no overrides');
+          const receiver = JSON.stringify([activeId, worker.sessionId, worker.bindingRevision]);
+          let entry = memoryBootCache.get(agentId);
+          if (!entry || entry.receiver !== receiver || entry.expiresAt <= performance.now()) {
+            memoryBootCache.delete(agentId);
+            if (memoryBootCache.size >= 256) memoryBootCache.delete(memoryBootCache.keys().next().value);
+            entry = { receiver, expiresAt: performance.now() + 10_000, request: api('GET', `/v1/memories/boot-context?${identity}`) };
+            memoryBootCache.set(agentId, entry);
+          }
+          try { result = await entry.request; }
+          catch (error) {
+            if (memoryBootCache.get(agentId) === entry) memoryBootCache.delete(agentId);
+            throw error;
+          }
+        } else {
+          const search = path === '/agent/memory-search';
+          result = await api('GET', `/v1/memories${search ? '/search' : ''}?${memoryQuery(body, agentId, search)}`);
+        }
+        requireValue(assertMemoryReceiver() === activeId, 'stale_binding', 'Receiving conversation changed', 409);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        endJson(result); return;
+      }
       const ownerMessage = async (input, work, { runScoped = false } = {}) => {
         validateOwnerMessage(input);
         requireValue(api && (await getBackendFeatures?.())?.ownerInboxMessages, 'backend_upgrade_required', 'Backend must support plain owner Inbox messages');
@@ -365,6 +454,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result); return;
       }
       if (path === '/agent/interactive-context') {
+        currentInteractiveReceiver();
         requireValue(Object.keys(body).length === 0, 'invalid_request', 'Discussion context takes no overrides');
         const row = journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`interactive-context:${worker.bindingId}`);
         res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(row ? JSON.parse(row.value) : { topic: null }); return;
@@ -540,8 +630,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         if (!isHeadlessWorker(worker)) currentReceiver();
         else {
           journal.assertReceiver(worker);
-          const running = journal.openWorkForAgent(worker.agentId).filter(w => ownsWork(w) && w.invocation &&
-            ['intent', 'observing', 'uncertain', 'native_finished', 'conflict'].includes(w.state));
+          const running = runningWorkerWork();
           requireValue(!running.some(w => isHeadlessProbe(w.id, worker.headlessSetupId)),
             'headless_probe_forbidden', 'Readiness cannot send real owner messages', 403);
           if (running.length === 1 && running[0].execution.state === 'accepted' && !running[0].execution.cancellationRequested) work = running[0];

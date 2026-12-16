@@ -9,7 +9,7 @@ import { headlessNoticeTools } from '../../src/headless-permissions.mjs';
 import { portableHeadlessHistory } from './headless-history.mjs';
 import { registerHeadlessPermissionTools } from './headless-shell.mjs';
 import { waitHeadlessSetup } from '../../src/headless-setup-wait.mjs';
-import { digest } from '../../src/protocol.mjs';
+import { digest, requireValue } from '../../src/protocol.mjs';
 import { readAttachmentStatus } from './attachment-status.mjs';
 import { registerCliBridge, interactiveCliSource } from './cli-bridge.mjs';
 import { registerHeadlessGrantTools } from './headless-grant-tools.mjs';
@@ -20,6 +20,63 @@ import { initTelemetry, normaliseNodeRoute, SPAN_KIND, telemetryEnabled, withSpa
 import { withPluginOperation } from './operation-telemetry.mjs';
 
 const keyed = input => ({ ...input, key: input.key ?? randomUUID() });
+
+const MEMORY_HABIT_INSTRUCTION = [
+  'Operational memory: when Quintin establishes a durable preference, correction, architectural decision or cross-machine fact, store a concise atomic entry (<= 500 chars) with relay_memory_put (use a stable key to update facts in place).',
+  'Check shared context with relay_memory_search or relay_memory_list before assuming or re-asking.',
+  'Never store raw transcripts, long docs (link the file path instead) or secrets/tokens (store secret pointers only).',
+].join('\n');
+
+const isStaleBinding = error => error?.status === 409 && error.code === 'stale_binding';
+
+async function injectOperationalMemory(connection, event) {
+  let boot;
+  // Enrolment is already confirmed, but the binding may have changed since that check.
+  try { boot = await call(connection, 'POST', '/agent/memory-boot-context', {}); }
+  catch (error) { if (isStaleBinding(error)) return; }
+  event.system.push({ type: 'text', text: MEMORY_HABIT_INSTRUCTION });
+  const memoryInject = boot?.memoryInject ?? boot?.effectiveMemoryInject;
+  if (memoryInject === 'pinned' && typeof boot.block === 'string' && boot.block.length <= 2000 && boot.block.trim()) {
+    event.system.push({ type: 'text', text: boot.block });
+  }
+}
+
+function registerMemoryTools(editor, agent) {
+  const string = { type: 'string' }, strings = { type: 'array', items: string };
+  const kind = { enum: ['fact', 'preference', 'decision', 'person', 'thread'] };
+  const flag = { type: 'boolean' }, limit = { type: 'integer', minimum: 1, maximum: 100 };
+  const writeStatus = { enum: ['active', 'proposed'] }, readStatus = { enum: [...writeStatus.enum, 'all'] };
+  for (const [operation, description, properties, required] of [
+    ['put', 'Store or update an operational memory entry.', {
+      scope: string, key: string, kind, content: { ...string, maxLength: 500 }, tags: { ...strings, maxItems: 16 },
+      pinned: flag, expiresAt: string, status: writeStatus,
+    }, ['scope', 'kind', 'content']],
+    ['search', 'Search operational memory by keyword.', {
+      query: string, scopes: strings, kinds: { type: 'array', items: kind }, tags: strings, status: readStatus, limit,
+    }, ['query']],
+    ['list', 'List operational memory entries by scope or filter.', {
+      scope: string, scopes: strings, pinnedOnly: flag, status: readStatus, kind, limit, cursor: string,
+    }, []],
+  ]) editor.add({ name: `relay_memory_${operation}`, description, options: { codemode: false },
+    input: { type: 'object', properties, required, additionalProperties: false },
+    execute: (input, context) => agent(context, `memory-${operation}`, input) });
+
+  const nonBlankString = { ...string, pattern: '\\S' };
+  editor.add({ name: 'relay_memory_delete', description: 'Delete an operational memory entry by ID or by scope and key.',
+    options: { codemode: false }, input: { type: 'object', properties: { id: nonBlankString, scope: nonBlankString, key: nonBlankString },
+      oneOf: [
+        { required: ['id'], not: { anyOf: [{ required: ['scope'] }, { required: ['key'] }] } },
+        { required: ['scope', 'key'], not: { required: ['id'] } },
+      ], additionalProperties: false },
+    async execute(input, context) {
+      const { id, scope, key } = input;
+      const fields = Object.keys(input).length;
+      const nonBlank = value => typeof value === 'string' && value.trim().length > 0;
+      requireValue(id !== undefined ? fields === 1 && nonBlank(id) : fields === 2 && nonBlank(scope) && nonBlank(key),
+        'invalid_request', 'Choose memory ID or scope and key');
+      return agent(context, 'memory-delete', input);
+    } });
+}
 
 const rpcSpan = (service, method) => ({ kind: SPAN_KIND.SERVER, attributes: { 'rpc.service': service, 'rpc.method': method } });
 const runtimeRpc = (name, method, handler) => {
@@ -143,6 +200,7 @@ const plugin = {
           if (span.isRecording()) span.setAttribute('session.id', connection.sessionId);
           return { content: JSON.stringify(await call(connection, 'POST', `/agent/${action}`, input)) };
         });
+        registerMemoryTools(editor, agent);
         editor.add({ name: 'relay_interactive_reconcile', description: 'Preview or apply interactive-input recovery for an execution.',
           options: { codemode: false }, input: { type: 'object', properties: { operation: { enum: ['preview', 'apply'] }, executionId: { type: 'string' },
             key: { type: 'string', maxLength: 100 }, previewHash: { type: 'string' } }, required: ['operation', 'executionId'], additionalProperties: false },
@@ -319,11 +377,14 @@ const plugin = {
           for (const tool of catalog.tools) delete event.tools[tool.id];
           delete event.tools.shell;
         }
+        if (!scope.readiness) await injectOperationalMemory(connection, event);
         return;
       }
       if (connection?.bindingId) {
         const provision = await call(connection, 'POST', '/agent/interactive-context', {}).catch(() => null);
-        if (provision?.requestId) event.system.push({ type: 'text', text: 'Call relay_interactive_context to read the discussion topic.' });
+        if (!provision) return;
+        if (provision.requestId) event.system.push({ type: 'text', text: 'Call relay_interactive_context to read the discussion topic.' });
+        await injectOperationalMemory(connection, event);
       }
     };
     if ((ctx.options.workerDirectory || ctx.options.workerContextFile) && ctx.session?.hook) briefingHook = await ctx.session.hook('context', event =>

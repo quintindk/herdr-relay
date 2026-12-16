@@ -41,7 +41,8 @@ function table(head, rows, className) {
 }
 const dl = pairs => `<dl>${pairs.map(([name, value]) => `<dt>${esc(name)}</dt><dd>${esc(value ?? '—')}</dd>`).join('')}</dl>`;
 const prose = text => `<pre class="prose-block">\n${esc(text)}</pre>`;
-const nav = [['/agent', 'Home'], ['/agent/tasks', 'Tasks'], ['/agent/tasks/new', 'New task'], ['/agent/agents', 'Agents'], ['/agent/messages', 'Messages'], ['/agent/inbox', 'Inbox'], ['/', 'Human SPA /']];
+const nav = [['/agent', 'Home'], ['/agent/tasks', 'Tasks'], ['/agent/tasks/new', 'New task'], ['/agent/agents', 'Agents'], ['/agent/messages', 'Messages'], ['/agent/inbox', 'Inbox'], ['/agent/memory', 'Memory'], ['/', 'Human SPA /']];
+const memoryKinds = ['fact', 'preference', 'decision', 'person', 'thread'];
 const receiptKey = randomBytes(32);
 const receiptProof = (path, values) => createHmac('sha256', receiptKey).update(JSON.stringify([path, values])).digest('hex');
 function receiptFrom(url) {
@@ -52,7 +53,8 @@ function receiptFrom(url) {
 }
 function page(req, res, url, status, { title, endpoint, state, content, authenticatedUser, canonicalPath, error }) {
   const receipt = error ?? receiptFrom(url);
-  const banner = receipt ? `<div role="${error ? 'alert' : 'status'}" class="banner banner-${error ? 'err' : 'ok'}" data-action="${esc(receipt.action)}" data-entity-id="${esc(receipt.entityId)}" data-revision="${esc(receipt.revision)}">${dl([
+  const banner = error?.status ? `<div role="alert" class="banner banner-err">${dl([['status', error.status], ['message', error.message]])}</div>` :
+    receipt ? `<div role="${error ? 'alert' : 'status'}" class="banner banner-${error ? 'err' : 'ok'}" data-action="${esc(receipt.action)}" data-entity-id="${esc(receipt.entityId)}" data-revision="${esc(receipt.revision)}">${dl([
     ['action', receipt.action], ['entityId', receipt.entityId], ['revision', receipt.revision], ['message', receipt.message],
   ])}</div>` : '';
   const refresh = new URL(url);
@@ -215,6 +217,36 @@ async function view(api, req, pathname, params, values = {}, operation, failedId
     const state = await read('inbox');
     return { ...base, title: 'Actionable Inbox', endpoint: '/api/inbox', state, content: inbox(state.items, board, values, failedId) };
   }
+  if (pathname === '/agent/memory') {
+    if (!board.features?.operationalMemory) return { ...base, title: 'Memory', endpoint: '/api/board', state: { available: false }, content: '<p>Memory is unavailable on this backend.</p>' };
+    const query = allowedSearch(params, ['q', 'scope', 'kind', 'status', 'pinnedOnly', 'limit', 'cursor']);
+    // Signed action receipts also use a status parameter, which is not a filter.
+    if (receiptFrom(new URL(withSearch(pathname, params), 'http://relay'))) query.delete('status');
+    const path = withSearch('memories', query), state = await read(path);
+    const filters = form('GET', pathname, input('q', 'Search memory', query.get('q'), 'type="search" maxlength="4096"') +
+      select('filter-scope', 'scope', 'Scope', [['', 'All'], 'owner', 'agent:*', 'domain:*', 'task:*'], query.get('scope') ?? '') +
+      select('filter-kind', 'kind', 'Kind', [['', 'All'], ...memoryKinds], query.get('kind') ?? '') +
+      select('filter-status', 'status', 'Status', ['all', 'active', 'proposed'], query.get('status') ?? 'all') +
+      `<label><input type="checkbox" name="pinnedOnly" value="1"${['1', 'true'].includes(query.get('pinnedOnly')) ? ' checked' : ''}> Pinned only</label>` + button('Apply filters'), true);
+    const create = form('POST', '/agent/memory', input('scope', 'Scope', values.scope ?? 'owner', 'required maxlength="262"') +
+      input('key', 'Key (optional)', values.key) + select('kind', 'kind', 'Kind', memoryKinds, values.kind ?? 'fact') +
+      select('status', 'status', 'Status', ['active', 'proposed'], values.status ?? 'active') +
+      textarea('memory-content', 'content', 'Content', values.content, 'required maxlength="500"') + input('tags', 'Tags (comma-separated)', values.tags) +
+      input('expiresAt', 'Expires at (optional ISO 8601)', values.expiresAt) +
+      `<label><input type="checkbox" name="pinned" value="1"${values.pinned === '1' ? ' checked' : ''}> Pinned</label>` + button('Create memory'));
+    const rows = state.items.map(item => {
+      const base = `/agent/memory/${encodeEntitySegment(item.id)}`;
+      return `<article><h3>${esc(item.key ?? item.id)}</h3>${dl([['Scope', item.scope], ['Kind', item.kind], ['Status', item.status],
+        ['Pinned', item.pinned ? 'Yes' : 'No'], ['Tags', item.tags.join(', ')], ['Updated', sast(item.updatedAt)]])}${prose(item.content)}` +
+        (item.status === 'proposed' ? form('POST', `${base}/approve`, button('Approve')) : '') +
+        form('POST', `${base}/pin`, hidden('pinned', item.pinned ? '0' : '1') + button(item.pinned ? 'Unpin' : 'Pin')) +
+        form('POST', `${base}/delete`, '<label><input type="checkbox" name="confirm" value="1" required> Confirm deletion</label>' + button('Delete')) + '</article>';
+    });
+    const next = new URLSearchParams(query);
+    if (state.nextCursor) next.set('cursor', state.nextCursor);
+    return { ...base, title: 'Memory', endpoint: `/api/${path}`, state, content: filters + '<h2>New memory</h2>' + create + '<h2>Memories</h2>' +
+      (rows.join('') || '<p>No matching memories.</p>') + (state.nextCursor ? `<p>${link(withSearch(pathname, next), 'Next page')}</p>` : '') };
+  }
   throw new RelayError('not_found', 'Unknown agent console route', 404);
 }
 
@@ -257,6 +289,7 @@ export async function handleAgentHtml(req, res, url, api) {
     const task = /^\/agent\/tasks\/([^/]+)\/(assign|handback|status|comments)$/.exec(url.pathname);
     const agent = /^\/agent\/agents\/([^/]+)\/(messages|remote)$/.exec(url.pathname);
     const item = /^\/agent\/inbox\/([^/]+)\/(read|decide)$/.exec(url.pathname);
+    const memory = /^\/agent\/memory\/([^/]+)\/(approve|pin|delete)$/.exec(url.pathname);
     let endpoint, body, result, receiptEntity;
     if (url.pathname === '/agent/tasks/new') {
       operation = 'create'; endpoint = 'tasks';
@@ -290,6 +323,26 @@ export async function handleAgentHtml(req, res, url, api) {
           'invalid_form', 'Matrix access requires a boolean enabled value');
         body = { key: requireKey(values), enabled: values.enabled === 'true' };
       } else body = { key: requireKey(values), body: values.body, ...(values.subject?.trim() && { subject: values.subject }), kind: values.kind || 'message', replyPolicy: values.replyPolicy || 'none' };
+    } else if (url.pathname === '/agent/memory' || memory) {
+      returnTo = '/agent/memory';
+      operation = `memory-${memory?.[2] ?? 'create'}`;
+      values = await readForm(req);
+      if (!memory) {
+        endpoint = 'memories';
+        body = { scope: values.scope, key: values.key?.trim() || null, kind: values.kind, status: values.status || 'active',
+          content: values.content, tags: (values.tags ?? '').split(',').map(tag => tag.trim()).filter(Boolean), pinned: values.pinned === '1', expiresAt: values.expiresAt?.trim() || null };
+      } else {
+        entityId = decodeWebSegment(memory[1]);
+        endpoint = `memories/${encodeEntitySegment(entityId)}/${memory[2] === 'delete' ? 'delete' : 'update'}`;
+        if (memory[2] === 'delete') {
+          requireValue(values.confirm === '1', 'invalid_form', 'Confirm memory deletion');
+          body = {};
+        } else if (memory[2] === 'approve') body = { status: 'active' };
+        else {
+          requireValue(['1', '0'].includes(values.pinned), 'invalid_form', 'Pin requires a boolean value');
+          body = { pinned: values.pinned === '1' };
+        }
+      }
     } else if (item) {
       operation = item[2]; entityId = decodeWebSegment(item[1]);
       endpoint = `inbox/${encodeEntitySegment(entityId)}/${operation}`; returnTo = '/agent/inbox';
@@ -300,9 +353,10 @@ export async function handleAgentHtml(req, res, url, api) {
     result = await api.mutate(apiUrl(endpoint), body);
     if (result.task) returnTo = taskPath(result.task);
     else if (operation === 'comments') returnTo = taskPath({ id: result.taskId });
-    receiptEntity = result.task ?? result.execution ?? result;
+    receiptEntity = result.task ?? result.execution ?? result.memory ?? result;
     const target = new URL(returnTo, 'http://relay');
-    const receipt = [operation, String(receiptEntity.entityId ?? receiptEntity.id ?? entityId), String(receiptEntity.revision), String(result.message ?? ({ create: 'Task created.', status: 'Task status updated.', comments: 'Comment added.', message: 'Message queued.', assign: 'Task is already with you.', handback: 'Task is already with you.', remote: result.remote ? 'Matrix enabled.' : 'Matrix disabled.' })[operation])];
+    const receipt = [operation, String(receiptEntity.entityId ?? receiptEntity.id ?? entityId), String(receiptEntity.revision ?? '—'), String(result.message ?? ({ create: 'Task created.', status: 'Task status updated.', comments: 'Comment added.', message: 'Message queued.', assign: 'Task is already with you.', handback: 'Task is already with you.', remote: result.remote ? 'Matrix enabled.' : 'Matrix disabled.',
+      'memory-create': 'Memory saved.', 'memory-approve': 'Memory approved.', 'memory-pin': result.pinned ? 'Memory pinned.' : 'Memory unpinned.', 'memory-delete': 'Memory deleted.' })[operation])];
     ['status', 'entityId', 'revision', 'message'].forEach((name, index) => target.searchParams.set(name, receipt[index]));
     target.searchParams.set('receipt', receiptProof(target.pathname, receipt));
     res.writeHead(303, { Location: target.pathname + target.search, 'Cache-Control': 'no-store', 'Content-Security-Policy': agentCsp });
@@ -313,6 +367,9 @@ export async function handleAgentHtml(req, res, url, api) {
     const message = readableError(error);
     const target = new URL(returnTo, 'http://relay');
     let data = { title: 'Request failed', endpoint: '/api/board', state: { code: error instanceof RelayError ? error.code : 'internal_error', message }, content: '' };
+    if (operation.startsWith('memory-')) {
+      return page(req, res, target, status, { ...data, endpoint: '/api/memories', error: { status, message } });
+    }
     if (req.method === 'POST' && (status < 500 || error.code === 'maintenance')) {
       try { data = await view(api, req, target.pathname, target.searchParams, values, operation, entityId); }
       catch { /* Unknown/stale targets have no form to preserve. */ }

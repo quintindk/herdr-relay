@@ -8,14 +8,16 @@ export function validateHeadlessPermissions(permissions) {
   return { mcp: permissions.mcp, shell: permissions.shell ?? false };
 }
 
+const memoryTools = ['relay_memory_put', 'relay_memory_search', 'relay_memory_list', 'relay_memory_delete'];
+
 const workerTools = ['relay_work_read', 'relay_work_submit', 'relay_work_ask', 'relay_owner_message',
   'relay_delegate', 'relay_children', 'relay_review_child', 'relay_wait_children', 'relay_delay', 'relay_message_send', 'relay_messages',
   'relay_message_inspect', 'relay_agents', 'relay_task_list', 'relay_task_inspect', 'relay_task_comments', 'relay_task_relations',
-  'relay_interactive_spawn', 'relay_cli', 'relay_cli_help'];
+  'relay_interactive_spawn', 'relay_cli', 'relay_cli_help', ...memoryTools];
 
 export const headlessNoticeTools = Object.freeze(['relay_status', 'relay_owner_message', 'relay_message_send', 'relay_messages', 'relay_message_inspect',
   'relay_agents', 'relay_task_list', 'relay_task_inspect', 'relay_task_comments', 'relay_task_relations', 'relay_task_resolve',
-  'relay_interactive_spawn', 'relay_cli', 'relay_cli_help']);
+  'relay_interactive_spawn', 'relay_cli', 'relay_cli_help', ...memoryTools]);
 
 export function withHeadlessWorkerTools(permissions) {
   const explicit = new Set(permissions.filter(rule => rule.resource === '*').map(rule => rule.action));

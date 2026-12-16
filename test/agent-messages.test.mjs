@@ -638,12 +638,13 @@ test('fan-out tracking prunes completed notices without evicting active ones, an
     message: 'Too many outbound peer messages sent during a single incoming message notice' });
 });
 
-test('headless workers are allowed delegation, peer messaging, and agent discovery tools', t => {
+test('headless workers are allowed delegation, peer messaging, agent discovery and memory tools', t => {
   const f = fixture(t);
   const perms = headlessSessionPermissions({ directory: '/work', contract: 'SKILL.md', permissions: { mcp: false, shell: false } });
   const allowed = new Set(perms.filter(p => p.effect === 'allow').map(p => p.action));
   for (const tool of ['relay_delegate', 'relay_children', 'relay_wait_children', 'relay_delay', 'relay_message_send', 'relay_messages',
-    'relay_message_inspect', 'relay_agents', 'relay_owner_message', 'relay_interactive_spawn', 'relay_cli']) {
+    'relay_message_inspect', 'relay_agents', 'relay_owner_message', 'relay_interactive_spawn', 'relay_cli',
+    'relay_memory_put', 'relay_memory_search', 'relay_memory_list', 'relay_memory_delete']) {
     assert.ok(allowed.has(tool), `headless permissions should allow ${tool}`);
   }
   const upgraded = withHeadlessWorkerTools([{ action: '*', resource: '*', effect: 'deny' }]);

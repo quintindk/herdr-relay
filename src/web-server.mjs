@@ -7,7 +7,7 @@ import { agentCsp, handleAgentHtml } from './web-agent-html.mjs';
 
 const spaCsp = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const assets = new Map(Object.entries({ 'app.js': 'text/javascript', 'ui-format.js': 'text/javascript', 'entity-path.js': 'text/javascript', 'agent.js': 'text/javascript',
-  'styles.css': 'text/css', 'agent.css': 'text/css' }).map(([name, mime]) => [`/assets/${name}`, [name, mime]]));
+  'memory-view.js': 'text/javascript', 'styles.css': 'text/css', 'agent.css': 'text/css' }).map(([name, mime]) => [`/assets/${name}`, [name, mime]]));
 
 function protectRequest(req, allowedHosts) {
   const expected = trustedWebHost(req, allowedHosts);
@@ -22,12 +22,12 @@ function protectRequest(req, allowedHosts) {
   requireValue(Boolean(actual) && actual === expected, 'cross_origin_forbidden', 'Cross-origin web console requests are not allowed', 403);
 }
 
-export async function startWebConsole({ port = 0, webAllowedHosts, store, streamHub, maintenanceFile, matrixGateway, rateLimitMax = 120,
+export async function startWebConsole({ port = 0, webAllowedHosts, store, streamHub, maintenanceFile, matrixGateway, memoryStore, rateLimitMax = 120,
   rateLimitWindowMs = 60000, keepaliveMs = 20000 } = {}) {
   requireValue([rateLimitMax, rateLimitWindowMs, keepaliveMs].every(value => Number.isSafeInteger(value) && value > 0),
     'invalid_config', 'Web console limits must be positive integers');
   const allowedHosts = new Set(allowedWebHosts(webAllowedHosts));
-  const api = createWebApi({ store, maintenanceFile, matrixGateway });
+  const api = createWebApi({ store, maintenanceFile, matrixGateway, memoryStore });
   const clients = new Set(), pending = new Map(), mutations = [];
   let broadcastTimer;
   const broadcast = payload => {
@@ -109,6 +109,7 @@ export async function startWebConsole({ port = 0, webAllowedHosts, store, stream
     server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
   });
   const unsubscribe = store.addEventListener(onEvent);
+  const unsubscribeMemory = memoryStore?.addEventListener(event => onEvent({ ...event, type: 'memory.changed' }));
   const unsubscribePresence = store.addPresenceListener(onPresence);
   const keepalive = setInterval(() => broadcast(': keepalive\n\n'), keepaliveMs).unref();
   let closing;
@@ -117,6 +118,7 @@ export async function startWebConsole({ port = 0, webAllowedHosts, store, stream
     clearInterval(keepalive);
     clearImmediate(broadcastTimer);
     unsubscribe();
+    unsubscribeMemory?.();
     unsubscribePresence();
     pending.clear();
     for (const client of clients) client.end();

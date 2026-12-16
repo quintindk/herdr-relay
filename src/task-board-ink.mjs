@@ -5,6 +5,7 @@ import { buildBoardRows, buildAgentRows, wrapBoardText } from './task-board-view
 import { BoardDecisionModal, decisionText } from './task-board-decision.mjs';
 import { copyTextToClipboard } from './clipboard.mjs';
 import { GrantsPanel, nativeBoardTabs, nativeBoardViews } from './grants-panel.mjs';
+import { MemoryPanel } from './memory-panel.mjs';
 import { NativeDispatchModal } from './task-board-dispatch.mjs';
 import { RunResultNotificationsPanel } from './run-result-notifications-panel.mjs';
 import { BoardText, modalSize, appendBoardInput } from './board-text.mjs';
@@ -364,6 +365,7 @@ function DetailModal({ detail, close, openOccurrence, openAction, review, openRu
 }
 
 export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, detailRoutine, reviewTask, detailInbox, decideInbox, markInboxRead, pendingDecisions, copyToClipboard = copyTextToClipboard,
+  listMemories, searchMemories, approveMemory, pinMemory, deleteMemory, initialView = 'tasks',
   prepareAgentDelete, deleteAgent, setAgentRemote, prepareScheduleCreation, prepareScheduleCreate, createSchedule, prepareScheduleChange, changeSchedule,
   detailGrant, decideGrant, createGrant, prepareInteractiveRepair, requestInteractiveRepair, pendingGrantDecisions, updateRunResultNotifications, prepareAgentRename, renameAgent, dispatchTask, prepareHandback, handbackTask, assignTask, statusTask, deleteTask, onQuit, interval = 5000, width: fixedWidth, height: fixedHeight }) {
   const window = useWindowSize(); const { exit } = useApp();
@@ -373,7 +375,9 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
   const native = Array.isArray(board.inbox);
   const matrixGateway = board.info?.features?.matrixGateway;
   const matrixBusy = useRef(false);
-  const [view, setView] = useState('tasks');
+  const [view, setView] = useState(initialView);
+  const includeMemory = view === 'memory';
+  const readFixtureMemory = includeMemory && !listMemories;
   const [selectedNativeId, setSelectedNativeId] = useState(null);
   const [decisionModal, setDecisionModal] = useState(null);
   const [settingsModal, setSettingsModal] = useState(null);
@@ -402,7 +406,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     let disposed = false, timer, active;
     const refresh = async () => {
       try {
-        active = new AbortController(); const value = await read(active.signal);
+        active = new AbortController(); const value = await read(active.signal, { includeMemory: readFixtureMemory });
         if (!disposed) { setBoard({ ...value, routines: value.routines ?? [], warnings: value.warnings ?? [] }); setOffline(''); setLoaded(true); }
       }
       catch (error) { if (!disposed) {
@@ -415,7 +419,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     };
     void refresh();
     return () => { disposed = true; clearTimeout(timer); active?.abort(); };
-  }, [read, interval, refreshGeneration, pendingDecisions, pendingGrantDecisions]);
+  }, [read, interval, refreshGeneration, pendingDecisions, pendingGrantDecisions, readFixtureMemory]);
   const taskRows = useMemo(() => {
     const all = buildBoardRows(board, { showDone, showIdle, filter });
     const expanded = new Set(all.filter(row => row.expandable && !collapsed.has(row.id)).map(row => row.id));
@@ -687,7 +691,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     } catch (error) { setReviewModal({ ...current, busy: false, error: clean(error.message || error.code || 'review failed') }); }
   };
   useInput((input, key) => {
-    if (native && view === 'grants') return;
+    if (includeMemory || native && view === 'grants') return;
     if (modal || assignment || reviewModal || detail || decisionModal || settingsModal || renameModal || lifecycleModal || newScheduleModal) return;
     if (searching) {
       if (key.escape) { setSearching(false); setFilter(''); }
@@ -844,6 +848,13 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     ? `${labels[task.status] ?? task.status} · ${decisionText(task.attentionLabel)}` : `[${labels[task.status] ?? task.status}]`;
   const rowBlocks = layoutBoardRows(rows, { columns: width, native, rowText, statusLabel });
   if (quitting) return null;
+  if (includeMemory) return h(MemoryPanel, { board, offline, loaded, width, height, listMemories, searchMemories, approveMemory, pinMemory, deleteMemory,
+    refresh: listMemories ? undefined : (id, patch) => {
+      if (id) setBoard(value => ({ ...value, memories: (value.memories ?? []).flatMap(item => item.id !== id ? [item] : patch ? [{ ...item, ...patch }] : []) }));
+      setRefreshGeneration(value => value + 1);
+    },
+    onView: delta => { setView(value => nativeBoardViews[(nativeBoardViews.indexOf(value) + delta + nativeBoardViews.length) % nativeBoardViews.length]); setSelected(0); setSelectedNativeId(null); },
+    onQuit: () => { setQuitting(true); (onQuit ?? exit)(); } });
   if (native && view === 'grants') return h(GrantsPanel, { board, offline, loaded, width, height, detailGrant, decideGrant, createGrant, prepareInteractiveRepair, requestInteractiveRepair, pendingGrantDecisions,
     refresh: publications => { if (publications) setBoard(value => ({ ...value, grants: { ...value.grants,
       pending: [...publications, ...(value.grants?.pending ?? []).filter(i => i.kind !== 'publication')] } })); setRefreshGeneration(value => value + 1); },

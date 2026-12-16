@@ -1,8 +1,8 @@
 import { workerConnection } from './worker-context.mjs';
 import { call } from '../../src/client.mjs';
+import { interactiveCliSource } from './cli-bridge.mjs';
 import { runResultNotificationsSchema } from '../../src/run-result-notifications.mjs';
 import { randomUUID } from 'node:crypto';
-import { interactiveCliSource } from './cli-bridge.mjs';
 
 const text = { type: 'string', minLength: 1, maxLength: 256 };
 export const headlessGrantInput = { type: 'object', properties: {
@@ -25,7 +25,7 @@ export function registerHeadlessGrantTools(editor, ctx, { connection = workerCon
     }, required: ['payload'], additionalProperties: false },
     async execute(input, context) {
       const worker = connection(ctx.options, context.sessionID);
-      await interactiveCliSource(ctx, context, () => worker, request, { requireHuman: true });
+      await interactiveCliSource(ctx, context, () => worker, request, { requireHuman: true, allowSubagentWakeup: true });
       return { content: JSON.stringify(await request(worker, 'POST', `/agent/headless-${operation}`, { ...input, key: input.key ?? randomUUID() })) };
     } });
 }

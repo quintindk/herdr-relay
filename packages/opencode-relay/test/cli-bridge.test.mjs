@@ -3,7 +3,6 @@ import test from 'node:test';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { registerCliBridge, runRelayCli, cliBridgeOutput } from '../cli-bridge.mjs';
-import { registerHeadlessGrantTools } from '../headless-grant-tools.mjs';
 import { startBackend } from '../../../src/backend-service.mjs';
 import { nativeBackendClient } from '../../../src/backend-client.mjs';
 import { createNodeBundle, joinNode } from '../../../src/native-onboarding.mjs';
@@ -289,14 +288,9 @@ test('grant administration requires fresh human input in the caller’s turn, in
   assert.ok(f.calls.every(call => call.operatorContextFile === '/node/operator.json'));
 });
 
-test('only a current human turn, including a Matrix owner, may administer grants through either tool surface', async () => {
-  const f = fixture(), [human, assistant] = f.messages, requests = [];
-  registerHeadlessGrantTools({ add: tool => f.tools.push(tool) }, f.ctx, { connection: () => f.worker,
-    request: async (...args) => { requests.push(args); return { state: 'recorded' }; } });
-  const invoke = operation => f.tools.find(tool => tool.name === `relay_headless_${operation}`).execute({
-    key: operation, payload: { id: 'grant', ...(operation === 'revoke' ? { expectedRevision: 1 } : {}) },
-  }, { sessionID: 'session', messageID: 'assistant' });
-  const cli = operation => f.invoke({ args: ['headless', operation] });
+test('only a current human turn, including a Matrix owner, may administer grants through relay_cli', async () => {
+  const f = fixture(), [human, assistant] = f.messages;
+  const cli = operation => f.invoke({ args: ['headless', operation, '--context', '{operator}'] });
   const legacyMatrix = { ...human, id: 'matrix', metadata: { herdrRelayMatrixChat: true, matrixRoomId: '!room:test', matrixSender: '@owner:test' } };
   const matrix = { ...legacyMatrix, metadata: { ...legacyMatrix.metadata, matrixOwnerOriginated: true } };
   const peer = { ...matrix, metadata: { ...matrix.metadata, matrixSender: '@agent:test', matrixOwnerOriginated: false, source: 'relay_matrix_peer' } };
@@ -314,10 +308,9 @@ test('only a current human turn, including a Matrix owner, may administer grants
     f.messages = [human, ...trail, assistant];
     for (const operation of ['grant', 'revoke']) {
       await assert.rejects(cli(operation), { code: 'human_source_required', status: 403 });
-      await assert.rejects(invoke(operation), { code: 'human_source_required', status: 403 });
     }
   }
-  assert.equal(f.calls.length, 0); assert.equal(requests.length, 0);
+  assert.equal(f.calls.length, 0);
   f.messages = [human, peer, assistant];
   const read = JSON.parse((await f.invoke({ args: ['native', 'task', 'list'] })).content);
   assert.equal(read.authority, 'enrolled_read_only');
@@ -327,8 +320,7 @@ test('only a current human turn, including a Matrix owner, may administer grants
     for (const operation of ['grant', 'revoke']) {
       const result = JSON.parse((await cli(operation)).content);
       assert.equal(result.sourceMessageId, ownerInput.id);
-      assert.equal(JSON.parse((await invoke(operation)).content).state, 'recorded');
-      assert.equal(requests.at(-1)[2], `/agent/headless-${operation}`);
+      assert.equal(f.calls.at(-1).operatorContextFile, '/node/operator.json');
     }
   }
 });

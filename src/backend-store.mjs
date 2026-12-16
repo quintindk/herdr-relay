@@ -352,6 +352,28 @@ export class BackendStore {
       return row ? { state: 'recorded', hash: row.hash, receipt: JSON.parse(row.data), execution } : { state: 'absent', execution };
     });
   }
+  *headlessCreatedTaskIds(legacyTaskIds, targetExecutions, allExecutions = this.all('execution')) {
+    if (!legacyTaskIds.size || !targetExecutions.length) return;
+    const targetIds = new Set(targetExecutions.map(execution => execution.id));
+    const creations = new Map();
+    // Applied receipts also cover reference reuse. Only creation events establish provenance.
+    for (const { data } of this.db.prepare("SELECT data FROM changes WHERE json_extract(data, '$.type') = 'task.create'").iterate()) {
+      const event = JSON.parse(data);
+      if (legacyTaskIds.has(event.entityId)) creations.set(event.entityId, creations.has(event.entityId) ? null : event);
+    }
+    const executionsById = new Map(allExecutions.map(execution => [execution.id, execution]));
+    const prefix = 'headless-task:';
+    for (const [taskId, event] of creations) {
+      if (event?.actor?.type !== 'node' || typeof event.actor.id !== 'string' || typeof event.causation !== 'string' || !event.causation.startsWith(prefix)) continue;
+      const suffix = event.causation.slice(prefix.length), matches = [];
+      // Check every possible execution/key separator. Execution IDs can contain colons.
+      for (let end = suffix.indexOf(':'); end !== -1; end = suffix.indexOf(':', end + 1)) {
+        const execution = executionsById.get(suffix.slice(0, end));
+        if (execution?.targetNodeId === event.actor.id) matches.push(execution);
+      }
+      if (matches.length === 1 && targetIds.has(matches[0].id)) yield taskId;
+    }
+  }
   attachmentReceiptState(actor, key) {
     authoriseBlobUpload(this, actor);
     requireValue(validKey(key), 'invalid_key', 'Bounded idempotency key required');
@@ -969,8 +991,10 @@ export class BackendStore {
         }
       }
       string(p.title, 'title', 512);
+      const createdByAgentId = authority.headlessTaskAgentId ?? authority.interactiveRequest?.requesterAgentId;
       const task = { ...p, id: p.id ?? `task_${randomUUID()}`, description: p.description ?? '', status: p.status ?? 'todo', priority: p.priority ?? 'medium',
-        parentId: p.parentId ?? null, dependencies: p.dependencies ?? [], labels: p.labels ?? [], responsibleUserId: this.owner };
+        parentId: p.parentId ?? null, dependencies: p.dependencies ?? [], labels: p.labels ?? [], responsibleUserId: this.owner,
+        ...(createdByAgentId ? { createdByAgentId } : {}) };
       this.validateTask(task);
       const receipt = created('task', task);
       if (p.externalReference) {
@@ -1129,7 +1153,7 @@ export class BackendStore {
         ['none', 'human', 'agent'].includes(p.reviewPolicy ?? 'none'),
         'invalid_delegation', 'Independent target and supported review policy required');
       const task = { id: p.taskId, title: p.title, description: p.instructions, status: 'todo', priority: 'medium',
-        parentId: parent.taskId ?? null, dependencies: [], labels: [], responsibleUserId: this.owner };
+        parentId: parent.taskId ?? null, dependencies: [], labels: [], responsibleUserId: this.owner, createdByAgentId: parent.targetAgentId };
       this.validateTask(task);
       const child = created('task', task);
       this.event('task.create', child, actor, p.id);
@@ -1499,6 +1523,7 @@ export class BackendStore {
   validateTask(task) {
     string(task.title, 'title', 512);
     requireValue(typeof task.description === 'string' && task.description.length <= 65536 && taskStatuses.includes(task.status) &&
+      (task.createdByAgentId === undefined || validId(task.createdByAgentId)) &&
       ['critical', 'high', 'medium', 'low'].includes(task.priority) && Array.isArray(task.labels) && task.labels.length <= 64 && task.labels.every(validId),
     'invalid_request', 'Invalid task fields');
     requireValue(Array.isArray(task.dependencies) && task.dependencies.length <= 100 && new Set(task.dependencies).size === task.dependencies.length &&

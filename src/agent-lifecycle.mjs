@@ -1,6 +1,9 @@
 import { normaliseIsoTimestamp, now, requireValue } from './protocol.mjs';
 import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 import { nodeGrantPolicy } from './grants.mjs';
+import { memoryDomainPattern } from './memory-store.mjs';
+
+export { effectiveMemoryInject } from './memory-store.mjs';
 
 const terminal = new Set(['completed', 'cancelled', 'failed', 'rejected']);
 const references = (value, id) => value && typeof value === 'object' && Object.entries(value).some(([key, item]) =>
@@ -165,12 +168,24 @@ export function deleteStaleAgents(store, actor, { deleteAfterDays = DEFAULT_AGE_
 export function applyAgentLifecycle(store, actor, p, { changed }) {
   store.ownerOnly(actor);
   requireValue(p && typeof p === 'object' && !Array.isArray(p) &&
-    Object.keys(p).every(k => ['id', 'expectedRevision', 'pinned', 'ephemeral', 'archive', 'reactivate'].includes(k)) &&
+    Object.keys(p).every(k => ['id', 'expectedRevision', 'pinned', 'ephemeral', 'archive', 'reactivate', 'memoryInject', 'memoryDomains'].includes(k)) &&
     typeof p.id === 'string' && p.id, 'invalid_request', 'Valid agent lifecycle payload required');
   const agent = store.get('agent', p.id);
   if (p.expectedRevision !== undefined) store.revision(agent, p.expectedRevision);
   requireValue(!(p.archive && p.reactivate), 'invalid_request', 'Cannot archive and reactivate simultaneously');
   const patch = {};
+  if (p.memoryInject !== undefined) {
+    requireValue([null, 'pinned', 'off'].includes(p.memoryInject), 'invalid_request', 'memoryInject must be pinned, off, or null');
+    patch.memoryInject = p.memoryInject;
+  }
+  if (p.memoryDomains !== undefined) {
+    const domains = p.memoryDomains;
+    requireValue(domains === null || typeof domains === 'object' && !Array.isArray(domains) &&
+      Object.entries(domains).every(([key, names]) => ['allow', 'deny'].includes(key) && Array.isArray(names) &&
+        names.length <= 32 && names.every(name => typeof name === 'string' && memoryDomainPattern.test(name))),
+    'invalid_request', 'memoryDomains must be null or contain allow/deny lists of up to 32 domain names each');
+    patch.memoryDomains = domains === null ? null : Object.fromEntries(Object.entries(domains).map(([key, names]) => [key, [...new Set(names)]]));
+  }
   if (p.pinned !== undefined) {
     requireValue(typeof p.pinned === 'boolean', 'invalid_request', 'pinned must be boolean');
     patch.pinned = p.pinned;

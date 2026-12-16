@@ -136,23 +136,35 @@ async function runCli({ args, directory, sessionId, operatorContextFile, workerC
   }
 }
 
-export async function interactiveCliSource(ctx, context, connection = workerConnection, request = call, { readOnly = false, requireHuman = false } = {}) {
-  return withSpan('relay.cli_source', {}, () => resolveInteractiveCliSource(ctx, context, connection, request, readOnly, requireHuman));
+export async function interactiveCliSource(ctx, context, connection = workerConnection, request = call, { readOnly = false, requireHuman = false, allowSubagentWakeup = false } = {}) {
+  return withSpan('relay.cli_source', {}, () => resolveInteractiveCliSource(ctx, context, connection, request, readOnly, requireHuman, allowSubagentWakeup));
 }
 
-function assertCurrentHumanTurn(messages, triggerIndex, callIndex) {
+const backgroundResult = /^\s*<background-result\b/;
+function blocksWakeupContinuation(message) {
+  const metadata = message.metadata ?? {};
+  if (Object.hasOwn(metadata, 'herdrRelayNotice')) return true;
+  if (message.type === 'synthetic') return !(metadata.instruction || metadata.source === 'subagent' ||
+    metadata.source === 'shell' || backgroundResult.test(message.text ?? ''));
+  if (message.type !== 'user') return false;
+  const text = message.text ?? (message.content ?? message.parts ?? []).filter(part => part.type === 'text').map(part => part.text).join('\n');
+  return !supportingInput(message) || !backgroundResult.test(text);
+}
+
+function assertCurrentHumanTurn(messages, triggerIndex, callIndex, allowSubagentWakeup = false) {
   const trigger = messages[triggerIndex];
+  const end = allowSubagentWakeup && callIndex < 0 ? messages.length : callIndex;
   // Instruction loads are passive. Wakeups and completed turns cannot reuse a
-  // human source. Completion of a tool-call step alone does not end the turn.
+  // human source for the CLI. The dedicated grant tools accept continuations.
   requireValue(humanInput(trigger) && !Object.hasOwn(trigger.metadata ?? {}, 'herdrRelayNotice') &&
-    callIndex > triggerIndex && !messages.slice(triggerIndex + 1, callIndex).some(message =>
+    end > triggerIndex && !messages.slice(triggerIndex + 1, end).some(allowSubagentWakeup ? blocksWakeupContinuation : message =>
       message.type === 'user' || message.type === 'idle' || message.type === 'synthetic' && !message.metadata?.instruction ||
       message.type === 'assistant' && (message.finish === 'stop' || message.finish !== 'tool-calls' &&
         (message.finish != null || message.time?.completed != null) && !message.content?.some(part => part.type === 'tool'))),
     'human_source_required', 'Use a current human request for grant administration and other operator commands', 403);
 }
 
-async function resolveInteractiveCliSource(ctx, context, connection, request, readOnly, requireHuman) {
+async function resolveInteractiveCliSource(ctx, context, connection, request, readOnly, requireHuman, allowSubagentWakeup = false) {
   const worker = connection(ctx.options, context.sessionID);
   const headless = isHeadlessWorker(worker);
   const session = await ctx.session.get({ sessionID: context.sessionID });
@@ -166,7 +178,7 @@ async function resolveInteractiveCliSource(ctx, context, connection, request, re
   const triggerIndex = messages.findLastIndex(message =>
     ['user', 'shell', 'location-switched'].includes(message.type) && !supportingInput(message));
   const trigger = messages[triggerIndex];
-  if (requireHuman) assertCurrentHumanTurn(messages, triggerIndex, callIndex);
+  if (requireHuman) assertCurrentHumanTurn(messages, triggerIndex, callIndex, allowSubagentWakeup);
   const standingRead = readOnly && worker.bindingId && Number.isSafeInteger(worker.bindingRevision) && worker.bindingRevision > 0;
   let source;
   if (trigger?.type === 'user' && (trigger.metadata?.herdrRelayInvocation || trigger.metadata?.herdrRelayNotice)) {
