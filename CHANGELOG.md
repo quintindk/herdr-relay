@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.3.2 — 16 December 2026
+
+- Hash `schedule.ask` command keys as `schedule-question:<sha256>` so long
+  occurrence IDs, run IDs, and caller keys never exceed the backend's
+  256-character key limit.
+- Classify HTTP `400` `invalid_key` (any action) and `schedule.ask`
+  transactional validation errors as definitive refusals (`applied: false`,
+  `effectsUncertain: false`) rather than uncertain outbox conflicts, and allow
+  `definitivePublicationRefusal()` to unblock and abandon legacy wedged
+  overlong-key outbox rows.
+- Remove `frink` from `SIMPSONS_POOL` following its promotion to a pinned role
+  persona.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.3.1 — 16 December 2026
 
 - Add built-in Matrix voice personas for `homer` (Homer Simpson), `frink`

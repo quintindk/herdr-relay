@@ -326,3 +326,21 @@ test('an unobserved scheduled prompt times out only once native input is idle an
   assert.equal(f.journal.work(f.id).observation.reason, 'message_not_observed');
   await f.assertFailed('native_observation_timeout', 60_000);
 });
+
+test('schedule.ask hashes its command key so long occurrence, run, and caller keys never exceed 256 characters', async t => {
+  const f = await scheduledObservationFixture(t);
+  const longCallerKey = 'gmail-sweep:reconcile-receipt-verifier:' + 'a'.repeat(150);
+  const work = f.journal.work(f.id);
+  assert.ok(`schedule-question:${f.id}:${work.execution.runId}:${longCallerKey}`.length > 256);
+  f.journal.save({ ...work,
+    staged: { kind: 'question', key: longCallerKey, payload: { prompt: 'Confirm receipt reconciliation?', humanRequired: true } } });
+  f.native.snapshot.messages = [f.owned, { id: 'terminal', type: 'idle', outcome: 'succeeded' }];
+  await f.tick(1);
+  const row = f.journal.db.prepare("SELECT key, data FROM outbox WHERE json_extract(data, '$.command.action') = 'schedule.ask'").get();
+  assert.ok(row, 'schedule.ask queued');
+  assert.match(row.key, /^schedule-question:[a-f0-9]{64}$/);
+  assert.ok(row.key.length <= 256);
+  await f.flush();
+  const question = f.backend.all('question').find(q => q.prompt === 'Confirm receipt reconciliation?');
+  assert.ok(question, 'schedule.ask committed cleanly on backend');
+});

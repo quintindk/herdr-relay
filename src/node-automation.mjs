@@ -491,7 +491,7 @@ export async function tickAutomation(journal, resolveBinding, clock = Date.now()
     }
     if (work.staged?.kind === 'question') {
       journal.transaction(() => {
-        journal.queue({ key: `schedule-question:${occurrence.id}:${work.execution.runId}:${work.staged.key}`, action: 'schedule.ask', payload: {
+        journal.queue({ key: `schedule-question:${digest([occurrence.id, work.execution.runId, work.staged.key])}`, action: 'schedule.ask', payload: {
           id: `question_${digest([occurrence.id, work.execution.runId, work.staged.key])}`, occurrenceId: occurrence.id,
           scheduleId: occurrence.scheduleId, definitionRevision: occurrence.definition.revision, intendedAt: occurrence.intendedAt,
           bindingId: binding.id, runId: work.execution.runId, targetAgentId: work.execution.targetAgentId,
