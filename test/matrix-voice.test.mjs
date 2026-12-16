@@ -487,8 +487,8 @@ test('buildVoiceNoteContent produces MSC3245 voice message events with optional 
   });
 });
 
-test('voice personas cover all six characters, honour overrides and enforce ZONOS3-safe prompts', () => {
-  for (const name of ['lisa', 'skinner', 'barney', 'smithers', 'otto', 'lenny']) {
+test('voice personas cover all ten characters, honour overrides and enforce ZONOS3-safe prompts', () => {
+  for (const name of ['lisa', 'skinner', 'barney', 'smithers', 'otto', 'lenny', 'homer', 'frink', 'carl', 'bob']) {
     assert.equal(typeof VOICE_PERSONAS[name], 'string');
     assert.ok(VOICE_PERSONAS[name].length > 40, `${name} persona is descriptive`);
     assert.doesNotMatch(VOICE_PERSONAS[name], /\*[^*]+\*|<[^>]+>/, `${name} persona has no stage tags`);
@@ -501,8 +501,13 @@ test('voice personas cover all six characters, honour overrides and enforce ZONO
   assert.match(VOICE_PERSONAS.smithers, /nervous perfectionism|contingencies/);
   assert.match(VOICE_PERSONAS.otto, /gnarly.*bogus|heavy-metal gear|ready to shred/);
   assert.match(VOICE_PERSONAS.lenny, /cooling towers|blue-collar|misplaced optimism/);
+  assert.match(VOICE_PERSONAS.homer, /D'oh!.*Woo-hoo!/);
+  assert.match(VOICE_PERSONAS.frink, /glavin.*hoyvin-mayvin.*mm-hai/);
+  assert.match(VOICE_PERSONAS.carl, /grounded, dry, pragmatic|voice of reason/);
+  assert.match(VOICE_PERSONAS.bob, /Sideshow Bob.*Shakespearean stage|Latinate phrasing/);
 
   assert.equal(resolveVoicePersona('LISA'), VOICE_PERSONAS.lisa);
+  assert.equal(resolveVoicePersona('BOB'), VOICE_PERSONAS.bob);
   assert.equal(resolveVoicePersona('unknown-agent'), DEFAULT_VOICE_STYLE_PROMPT);
   assert.equal(resolveVoicePersona('toString'), DEFAULT_VOICE_STYLE_PROMPT);
   assert.equal(resolveVoicePersona('unknown-agent', { defaultPrompt: 'Custom default.' }), 'Custom default.');
