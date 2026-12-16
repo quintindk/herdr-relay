@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.3.0 — 16 December 2026
+
+- Store cross-machine operational memory in `stateDir/memory.sqlite`, a SQLite
+  sidecar with mode `0600`, write-ahead logging and schema `1`. Search with FTS5
+  and BM25 ranking. Store one item of up to 500 characters per entry and update
+  it in place with `UNIQUE(scope, key)`. Expire entries at `expires_at <= now()`
+  and prune task entries on closure. Leave `backend.sqlite` and `node.sqlite`
+  unchanged.
+- Separate memory into `owner`, `agent:<agentId>`, `domain:<name>` and
+  `task:<taskId>` scopes. Apply per-agent `memoryDomains` allow and deny lists.
+  Restrict task memory to participating and creating agents, including `1.2.0`
+  headless creators identified by unambiguous `task.create` events.
+- Reject PEM private keys, GitHub, Stripe, OpenAI, Anthropic, AWS and Matrix
+  tokens, explicit `Bearer <token>` values and passwords in URI userinfo with
+  or without a username. Reject at more than one layer without echoing the
+  value. Allow vault pointers such as `bw:item/...`.
+- Add backend `/v1/memories*` routes and advertise
+  `features.operationalMemory: true`. Fence node `/agent/memory-*` endpoints to
+  the active receiver, refuse
+  writes from readiness probes and invalidate cached boot context on changes.
+  Add `herdr-relay native memory list|search|put|approve|pin|delete`.
+- Expose four `relay_memory_*` Model Context Protocol (MCP) tools to interactive
+  and headless workers, including active runs and idle notices. Default
+  `memoryInject` to `pinned` for pinned interactive agents and `off` for headless
+  and ephemeral agents. Limit pinned boot context to 20 items and 2,000
+  characters, including a one-line index of non-pinned entries. Continue without
+  injected context if it is unavailable and give agents a three-line habit
+  instruction.
+- Add `Memory` as the sixth Relay Board tab. Filter by status, pin and wildcard
+  scope on the backend, search live with `/`, and load more results with `m`.
+  Use `a` to approve, `p` to pin and `x` to delete after confirmation. Open a
+  detail dialogue, use the `1.2.0` paging keys and keep errors in the Memory tab.
+- Add Web Console `/api/memories*` endpoints, a `Memory` tab and server-rendered
+  `/agent/memory` forms. Search and filter live, create and edit inline with a
+  character counter, and approve, pin or delete entries. Server-sent refreshes
+  preserve the loaded range and selection across page boundaries. Failed queries
+  clear stale results.
+- Allow `relay_headless_grant` and `relay_headless_revoke` on subagent and
+  background wake-up continuations from a local human turn or a positively
+  marked Matrix owner turn. Keep Matrix peer hops, unmarked Matrix turns and
+  Relay notices blocked, and retain strict `relay_cli` operator checks.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required. Document SQLite-safe online
+  backup and restore for `memory.sqlite` alongside `backend.sqlite`.
+
 ## 1.2.0 — 16 December 2026
 
 - Rediscover OpenCode's loopback endpoint on startup, `ECONNREFUSED` or HTTP
