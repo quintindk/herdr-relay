@@ -9,6 +9,7 @@ import { nodeEnrolmentUsage } from '../src/interactive-capacity.mjs';
 import { buildGrantsView } from '../src/grants-view.mjs';
 import { NodeJournal } from '../src/node-journal.mjs';
 import { definitivePublicationRefusal } from '../src/publication-outcomes.mjs';
+import { digest } from '../src/protocol.mjs';
 
 function fixture(t, { ceiling = 13, existing = 12 } = {}) {
   const store = new BackendStore(':memory:'); t.after(() => store.close());
@@ -215,4 +216,41 @@ test('a transaction-refused repair publication retains evidence without becoming
   const row = journal.db.prepare('SELECT * FROM outbox WHERE key=?').get(command.key);
   assert.equal(definitivePublicationRefusal(row).applied, false);
   await journal.flush(() => assert.fail('A refused correction must not replay'));
+});
+
+test('invalid_key is a definitive transactional refusal and unblocks legacy overlong schedule.ask outbox rows', async t => {
+  const journal = new NodeJournal(':memory:', { nodeId: 'node', instanceId: 'backend' }); t.after(() => journal.close());
+  const overlongKey = `schedule-question:occurrence_${'f'.repeat(64)}:run_${'9'.repeat(64)}:gmail-sweep:reconcile-receipt-verifier:${'a'.repeat(120)}`;
+  assert.ok(overlongKey.length > 256);
+  const command = { key: overlongKey, action: 'schedule.ask', payload: { id: 'q1', occurrenceId: 'occ1', scheduleId: 'job', definitionRevision: 1, intendedAt: new Date().toISOString(), bindingId: 'b1', runId: 'r1', prompt: 'Clarify?', humanRequired: true } };
+
+  // 1. Fresh invalid_key refusal becomes refused / definitively_rejected (never uncertain conflict)
+  journal.queue(command);
+  await assert.rejects(journal.flush(async () => { throw Object.assign(Error('Bounded idempotency key required'), { code: 'invalid_key', status: 400 }); }));
+  const refused = journal.receipt(overlongKey);
+  assert.equal(refused.state, 'refused');
+  assert.equal(refused.applied, false);
+  assert.equal(refused.effectsUncertain, false);
+  const refusedRow = journal.db.prepare('SELECT * FROM outbox WHERE key=?').get(overlongKey);
+  assert.deepEqual(definitivePublicationRefusal(refusedRow), { id: overlongKey, action: 'schedule.ask', error: 'invalid_key', applied: false, kind: 'transactional_validation' });
+
+  // 2. Legacy wedged 1.2.0 outbox row (state='conflict', outcome='uncertain', effectsUncertain=true, key > 256)
+  // is recognised as definitively non-applied and can be abandoned via native node recover publication.
+  const legacyKey = `${overlongKey}-legacy`;
+  const legacyCmd = { ...command, key: legacyKey };
+  journal.queue(legacyCmd);
+  const legacyHash = journal.db.prepare('SELECT hash FROM outbox WHERE key=?').get(legacyKey).hash;
+  const legacyItem = { command: legacyCmd, state: 'conflict', outcome: 'uncertain', effectsUncertain: true, error: 'invalid_key', attempts: 1, updatedAt: new Date().toISOString() };
+  journal.db.prepare('UPDATE outbox SET state=?, data=? WHERE key=?').run('conflict', JSON.stringify(legacyItem), legacyKey);
+  const legacyRow = journal.db.prepare('SELECT key, hash, state, data FROM outbox WHERE key=?').get(legacyKey);
+  assert.equal(legacyRow.hash, legacyHash);
+  assert.equal(definitivePublicationRefusal(legacyRow)?.applied, false);
+  const abandoned = journal.abandonPublication(legacyKey, {
+    key: 'recover-legacy-invalid-key',
+    reason: 'Abandon unsendable >256-char schedule.ask outbox row',
+    expectedDigest: digest(legacyItem),
+    backup: { path: '/tmp/backup', sha256: '0'.repeat(64) },
+  });
+  assert.equal(abandoned.state, 'administratively_abandoned');
+  assert.equal(abandoned.applied, false);
 });
