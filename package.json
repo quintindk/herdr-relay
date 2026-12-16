@@ -38,7 +38,8 @@
     "nodeSchema": 1,
     "interactiveProvisioning": 1,
     "agentDeletion": 1,
-    "collaboration": 1
+    "collaboration": 1,
+    "scheduledDelegation": 1
   },
   "relayInstaller": {
     "protocol": 1
@@ -54,8 +55,8 @@
     "smoke:v2": "npm --prefix packages/opencode-relay run smoke -- --tui"
   },
   "dependencies": {
-    "@opencode/client": "2.1.0",
-    "@opencode/schema": "2.1.0",
+    "@opencode/client": "2.5.1",
+    "@opencode/schema": "2.5.1",
     "@opentelemetry/api": "1.10.0",
     "@opentelemetry/context-async-hooks": "3.1.2",
     "@opentelemetry/core": "3.1.2",
@@ -71,7 +72,7 @@
   },
   "devDependencies": {
     "@babel/core": "7.29.7",
-    "@opencode/plugin": "2.1.0",
+    "@opencode/plugin": "2.5.1",
     "babel-preset-solid": "1.9.12",
     "ink-testing-library": "^4.0.0"
   },

@@ -30,17 +30,7 @@ export function boardExecutionCommand(task, key, payload, collaboration) {
 
 export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId, ownerGrantApi } = {}) {
   const terminalId = `terminal:${randomUUID()}`;
-  let approvalSession, approvalApi;
-  const grantApi = async (method, path, body) => {
-    if (ownerGrantApi) return ownerGrantApi(method, path, body);
-    if (!approvalSession || Date.parse(approvalSession.credential.scope.expiresAt) < Date.now() + 30000) {
-      requireValue(api.withToken, 'human_grant_transport_required', 'Human Grants transport is unavailable');
-      approvalSession = await api('POST', '/v1/grants/ui-session', { terminalId });
-      approvalApi = api.withToken(approvalSession.token);
-    }
-    try { return await approvalApi(method, path, body); }
-    catch (error) { if (error.status === 401) approvalSession = null; throw error; }
-  };
+  const grantApi = ownerGrantApi ?? api;
   const all = (collection, signal, filters = {}) => withSpan('board.load_collection', { attributes: { kind: collection } },
     span => readCollection(collection, signal, filters, span));
   const readCollection = async (collection, signal, filters, span) => {
@@ -261,7 +251,7 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
       } else requireValue(previous.command.payload.id === executionId, 'decision_conflict', 'Original handback identity changed');
       const execution = await decisionJournal.submit(api, command, instanceId);
       requireValue(execution.taskId === taskId, 'invalid_decision_receipt', 'Handback task differs from the preview');
-      return { state: 'recorded', execution, message: 'With you. Task returned to Todo. Assignment withdrawn; native process termination is not claimed.' };
+      return { state: 'recorded', execution, message: 'Assignment withdrawn. Task returned to Todo.' };
     },
     async dispatchTask({ taskId, expectedRevision, instanceId, key, payload }) {
       requireValue(decisionJournal && key && payload?.targetAgentId && typeof payload.instructions === 'string' &&

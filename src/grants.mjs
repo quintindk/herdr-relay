@@ -130,12 +130,12 @@ export function requestInteractiveGrant(store, actor, p, { created, selection })
 
 function approvalActor(store, actor) {
   store.ownerOnly(actor);
-  requireValue(!actor.scope || actor.scope.kind === 'grant_approval', 'human_grant_decision_required', 'Grant decisions require the human Grants UI, not an agent/operator command', 403);
+  requireValue(!actor.scope || ['node_operator', 'grant_approval'].includes(actor.scope.kind), 'forbidden', 'Owner or joined operator required', 403);
 }
 
 export function issueGrantApprovalSession(store, actor, p) {
   store.ownerOnly(actor);
-  requireValue(!actor.scope || actor.scope.kind === 'node_operator', 'human_grant_decision_required', 'Human TUI operator context required', 403);
+  requireValue(!actor.scope || actor.scope.kind === 'node_operator', 'human_grant_decision_required', 'Owner or joined operator required', 403);
   fields(p, ['terminalId']);
   requireValue(typeof p.terminalId === 'string' && p.terminalId.length > 0 && p.terminalId.length <= 128, 'invalid_request', 'Terminal identity required');
   return store.issueCredential({ type: 'user', id: store.owner, scope: { kind: 'grant_approval', terminalId: p.terminalId,

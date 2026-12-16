@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { buildBackendStreamRequest, nativeBackendClient } from './backend-client.mjs';
 import { isNodeStreamAction, NODE_STREAM_BATCH_LIMIT, NODE_STREAM_BODY_LIMIT, ROUTE_ACTIVATED, ROUTE_CANCELLED } from './node-stream.mjs';
+import { opencodeConnectionError } from './opencode-connection-errors.mjs';
 
 export const V2_STREAM_EVENT_TYPES = Object.freeze([
   'session.created', 'session.renamed', 'session.step.started', 'session.step.ended', 'session.step.failed',
@@ -134,9 +135,12 @@ async function* actions(body) {
 
 function chatInput(action, sessionID) {
   const context = action.context?.slice(-20).map(item => typeof item === 'string' ? item : `${item.sender}: ${item.body}`);
+  // An older gateway sends the same unmarked envelope for owners and peers.
+  const matrixOwnerOriginated = action.ownerOriginated === true && action.peerHop !== true;
   return { sessionID,
     text: context?.length ? `Recent room context:\n${context.join('\n')}\n\nMessage from ${action.sender}:\n${action.body}` : action.body,
-    metadata: { herdrRelayMatrixChat: true, matrixRoomId: action.roomId, matrixSender: action.sender,
+    metadata: { herdrRelayMatrixChat: true, matrixRoomId: action.roomId, matrixSender: action.sender, matrixOwnerOriginated,
+      ...(!matrixOwnerOriginated ? { source: 'relay_matrix_peer' } : {}),
       ...(action.threadRootId ? { matrixThreadRootId: action.threadRootId } : {}) } };
 }
 
@@ -144,6 +148,7 @@ export class NodeStreamClient {
   #controller = new AbortController();
   #endpoints = new Map();
   #streamEpochs = new Map();
+  #routes = new Map();
   #outbox = new Map();
   #remoteRefused = new Map();
   #chats = new Map();
@@ -249,20 +254,39 @@ export class NodeStreamClient {
               { type: 'relay.stream.reset', data: { sessionID: sessionId } });
           }
         }
-        for await (const event of endpoint.client.event.subscribe({ signal })) {
-          if (signal.aborted) break;
-          if (!forwardedTypes.has(event?.type)) continue;
-          for (const { agentId, sessionId, binding } of endpoint.sessions.get(event.data?.sessionID) ?? []) {
-            const directory = binding.identity.directory;
-            if (this.getBinding(agentId) !== binding || (event.location?.directory !== undefined && event.location.directory !== directory)) continue;
-            // Only the delivery identity is relevant. Never add prompt content to the pipe.
-            const frame = event.type === 'session.inbox.delivered' ?
-              { type: event.type, data: { sessionID: sessionId, inboxID: event.data.inboxID } } : event;
-            this.#bufferOutbound(agentId, sessionId, key, directory, frame);
+        const client = endpoint.client;
+        try {
+          for await (const event of client.event.subscribe({ signal })) {
+            if (signal.aborted) break;
+            if (!forwardedTypes.has(event?.type)) continue;
+            for (const { agentId, sessionId, binding } of endpoint.sessions.get(event.data?.sessionID) ?? []) {
+              const directory = binding.identity.directory;
+              if (this.getBinding(agentId) !== binding || (binding.streamEndpointKey ?? binding.native.client) !== key ||
+                (event.location?.directory !== undefined && event.location.directory !== directory)) continue;
+              // Only the delivery identity is relevant. Never add prompt content to the pipe.
+              const frame = event.type === 'session.inbox.delivered' ?
+                { type: event.type, data: { sessionID: sessionId, inboxID: event.data.inboxID } } : event;
+              this.#bufferOutbound(agentId, sessionId, key, directory, frame);
+            }
           }
+        } catch (error) {
+          if (signal.aborted || !opencodeConnectionError(error)) throw error;
+          const natives = new Set([...endpoint.sessions.values()].flat().filter(({ agentId, binding }) =>
+            this.getBinding(agentId) === binding && this.isAgentRemote(agentId) &&
+            (binding.streamEndpointKey ?? binding.native.client) === key).map(({ binding }) => binding.native));
+          await Promise.allSettled([...natives].map(async native => native.refreshClient?.(native.client)));
+          this.syncBindings();
         }
       }));
     }
+    for (const [agentId, route] of active) {
+      const previous = this.#routes.get(agentId);
+      if (previous?.sessionId === route.sessionId && previous.key !== route.key) {
+        this.#bufferOutbound(agentId, route.sessionId, route.key, route.directory,
+          { type: 'relay.stream.reset', data: { sessionID: route.sessionId } });
+      }
+    }
+    this.#routes = active;
   }
 
   #dropOutbound(agentId, queue) {
@@ -393,25 +417,30 @@ export class NodeStreamClient {
   async #prompt(agentId, binding, action, signal) {
     const client = binding.native.client;
     const sessionID = binding.identity.sessionId;
-    const useCreate = typeof client.message?.create === 'function';
-    if (!useCreate && typeof client.session?.prompt !== 'function') return;
+    if (typeof client.message?.create !== 'function' && typeof client.session?.prompt !== 'function') return;
     const input = chatInput(action, sessionID);
     const chatId = typeof action.id === 'string' && action.id ? action.id : null;
     const promptMessageID = chatId ? `msg_${randomUUID().replaceAll('-', '')}` : null;
-    const control = (type, data) => this.#bufferOutbound(agentId, sessionID, binding.streamEndpointKey ?? client,
+    const control = (type, data) => this.#bufferOutbound(agentId, sessionID, binding.streamEndpointKey ?? binding.native.client,
       binding.identity.directory, { type, data: { sessionID, chatId, ...data } });
     let activated = false;
     try {
       const result = await withDeadline(send => {
-        // V2 prompt returns the accepted inbox item, not the eventual turn. Its
-        // SSE delivery and steps can race the HTTP response. Supply our own ID
-        // and order activation ahead of native events on the same outbox.
-        if (chatId) {
-          activated = true;
-          input.id = promptMessageID;
-          control(ROUTE_ACTIVATED, { roomId: action.roomId, threadRoot: action.threadRootId ?? null, promptMessageID });
-        }
-        return useCreate ? client.message.create(input, { signal: send }) : client.session.prompt({ ...input, delivery: 'queue' }, { signal: send });
+        const submit = current => {
+          if (current !== client) this.syncBindings();
+          send.throwIfAborted();
+          // V2 prompt returns the accepted inbox item, not the eventual turn. Its
+          // SSE delivery and steps can race the HTTP response. Supply our own ID
+          // and order activation ahead of native events on the same outbox.
+          if (chatId) {
+            activated = true;
+            input.id = promptMessageID;
+            control(ROUTE_ACTIVATED, { roomId: action.roomId, threadRoot: action.threadRootId ?? null, promptMessageID });
+          }
+          return typeof current.message?.create === 'function' ? current.message.create(input, { signal: send }) :
+            current.session.prompt({ ...input, delivery: 'queue' }, { signal: send });
+        };
+        return binding.native.withClient ? binding.native.withClient(submit, { write: true, signal: send }) : submit(client);
       }, signal, requestTimeoutMs);
       if (promptMessageID && result?.id && result.id !== promptMessageID) throw Error('OpenCode accepted a different prompt identity');
     } catch (error) {
@@ -467,6 +496,7 @@ export class NodeStreamClient {
     for (const endpoint of this.#endpoints.values()) endpoint.controller.abort();
     this.#endpoints.clear();
     this.#streamEpochs.clear();
+    this.#routes.clear();
     this.#remoteRefused.clear();
     for (const [agentId, queue] of this.#outbox) this.#dropOutbound(agentId, queue);
     for (const queue of this.#chats.values()) queue.items.length = 0;

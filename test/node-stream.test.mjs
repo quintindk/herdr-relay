@@ -10,6 +10,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OpenCode } from '@opencode/client';
 import { NativeOpenCodeV2 } from '../packages/opencode-relay/native.mjs';
+import { humanInput } from '../packages/opencode-relay/native-input.mjs';
+import { registerCliBridge } from '../packages/opencode-relay/cli-bridge.mjs';
+import { registerHeadlessGrantTools } from '../packages/opencode-relay/headless-grant-tools.mjs';
 import { startBackend } from '../src/backend-service.mjs';
 import { buildBackendStreamRequest, nativeBackendClient } from '../src/backend-client.mjs';
 import { bootstrapNode } from '../src/node-bootstrap.mjs';
@@ -430,14 +433,15 @@ test('inbound Matrix chat waits for availability, preserves FIFO and stops selec
   f.startClient();
   await until(() => f.streamHub.isNodeConnected('node'), 'node SSE ready');
   const send = item => assert.deepEqual(f.streamHub.sendToNode('node', item), { delivered: true });
-  send(chat('first', { context: ['earlier', { sender: '@agent:test', body: 'previous reply' }], threadRootId: '$thread' }));
-  send(chat('second')); send(chat('third'));
+  send(chat('first', { ownerOriginated: true, context: ['earlier', { sender: '@agent:test', body: 'previous reply' }], threadRootId: '$thread' }));
+  send(chat('second', { sender: '@agent:test', peerHop: true })); send(chat('third'));
   await until(() => native.attempts.length >= 2, 'worker polls until available');
   assert.deepEqual(native.prompts, []);
   native.setBusy(false);
   await until(() => native.prompts.length === 3, 'FIFO drained');
   assert.deepEqual(native.prompts.map(prompt => prompt.text), ['Recent room context:\nearlier\n@agent:test: previous reply\n\nMessage from @human:test:\nfirst', 'second', 'third']);
-  assert.deepEqual(native.prompts[0].metadata, { herdrRelayMatrixChat: true, matrixRoomId: '!room:test', matrixSender: '@human:test', matrixThreadRootId: '$thread' });
+  assert.deepEqual(native.prompts[0].metadata, { herdrRelayMatrixChat: true, matrixRoomId: '!room:test', matrixSender: '@human:test', matrixOwnerOriginated: true, matrixThreadRootId: '$thread' });
+  assert.deepEqual(native.prompts[1].metadata, { herdrRelayMatrixChat: true, matrixRoomId: '!room:test', matrixSender: '@agent:test', matrixOwnerOriginated: false, source: 'relay_matrix_peer' });
   assert.equal(native.prompts[0].delivery, 'queue');
   assert.equal('synthetic' in native.prompts[0], false);
 
@@ -452,6 +456,43 @@ test('inbound Matrix chat waits for availability, preserves FIFO and stops selec
   send(chat('barrier'));
   await until(() => native.prompts.length >= 5, 'post-stop message delivered');
   assert.deepEqual(native.prompts.slice(3).map(prompt => prompt.text), ['keep this', 'barrier']);
+});
+
+test('only positively marked Matrix owners and local humans can administer grants', async t => {
+  const f = await fixture(t), native = await nativeFixture(f);
+  const { identity: { sessionId: sessionID, directory } } = native.bind('alpha');
+  f.startClient();
+  await until(() => f.streamHub.isNodeConnected('node'), 'node SSE ready');
+  const actions = [chat('Legacy unmarked Matrix turn'), chat('Matrix peer hop', { peerHop: true, sender: '@peer:test' }),
+    chat('Matrix owner turn', { ownerOriginated: true }), chat('Peer cannot also be owner', { peerHop: true, ownerOriginated: true })];
+  for (const action of actions) assert.deepEqual(f.streamHub.sendToNode('node', action), { delivered: true });
+  await until(() => native.prompts.length === actions.length, 'all Matrix prompts submitted to OpenCode');
+
+  const worker = { agentId: 'alpha', sessionId: sessionID, bindingId: 'binding', bindingRevision: 1 };
+  const tools = new Map(), calls = [], transcript = [{ id: 'human', type: 'user' }, { id: 'assistant', type: 'assistant' }];
+  const location = { directory };
+  const ctx = { options: { workerDirectory: f.root }, location, session: {
+    get: async () => ({ location }), context: async () => transcript,
+  }, permission: { assert: async () => {} } };
+  const editor = { add: tool => tools.set(tool.name, tool) };
+  registerCliBridge(editor, ctx, { connection: () => worker, workerContextPath: () => join(f.root, 'worker.json'),
+    runCli: async input => { calls.push(input.args.join(' ')); return { exitCode: 0 }; } });
+  registerHeadlessGrantTools(editor, ctx, { connection: () => worker,
+    request: async (_worker, _method, path) => { calls.push(path); return { state: 'recorded' }; } });
+  const invoke = (name, input) => tools.get(name).execute(input, { sessionID, messageID: 'assistant' });
+  for (const [prompt, allowed] of [...native.prompts.map((prompt, index) => [prompt, index === 2]), [{ text: 'Local OpenCode TUI request' }, true]]) {
+    transcript[0] = { id: 'human', type: 'user', text: prompt.text, metadata: prompt.metadata, time: { created: 1 } };
+    assert.equal(humanInput(transcript[0]), allowed, prompt.text);
+    if (prompt.metadata) assert.equal(prompt.metadata.matrixOwnerOriginated, allowed);
+    calls.length = 0;
+    for (const operation of ['grant', 'revoke']) {
+      const cli = invoke('relay_cli', { args: ['headless', operation] });
+      const direct = invoke(`relay_headless_${operation}`, { key: operation, payload: { id: 'grant', expectedRevision: 1 } });
+      if (allowed) await Promise.all([cli, direct]);
+      else await Promise.all([cli, direct].map(result => assert.rejects(result, { code: 'human_source_required', status: 403 })));
+    }
+    assert.deepEqual(calls.sort(), allowed ? ['/agent/headless-grant', '/agent/headless-revoke', 'headless grant', 'headless revoke'] : []);
+  }
 });
 
 test('chat resolves the live binding by agent ID and permission replies target exact active or historical sessions', async t => {

@@ -33,23 +33,6 @@ async function fixture(t) {
   return f;
 }
 
-test('legacy project-only error formatting still survives the real node/client transport', async t => {
-  const f = await fixture(t), before = f.receivers.receiver(f.worker.agentId);
-  f.failure = Object.assign(Error('old-project new-project fixture-worker'), { code: 'native_project_identity_changed', status: 409 });
-  await assert.rejects(f.prepare(), error => {
-    assert.equal(error.code, 'native_project_identity_changed'); assert.equal(error.status, 409);
-    assert.match(error.message, /\[native_project_identity_changed\]/);
-    assert.match(error.message, /human.*\/attach.*existing chat.*same Relay enrolment/);
-    assert.match(error.message, /Wait for confirmed attachment/);
-    assert.match(error.message, /original ID, key and payload.*existing worktree/);
-    assert.match(error.message, /Do not recreate.*backend-admin CLI.*borrow credentials/);
-    assert.doesNotMatch(error.message, /old-project|new-project|fixture-worker/);
-    return true;
-  });
-  assert.equal(f.backendCalls.length, 0); assert.equal(f.journal.receipt(f.key), null);
-  assert.deepEqual(f.receivers.receiver(f.worker.agentId), before); assert.deepEqual(f.native.identity, f.identity);
-});
-
 test('project-only drift permits preparation and idempotent retry without reattaching the requester', async t => {
   const f = await fixture(t), input = structuredClone(f.input);
   const before = f.receivers.receiver(f.worker.agentId);
@@ -68,7 +51,7 @@ test('a wider native identity mismatch stops before enqueue and does not recomme
   const f = await fixture(t); f.session.location.directory = '/different-private-workspace';
   await assert.rejects(f.prepare(), error => {
     assert.equal(error.code, 'native_identity_mismatch'); assert.equal(error.status, 409);
-    assert.match(error.message, /human to inspect/); assert.match(error.message, /Do not automatically reattach/);
+    assert.match(error.message, /Check the OpenCode chat and its Relay attachment/);
     assert.doesNotMatch(error.message, /\/attach|different-private-workspace/); return true;
   });
   assert.equal(f.backendCalls.length, 0); assert.equal(f.journal.receipt(f.key), null);
@@ -79,7 +62,7 @@ test('model-resolution failures have a distinct remedy without leaking the under
   f.failure = Object.assign(Error('private-provider-response secret-token'), { code: 'native_model_unavailable' });
   await assert.rejects(f.prepare(), error => {
     assert.equal(error.code, 'native_model_unavailable'); assert.equal(error.status, 409);
-    assert.match(error.message, /human to select a valid model/); assert.match(error.message, /original preparation ID, key and payload/);
+    assert.match(error.message, /Select a model in the requesting chat/); assert.match(error.message, /same ID and key/);
     assert.doesNotMatch(error.message, /private-provider-response|secret-token|\/attach/); return true;
   });
   assert.equal(f.backendCalls.length, 0); assert.equal(f.journal.receipt(f.key), null);

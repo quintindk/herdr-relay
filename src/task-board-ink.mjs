@@ -10,6 +10,7 @@ import { RunResultNotificationsPanel } from './run-result-notifications-panel.mj
 import { BoardText, modalSize, appendBoardInput } from './board-text.mjs';
 import { routineDetailLayout } from './board-detail-layout.mjs';
 import { layoutBoardRows, boardRowViewport } from './board-row-layout.mjs';
+import { boardListPage, boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 import { AgentRenamePanel } from './agent-rename-panel.mjs';
 import { LifecycleDeletePanel, ScheduleCreatePanel, scheduleFormPayload } from './lifecycle-panels.mjs';
 import { canMarkInboxRead } from './inbox-read.mjs';
@@ -62,7 +63,8 @@ function StatusModal({ modal, setModal, submit, width, height }) {
       if (modal.confirm) setModal(value => ({ ...value, confirm: false, scroll: undefined })); else setModal(null);
       return;
     }
-    if (key.pageDown || key.pageUp) { setModal(value => ({ ...value, scroll: Math.max(0, Math.min(maxScroll, start + (key.pageDown ? viewport : -viewport))) })); return; }
+    const page = boardPageDelta(input, key, viewport, !modal.confirm && ['action', 'comment'].includes(modal.field));
+    if (page !== undefined) { setModal(value => ({ ...value, scroll: clampBoardOffset(start + page, maxScroll) })); return; }
     if (modal.confirm) { if (key.return || input === '\r' || input === '\n') void submit(modal); return; }
     if (key.tab) { setModal(value => ({ ...value, field: fields[(fields.indexOf(value.field) + (key.shift ? fields.length - 1 : 1)) % fields.length], scroll: undefined })); return; }
     if (modal.field === 'status' && (key.upArrow || key.downArrow || input === 'j' || input === 'k')) {
@@ -96,55 +98,63 @@ function StatusModal({ modal, setModal, submit, width, height }) {
 }
 
 function AssignmentModal({ modal, setModal, submit, width, height }) {
+  const { width: modalWidth, height: modalHeight } = modalSize(width, height, 72, Math.max(9, modal.agents.length + 6));
+  const viewport = Math.max(1, modalHeight - 6);
+  const start = clampBoardOffset(modal.index - Math.floor(viewport / 2), modal.agents.length - viewport);
   useInput((input, key) => {
     if (modal.busy) return;
     if (key.escape) { setModal(null); return; }
-    if (key.downArrow || input === 'j') setModal(value => ({ ...value, index: Math.min(value.agents.length - 1, value.index + 1) }));
-    if (key.upArrow || input === 'k') setModal(value => ({ ...value, index: Math.max(0, value.index - 1) }));
+    const move = boardPageDelta(input, key, viewport) ?? (key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : undefined);
+    if (move !== undefined) { setModal(value => ({ ...value, index: clampBoardOffset(value.index + move, value.agents.length - 1) })); return; }
     if (key.return || input === '\r' || input === '\n') void submit(modal);
   });
-  const modalWidth = Math.max(8, Math.min(72, width - 2));
-  return h(Box, { position: 'absolute', width: modalWidth, height: Math.min(height - 2, Math.max(9, modal.agents.length + 6)),
-    left: Math.max(0, Math.floor((width - modalWidth) / 2)), top: Math.max(0, Math.floor((height - Math.max(9, modal.agents.length + 6)) / 2)),
-    borderStyle: 'round', borderColor: 'cyan', backgroundColor: 'black', paddingX: 2, flexDirection: 'column' },
-  h(Text, { bold: true, color: 'cyan' }, `Assign · ${modal.task.identifier || modal.task.id}`),
+  return h(Box, { position: 'absolute', width: modalWidth, height: modalHeight,
+    left: Math.max(0, Math.floor((width - modalWidth) / 2)), top: Math.max(0, Math.floor((height - modalHeight) / 2)),
+    borderStyle: 'round', borderColor: 'cyan', backgroundColor: 'black', paddingX: 2, flexDirection: 'column', overflow: 'hidden' },
+  h(Text, { bold: true, color: 'cyan', wrap: 'truncate-end' }, `Assign · ${modal.task.identifier || modal.task.id}`),
   h(Box, { height: 1 }),
-  ...modal.agents.map((agent, index) => h(Text, { key: agent.id, inverse: modal.index === index,
-    bold: modal.index === index, color: modal.index === index ? 'cyan' : undefined },
-  `${modal.index === index ? '●' : '○'} ${agent.name || agent.id} · ${agent.availability}`)),
-  modal.error ? h(Text, { color: 'red' }, modal.error) : null,
-  h(Box, { flexGrow: 1 }), h(Text, { dimColor: true }, '↑↓ select · Enter assign · Esc cancel'));
+  ...modal.agents.slice(start, start + viewport).map((agent, i) => {
+    const active = modal.index === start + i;
+    return h(Text, { key: agent.id, inverse: active, bold: active, color: active ? 'cyan' : undefined, wrap: 'truncate-end', flexShrink: 0 },
+      `${active ? '●' : '○'} ${agent.name || agent.id} · ${agent.availability}`);
+  }),
+  modal.error ? h(Text, { color: 'red', wrap: 'truncate-end' }, modal.error) : null,
+  h(Box, { flexGrow: 1 }), h(Text, { dimColor: true, wrap: 'truncate-end' }, '↑↓ select · PgUp/Dn · Enter assign · Esc cancel'));
 }
 
 function ReviewModal({ modal, setModal, submit, width, height }) {
   const { width: modalWidth, height: modalHeight } = modalSize(width, height, 72, 24);
   const columns = Math.max(1, modalWidth - 6), viewport = Math.max(1, modalHeight - 8);
+  const editing = !modal.confirm && modal.decision === 'reject';
+  const text = `Candidate ${modal.candidate}\n\nFeedback\n${modal.reason}${editing ? '▏' : ''}${modal.error ? `\nError: ${modal.error}` : ''}`;
+  const maxScroll = Math.max(0, wrapBoardText(text, columns).length - viewport);
+  const start = clampBoardOffset(modal.scroll ?? (editing ? maxScroll : 0), maxScroll);
   useInput((input, key) => {
     if (modal.busy) return;
     if (key.escape) {
-      if (modal.confirm) setModal(value => ({ ...value, confirm: false })); else setModal(null);
+      if (modal.confirm) setModal(value => ({ ...value, confirm: false, scroll: undefined })); else setModal(null);
       return;
     }
-    if (key.pageDown || key.pageUp) { setModal(value => ({ ...value, scroll: Math.max(0, (value.scroll || 0) + (key.pageDown ? viewport : -viewport)) })); return; }
+    const page = boardPageDelta(input, key, viewport, editing);
+    if (page !== undefined) { setModal(value => ({ ...value, scroll: clampBoardOffset(start + page, maxScroll) })); return; }
     if (modal.confirm) { if (key.return || input === '\r' || input === '\n') void submit(modal); return; }
     if (modal.decision === 'reject') {
       if ((key.return || input === '\r' || input === '\n') && !key.shift) {
-        if (modal.reason.trim()) setModal(value => ({ ...value, confirm: true, error: '' }));
+        if (modal.reason.trim()) setModal(value => ({ ...value, confirm: true, error: '', scroll: 0 }));
         else setModal(value => ({ ...value, error: 'Rejection feedback is required' }));
         return;
       }
       const reason = appendBoardInput(modal.reason, input, key, 4000);
-      if (reason !== modal.reason) setModal(value => ({ ...value, reason, scroll: 0 }));
+      if (reason !== modal.reason) setModal(value => ({ ...value, reason, scroll: undefined }));
       return;
     }
-    if (key.return || input === '\r' || input === '\n') setModal(value => ({ ...value, confirm: true }));
+    if (key.return || input === '\r' || input === '\n') setModal(value => ({ ...value, confirm: true, scroll: 0 }));
   });
   return h(Box, { position: 'absolute', width: modalWidth, height: modalHeight,
     left: Math.max(0, Math.floor((width - modalWidth) / 2)), top: Math.max(0, Math.floor((height - modalHeight) / 2)),
     borderStyle: 'round', borderColor: 'magenta', backgroundColor: 'black', paddingX: 2, flexDirection: 'column', overflow: 'hidden' },
   h(BoardText, { text: `${modal.decision === 'accept' ? 'Approve' : 'Reject'} · ${modal.identifier}`, columns, rows: 2, bold: true, color: 'magenta' }),
-  h(BoardText, { text: `Candidate ${modal.candidate}\n\nFeedback\n${modal.reason}${!modal.confirm ? '▏' : ''}${modal.error ? `\nError: ${modal.error}` : ''}`,
-    columns, rows: viewport, scroll: modal.scroll || 0, tail: !modal.confirm && !modal.scroll }),
+  h(BoardText, { text, columns, rows: viewport, scroll: start }),
   modal.confirm ? h(Text, { bold: true, color: 'magenta' }, `Confirm ${modal.decision}`) : null,
   h(Box, { flexGrow: 1 }),
   h(Text, { dimColor: true }, modal.confirm ? 'Enter apply · Esc back' : modal.decision === 'reject' ? 'Type feedback · Enter review · Esc cancel' : 'Enter review · Esc cancel'));
@@ -173,16 +183,14 @@ function AgentDetailModal({ detail, close, rename, remove, matrixGateway, width,
       `Binding revision: ${agent.bindingRevision ?? 'Unknown'}`, `Last reported availability: ${agent.reportedAvailability || 'unknown'}`,
       ...(typeof agent.inHerdr === 'boolean' ? [`In Herdr: ${agent.inHerdr ? 'yes' : 'no'}`] : [])] : []),
   ] : [detail.error ? `Agent detail unavailable: ${detail.error}` : 'Loading agent…']).flatMap(line => wrapBoardText(line, w - 6));
-  const start = Math.min(scroll, Math.max(0, lines.length - viewport));
+  const maxScroll = Math.max(0, lines.length - viewport), start = Math.min(scroll, maxScroll);
   useInput((input, key) => {
     if (input === 'n' && rename && agent) { void rename(agent); return; }
     if (input === 'x' && remove && agent) { void remove(agent); return; }
     if (key.escape || key.return || input === 'q') { close(); return; }
     if (input === 't') { setTechnical(value => !value); setScroll(0); return; }
-    if (key.downArrow || input === 'j') setScroll(value => Math.min(Math.max(0, lines.length - viewport), value + 1));
-    if (key.upArrow || input === 'k') setScroll(value => Math.max(0, value - 1));
-    if (key.pageDown) setScroll(value => Math.min(Math.max(0, lines.length - viewport), value + viewport));
-    if (key.pageUp) setScroll(value => Math.max(0, value - viewport));
+    const move = boardPageDelta(input, key, viewport) ?? (key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : undefined);
+    if (move !== undefined) setScroll(clampBoardOffset(start + move, maxScroll));
   });
   return h(Box, { position: 'absolute', width: w, height: size, left: Math.max(0, Math.floor((width - w) / 2)), top: Math.max(0, Math.floor((height - size) / 2)),
     borderStyle: 'round', borderColor: 'cyan', backgroundColor: 'black', paddingX: 2, flexDirection: 'column', overflow: 'hidden' },
@@ -217,13 +225,12 @@ function DetailModal({ detail, close, openOccurrence, openAction, review, openRu
   const viewportHeight = Math.max(1, modalHeight - 2 - titleRows - footerRows - 2 - (detail.kind === 'task' ? tabsRows + 1 : 0));
   const wrapLines = value => wrapBoardText(value, contentWidth);
   let content = [], taskSections;
+  const actionStarts = [];
   if (!detail.loading && !detail.error && detail.kind === 'task') {
     const task = detail.data.task;
     const result = detail.data.result;
     taskSections = {
-      Actions: [task.attentionLabel || 'Needs your attention', '', ...actions.flatMap((item, i) => [
-        `${i === actionIndex ? '›' : ' '} ${item.kind === 'question' ? 'Answer question' : item.kind === 'review' ? 'Review result' : 'Acknowledge reminder'}`,
-        ...wrapLines(item.summary), ''])],
+      Actions: [task.attentionLabel || 'Needs your attention', ''],
       Overview: [...(task.reference ? [`Reference: ${task.reference}`, ...(task.source?.metadata?.identifier ? [`Imported alias: ${task.source.metadata.identifier}`] : []), ''] : []),
         'Title', ...wrapLines(task.title), '', ...(task.originKind === 'routine_execution' ? [`Routine occurrence ${task.originRunId}`, ''] : []),
         ...(task.attentionLabel ? [task.attentionLabel, `Responsible: ${task.responsibleName || task.responsibleUserId || 'Not set'}`, `Worker: ${task.executionAgentName || 'None'}`, ''] : []),
@@ -247,11 +254,19 @@ function DetailModal({ detail, close, openOccurrence, openAction, review, openRu
       ]) : ['No attachments.'],
       Activity: detail.data.activity?.length ? detail.data.activity.flatMap(wrapLines) : ['No recorded interactions.'],
     };
+    if (taskTabs[tab] === 'Actions') {
+      taskSections.Actions = taskSections.Actions.flatMap(wrapLines);
+      actions.forEach((item, i) => {
+        actionStarts.push(taskSections.Actions.length);
+        taskSections.Actions.push(...wrapLines(`${i === actionIndex ? '›' : ' '} ${item.kind === 'question' ? 'Answer question' : item.kind === 'review' ? 'Review result' : 'Acknowledge reminder'}`),
+          ...wrapLines(item.summary), '');
+      });
+    }
     content = taskSections[taskTabs[tab]];
   }
   const routineLayout = detail.kind === 'routine' && detail.data && !detail.loading && !detail.error
     ? routineDetailLayout(detail.data, detail.occurrences, contentWidth) : null;
-  content = routineLayout ? routineLayout.lines.map(line => line.text) : content.flatMap(wrapLines);
+  content = routineLayout ? routineLayout.lines.map(line => line.text) : actionStarts.length ? content : content.flatMap(wrapLines);
   if (detail.error) content = wrapLines(`Detail failed: ${detail.error}`);
   const scrollKey = detail.kind === 'task' ? taskTabs[tab] : 'Routine';
   const scroll = Math.min(scrolls[scrollKey] ?? 0, Math.max(0, content.length - viewportHeight));
@@ -264,10 +279,31 @@ function DetailModal({ detail, close, openOccurrence, openAction, review, openRu
       void controlSchedule(detail.data, input === 'x' ? 'delete' : detail.data.enabled === false || detail.data.state === 'paused' ? 'resume' : 'pause'); return;
     }
     if (detail.kind === 'task' && input === 't') { setTechnical(value => !value); return; }
+    const page = boardPageDelta(input, key, viewportHeight);
     if (detail.kind === 'task' && taskTabs[tab] === 'Actions') {
       if (key.return) { void openAction(actions[actionIndex]); return; }
-      if (key.downArrow || input === 'j') { setActionIndex(value => Math.min(actions.length - 1, value + 1)); return; }
-      if (key.upArrow || input === 'k') { setActionIndex(value => Math.max(0, value - 1)); return; }
+      const move = page ?? (key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : undefined);
+      if (move !== undefined && actionStarts.length) {
+        if (!Number.isFinite(move)) {
+          setActionIndex(move < 0 ? 0 : actions.length - 1);
+          setScroll(move < 0 ? 0 : maxScroll);
+          return;
+        }
+        const start = actionStarts[actionIndex], end = (actionStarts[actionIndex + 1] ?? content.length) - viewportHeight;
+        if (page !== undefined && end > start && (page > 0 ? scroll < end : scroll > start)) {
+          setScroll(page > 0 ? Math.min(scroll + page, end) : Math.max(scroll + page, start));
+          return;
+        }
+        const direction = Math.sign(move), target = actionStarts[actionIndex] + move;
+        let next = clampBoardOffset(actionIndex + direction, actions.length - 1);
+        while (next + direction >= 0 && next + direction < actions.length && direction * (actionStarts[next] - target) < 0) next += direction;
+        if (next !== actionIndex) {
+          setActionIndex(next);
+          const heading = actionStarts[next];
+          if (page !== undefined || heading < scroll || heading >= scroll + viewportHeight) setScroll(Math.min(maxScroll, heading));
+        } else if (page !== undefined) setScroll(direction > 0 ? maxScroll : 0);
+        return;
+      }
     }
     if (detail.kind === 'task' && ['A', 'F', 'R'].includes(input)) { review(input); return; }
     if (key.escape || input === 'q' || input === '\r' || input === '\n') close();
@@ -288,10 +324,9 @@ function DetailModal({ detail, close, openOccurrence, openAction, review, openRu
     }
     if (key.downArrow || input === 'j') move(1);
     if (key.upArrow || input === 'k') move(-1);
-    if (key.pageDown) move(viewportHeight);
-    if (key.pageUp) move(-viewportHeight);
-    if (key.home) { setScroll(0); if (detail.kind === 'routine') detail.setOccurrence(0); }
-    if (key.end) { setScroll(maxScroll); if (detail.kind === 'routine') detail.setOccurrence(Math.max(0, detail.occurrences.length - 1)); }
+    if (page === -Infinity) { setScroll(0); if (detail.kind === 'routine') detail.setOccurrence(0); }
+    else if (page === Infinity) { setScroll(maxScroll); if (detail.kind === 'routine') detail.setOccurrence(Math.max(0, detail.occurrences.length - 1)); }
+    else if (page !== undefined) move(page);
     if (detail.kind === 'routine' && input === 'o') void openOccurrence();
   });
   const box = { position: 'absolute', width: modalWidth, height: modalHeight,
@@ -350,7 +385,6 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
   const [offline, setOffline] = useState(''); const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState(0); const [modal, setModal] = useState(null);
   const [rowScroll, setRowScroll] = useState(0);
-  useEffect(() => { setRowScroll(0); }, [selected, selectedNativeId, view, width, height]);
   const [assignment, setAssignment] = useState(null); const [reviewModal, setReviewModal] = useState(null);
   const [reviewFeedback, setReviewFeedback] = useState('');
   const [quitting, setQuitting] = useState(false);
@@ -401,10 +435,13 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
   const nativeIndex = selectedNativeId ? rows.findIndex(row => row.id === selectedNativeId) : -1;
   const selectedIndex = native ? nativeIndex >= 0 ? nativeIndex : Math.min(selected, Math.max(0, rows.length - 1)) : rows[selected]?.type === 'section'
     ? Math.max(0, rows.findIndex((row, index) => index >= selected && row.type !== 'section')) : selected;
+  useEffect(() => { setRowScroll(0); }, [selectedIndex, selectedNativeId, view, width, height]);
   nativeSelection.current = { view, id: rows[selectedIndex]?.id, index: selectedIndex };
   useEffect(() => {
-    if (native && nativeIndex < 0 && rows[selectedIndex]) setSelectedNativeId(rows[selectedIndex].id);
-  }, [native, nativeIndex, rows, selectedIndex]);
+    if (native && nativeIndex < 0 && rows[selectedIndex]) {
+      setSelectedNativeId(current => current === selectedNativeId ? rows[selectedIndex].id : current);
+    }
+  }, [native, nativeIndex, rows, selectedIndex, selectedNativeId]);
   useEffect(() => { setSelected(value => {
     value = Math.max(0, Math.min(rows.length - 1, value));
     if (rows[value]?.type !== 'section') return value;
@@ -623,7 +660,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     try {
       if (!prepareHandback || !handbackTask) throw Error('Human handback is unavailable on this board');
       const preview = await prepareHandback({ taskId: current.task.id });
-      setAssignment({ ...current, task: preview.task || current.task, busy: false, stage: 'handback', preview, text: '', scroll: 0 });
+      setAssignment({ ...current, task: preview.task || current.task, busy: false, stage: 'handback', preview, text: '', scroll: undefined });
     } catch (error) { setAssignment({ ...current, busy: false, error: clean(error.message) }); }
   };
   const prepareReview = key => {
@@ -657,7 +694,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
       else if (key.return) setSearching(false);
       else if (key.backspace || key.delete) setFilter(value => [...value].slice(0, -1).join(''));
       else if (input && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(input)) setFilter(value => value + input);
-      setSelected(0); setSelectedNativeId(null); return;
+      setSelected(0); setSelectedNativeId(null); setRowScroll(0); return;
     }
     if (key.escape && decisionReceipt) { setDecisionReceipt(null); return; }
     if (input === 'q' || key.escape) { setQuitting(true); (onQuit ?? exit)(); return; }
@@ -671,18 +708,21 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
       setView(value => views[(views.indexOf(value) + (key.shift ? views.length - 1 : 1)) % views.length]);
       setSelected(0); setSelectedNativeId(null); return;
     }
-    const move = delta => setSelected(() => {
-      let next = selectedIndex;
-      do { next = Math.max(0, Math.min(rows.length - 1, next + delta)); }
-      while (rows[next]?.type === 'section' && next > 0 && next < rows.length - 1);
-      if (native) setSelectedNativeId(rows[next]?.id ?? null);
-      return next;
-    });
-    if (key.upArrow || input === 'k') move(-1);
-    if (key.downArrow || input === 'j') move(1);
-    if (key.pageDown || key.pageUp) {
-      setRowScroll(value => Math.max(0, Math.min(Math.max(0, (rowBlocks[selectedIndex]?.length || 0) - bodyHeight),
-        value + (key.pageDown ? 1 : -1) * Math.max(1, bodyHeight - 1)))); return;
+    const selectable = index => rows[index]?.type !== 'section';
+    const select = next => { setSelected(next); if (native) setSelectedNativeId(rows[next]?.id ?? null); };
+    const page = boardPageDelta(input, key, bodyHeight);
+    if (page !== undefined) {
+      const next = boardListPage(rowBlocks, selectedIndex, rowScroll, bodyHeight, page, selectable);
+      if (next.index !== selectedIndex) select(next.index);
+      setRowScroll(next.offset);
+      return;
+    }
+    const step = key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : 0;
+    if (step) {
+      let next = selectedIndex + step;
+      while (next >= 0 && next < rows.length && !selectable(next)) next += step;
+      if (next >= 0 && next < rows.length) { select(next); setRowScroll(0); }
+      return;
     }
     if (input === ' ' || key.leftArrow || key.rightArrow) {
       const row = rows[selectedIndex];
@@ -826,14 +866,16 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     native ? `${view === 'agents' && board.localNode ? `LOCAL ${board.localNode.name} · ${localAgentCount} ${localAgentCount === 1 ? 'agent' : 'agents'} · ` : ''}${nativeCounts} · ${live}`
       : `OPEN ${summary.open}  ACTIVE ${summary.active}  BLOCKED ${summary.blocked}  REVIEW ${summary.review}  ${live}`]
     .flatMap(text => wrapBoardText(text, width));
+  const pagingHint = `PgUp/Dn · g/G${width >= 100 ? ' · Ctrl+U/D' : ''}`;
   const footer = (searching ? [`/${filter}▏  Enter apply · Esc clear`] : notice ? [notice.text] : native && decisionReceipt
     ? [`✓ ${decisionReceipt.message}`, decisionReceipt.kind === 'question' ? 'Any required review will appear in this Inbox.' : decisionReceipt.title,
       'Esc dismiss acknowledgement · Tab view · Enter open · q quit']
-    : [native ? 'j/k move · Enter open · Tab view · Space fold · / search' : 'j/k move · Enter/Tab detail · Space/←/→ fold · / search',
+    : [native ? width < 65 ? `j/k · ${pagingHint} · Enter · Tab · Space fold · /`
+      : `j/k · ${pagingHint} · Enter open · Tab view · Space fold · / search` : `j/k · ${pagingHint} · Enter/Tab detail · Space/←/→ fold · / search`,
       native ? view === 'schedules' ? `${board.scheduleManagementAvailable && createSchedule ? 'c create · x delete · p pause/resume · ' : ''}n run result notifications · h cancelled · r refresh · q quit`
-        : view === 'agents' ? `${matrixGateway && setAgentRemote ? 'm matrix · ' : ''}${board.agentRenamingAvailable && renameAgent ? 'n rename · ' : ''}${board.agentDeletionAvailable && deleteAgent ? 'x delete inactive · ' : ''}PgUp/Dn · r refresh · q quit`
-        : view === 'inbox' ? `${markInboxRead ? 'm mark read · ' : ''}PgUp/Dn · r refresh · q quit`
-        : `h done · ${dispatchTask ? 'a assign · ' : ''}PgUp/Dn · r refresh · s status · q quit` : 'h done · i idle · r refresh · a assign · s status · q quit'])
+        : view === 'agents' ? `${matrixGateway && setAgentRemote ? 'm matrix · ' : ''}${board.agentRenamingAvailable && renameAgent ? 'n rename · ' : ''}${board.agentDeletionAvailable && deleteAgent ? 'x delete inactive · ' : ''}r refresh · q quit`
+        : view === 'inbox' ? `${markInboxRead ? 'm mark read · ' : ''}r refresh · q quit`
+        : `h done · ${dispatchTask ? 'a assign · ' : ''}r refresh · s status · q quit` : 'h done · i idle · r refresh · a assign · s status · q quit'])
     .flatMap(text => wrapBoardText(text, width));
   const bodyHeight = Math.max(1, height - header.length - footer.length - (native ? 3 : 2));
   const visible = boardRowViewport(rowBlocks, selectedIndex, bodyHeight, rowScroll);

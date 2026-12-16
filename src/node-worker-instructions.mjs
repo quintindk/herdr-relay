@@ -1,5 +1,19 @@
 import { requireValue } from './protocol.mjs';
 
+export function nativeModelResolver(bindings, historicalBindings) {
+  return async worker => {
+    const matches = binding => binding?.agentId === worker.agentId && worker.sessionId &&
+      (binding.identity?.sessionId ?? binding.conversationId) === worker.sessionId;
+    const current = bindings.get(worker.agentId);
+    const binding = worker.bindingId ? historicalBindings.get(worker.bindingId) ?? (current?.id === worker.bindingId ? current : undefined) :
+      matches(current) ? current : [...historicalBindings.values()].find(matches);
+    requireValue(matches(binding) && binding.native?.verify, 'native_model_unavailable', 'Requester native model cannot be resolved');
+    const { model } = await binding.native.verify();
+    requireValue(model?.providerID && model.id, 'native_model_unavailable', 'Requester has no resolved native model');
+    return { providerID: model.providerID, id: model.id, ...(model.variant && model.variant !== 'default' ? { variant: model.variant } : {}) };
+  };
+}
+
 export function usesV2WorkerTools(entry) {
   // Existing external chats may explicitly use their already-available shell.
   // This selects instructions only. It never grants shell permission.

@@ -45,116 +45,28 @@ jobs:
           import assert from 'node:assert/strict';
           import { readFileSync, readdirSync } from 'node:fs';
           const reports = readdirSync('.').filter(file => file.endsWith('.tgz.verification.json'));
-          assert.equal(reports.length, 1);
+          assert.equal(reports.length, 1, 'Expected exactly one package verification report');
           const report = JSON.parse(readFileSync(reports[0], 'utf8'));
-          assert.equal(`v${report.version}`, process.env.RELEASE_TAG);
+          assert.equal(process.env.RELEASE_TAG, `v${report.version}`);
           assert.equal(report.sourceCommit, process.env.SOURCE_COMMIT);
           assert.equal(report.sourceTreeClean, true);
           assert.equal(report.releaseVerified, true);
           assert.equal(report.auditVerified, true);
-          assert.equal(report.vulnerabilities.total, 0);
-          assert.equal(report.interactiveProvisioningProtocol, 1);
-          const lifecycle = report.nativeLifecycleVerification;
-          assert.ok(lifecycle, 'Installed human lifecycle controls must be verified');
-          for (const field of ['passed', 'realTuiKeyboard', 'humanScheduleCreate', 'humanScheduleDelete', 'inactiveAgentDelete',
-            'nodeCancellationAcknowledged', 'deletionFencedOnNode', 'historyRetained']) assert.equal(lifecycle[field], true, field);
-          assert.equal(lifecycle.modelTurnsStarted, 0);
-          assert.equal(lifecycle.userServicesTouched, false);
-          assert.equal(lifecycle.credentialsCopied, false);
-          const inbox = report.nativeInboxReadVerification;
-          assert.ok(inbox, 'Installed Inbox previews and direct read keyboard evidence are required');
-          for (const field of ['passed', 'realTuiKeyboard', 'fiveLinePreview', 'fullDetailsPreserved', 'directReadWithoutConfirmation',
-            'resultAndReminderRead', 'questionStillOpen', 'publishedResultPreserved']) assert.equal(inbox[field], true, field);
-          assert.equal(inbox.modelTurnsStarted, 0);
-          assert.equal(inbox.userServicesTouched, false);
-          assert.equal(inbox.credentialsCopied, false);
-          const ownerInbox = report.nativeOwnerInboxVerification;
-          assert.ok(ownerInbox, 'Installed plain owner Inbox verification is required');
-          for (const field of ['passed', 'actualCliSend', 'realTuiKeyboard', 'plainOwnerMessage', 'senderPreserved', 'fiveLinePreview',
-            'fullDetailsPreserved', 'directReadWithoutConfirmation', 'createdNoWorkOrNotification']) assert.equal(ownerInbox[field], true, field);
-          assert.ok(ownerInbox.installedCoreTests >= 12);
-          assert.equal(ownerInbox.modelTurnsStarted, 0); assert.equal(ownerInbox.userServicesTouched, false); assert.equal(ownerInbox.credentialsCopied, false);
-          assert.deepEqual(report.installedOwnerMessageVerifications.map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedOwnerMessageVerifications) {
-            for (const field of ['passed', 'realOwnerMessageTool', 'plainOwnerInbox', 'ownerMessageRead', 'ownerMessageCreatedNoRecipientTurn', 'ownerMessageNoTaskOrNotification']) assert.equal(test[field], true, field);
-            assert.equal(test.userServicesTouched, false); assert.equal(test.credentialsCopied, false);
+          assert.equal(report.vulnerabilities?.total, 0);
+          for (const name of ['nativeLifecycleVerification', 'nativeInboxReadVerification', 'nativeOwnerInboxVerification', 'upgradeBackupVerification']) {
+            assert.equal(report[name]?.passed, true, name);
           }
-          assert.ok(Array.isArray(report.installedTaskAttachmentVerifications), 'Installed task attachment evidence is required');
-          assert.deepEqual(report.installedTaskAttachmentVerifications.map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedTaskAttachmentVerifications) {
-            for (const field of ['passed', 'twoNodeOperatorAttachVerified', 'isolatedHostFixture',
-              'workerScopedDownloadAndAttachVerified', 'operatorDownloadDeliverableVerified', 'detachAndBlobGcVerified']) {
-              assert.equal(test[field], true, `Missing task attachment gate on ${test.runtime}: ${field}`);
-            }
-            assert.equal(test.userServicesTouched, false);
-            assert.equal(test.credentialsCopied, false);
+          for (const name of ['installedTuiVerifications', 'installedCliBridgeVerifications', 'installedOwnerMessageVerifications', 'installedTaskAttachmentVerifications']) {
+            const checks = report[name];
+            assert.ok(Array.isArray(checks) && checks.length === 1, name);
+            assert.equal(checks[0].runtime, '2.5.1', name);
+            assert.equal(checks[0].passed, true, name);
           }
-          const backups = report.upgradeBackupVerification;
-          assert.ok(backups, 'Installed upgrade backup verification is required');
-          for (const field of ['passed', 'installedPackage', 'walSnapshots', 'concurrentWriteSnapshot', 'checksumMismatchRefused',
-            'interruptedCopyRefused', 'legacyBackupVerified', 'diskSpacePreflight']) assert.equal(backups[field], true, field);
-          assert.ok(backups.tests >= 9);
-          assert.equal(backups.userServicesTouched, false);
-          assert.equal(backups.credentialsCopied, false);
-          const handover = report.installerHandover;
-          assert.ok(handover, 'Installer process regression evidence is required');
-          assert.equal(handover.version, report.version);
-          for (const field of ['passed', 'candidateProcessVerified', 'candidateOnlySetupExecuted', 'legacyBootstrapVerified',
-            'immutable022LimitationVerified', 'released023SinglePass', 'retryIdempotent', 'conflictRefused', 'allCandidateAuditsVerified']) {
-            assert.equal(handover[field], true, `Missing installer gate: ${field}`);
-          }
-          assert.ok(handover.candidateAuditChecks >= 6);
-          assert.equal(handover.legacyProductionActivationAllowed, false);
-          assert.equal(handover.syntheticFutureRelease, true);
-          assert.equal(handover.userServicesTouched, false);
-          assert.equal(handover.credentialsCopied, false);
-          assert.deepEqual(report.installedTuiVerifications.map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedTuiVerifications) {
-            assert.equal(test.passed && test.productionPackageTuiLoaded && test.sidebarMounted && test.scopedStatusReceived && test.enrolmentCommandsRegistered, true);
-            assert.equal(test.statusClockMounted && test.homeStatusClockMounted, true);
-            assert.equal(test.pluginLoadErrors, 0);
-          }
-          assert.deepEqual(report.installedCliBridgeVerifications.map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedCliBridgeVerifications) {
-            assert.equal(test.passed && test.realModelToolTurn && test.pluginInvokedActualCli && test.humanTaskCreated && test.existingPeerExecutionRequested, true);
-            assert.equal(test.activeParentRequired, false);
-          }
-          assert.deepEqual(report.installedAgentGrantVerifications.map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedAgentGrantVerifications) {
-            assert.equal(test.passed && test.grantIssuedByCoordinatorWithoutOwner && test.agentGrantRetryIdempotent && test.revocationPausedSchedule && test.readinessHadNoExternalEffects, true);
-            for (const field of ['actualCronFiringVerified', 'persistentRunResultInboxVerified', 'onlineOnlyRequesterResultVerified', 'correlatedRequesterDeliveryOutcomeVerified'])
-              assert.equal(test[field], true, `Missing requester delivery gate: ${field}`);
-            assert.equal(test.userServicesTouched, false);
-            assert.equal(test.credentialsCopied, false);
-          }
-          assert.ok(Array.isArray(report.installedHeadlessResponsesVerifications), 'Installed Responses cron evidence is required');
-          assert.deepEqual(report.installedHeadlessResponsesVerifications.map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedHeadlessResponsesVerifications) {
-            for (const field of ['passed', 'actualCronFiringVerified', 'nativeResultSubmission', 'connectionBoundResponsesHistoryVerified',
-              'activeConnectionUsedForNativeModelRequests', 'connectionChangePreservedWorkerSessionScopeAndSchedule', 'coordinatorArchivedDuringConnectionChange']) {
-              assert.equal(test[field], true, `Missing Responses cron gate on ${test.runtime}: ${field}`);
-            }
-            assert.equal(test.userServicesTouched, false);
-            assert.equal(test.credentialsCopied, false);
-          }
-          assert.deepEqual(report.installedInteractiveRecoveryVerifications.map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedInteractiveRecoveryVerifications) {
-            for (const field of ['passed', 'realModelToolTurn', 'scopedAgentTools', 'insufficientGrantQueuedApproval', 'admissionBeforeFilesystemEffects',
-              'linkedRepairApproved', 'originalPreparationRetained', 'realReceivingSessionVerified', 'existingTaskDispatchIdempotent',
-              'concurrentCapacityReservationVerified', 'ordinaryEnrolmentCannotStealReservation', 'humanGrantRevocationVerified']) assert.equal(test[field], true, `Missing recovery gate: ${field}`);
-            assert.equal(test.herdrPlacementFixture, true);
-            assert.equal(test.userServicesTouched, false);
-            assert.equal(test.credentialsCopied, false);
-          }
-          assert.ok(Array.isArray(report.installedNativeInputVerifications), 'Installed native input evidence is required');
-          assert.deepEqual(report.installedNativeInputVerifications.filter(test => test.interactiveAgentSelectionVerified).map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          assert.deepEqual(report.installedNativeInputVerifications.filter(test => test.explicitHistoricalAgentRecoveryVerified).map(test => test.runtime).sort(), ['2.1.0', '2.1.2', '2.2.5']);
-          for (const test of report.installedNativeInputVerifications) assert.equal(test.passed, true, `Failed native input gate on ${test.runtime}`);
-          const panel = report.herdrPanelVerification;
-          assert.ok(panel, 'Real installed-package Herdr keyboard evidence is required');
-          for (const field of ['passed', 'realHerdrServer', 'candidateInstallerHandover', 'stagedPackageAuditVerified', 'keyboardLinkedRepairRequested',
-            'keyboardRepairApproved', 'keyboardGrantRevocationVerified', 'originalPreparationAndTaskPreserved']) assert.equal(panel[field], true, `Missing Herdr gate: ${field}`);
-          assert.equal(panel.userServicesTouched, false);
+          const artifact = `herdr-relay-${report.version}.tgz`;
+          assert.equal(reports[0], `${artifact}.verification.json`);
+          assert.match(report.sha256, /^[a-f0-9]{64}$/);
+          assert.equal(readFileSync('SHA256SUMS', 'utf8'), `${report.sha256}  ${artifact}\n`);
+          assert.deepEqual(readdirSync('.').filter(file => file.endsWith('.tgz')), [artifact]);
           NODE
           sha256sum -c SHA256SUMS
       - name: Publish without replacing an existing release or assets

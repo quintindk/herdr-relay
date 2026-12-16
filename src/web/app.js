@@ -285,7 +285,7 @@ function toggleDone() {
 function compose(agent) {
   const key = crypto.randomUUID();
   return form([field('subject', 'Subject', { max: 256 }), field('kind', 'Kind', { values: ['message', 'status'] }),
-    field('replyPolicy', 'Reply policy', { values: ['none', 'once'] }), field('body', 'Message body', { textarea: true, required: true, max: 16000 })],
+    field('replyPolicy', 'Reply policy', { values: ['none', 'once', 'open'] }), field('body', 'Message body', { textarea: true, required: true, max: 16000 })],
   `Send message to ${agentName(agent)}`, async data => {
     if (!data.subject.trim()) delete data.subject;
     await request(`${agentUrl(agent.id)}/messages`, { ...data, key });
@@ -401,7 +401,7 @@ function agentInspector({ agent, tasks, deletePreview, matrixGateway }, messages
   state.panel === 'rename' && form([field('name', 'New name', { value: agent.rawName, required: true, max: 256 })], 'Confirm rename', data => request(`${agentUrl(id)}/rename`, { name: data.name, expectedNameRevision: agent.nameRevision ?? 0 })),
   state.panel === 'agentDelete' && deletePreview.eligible && form([field('reason', 'Deletion reason', { required: true, max: 2000 })], 'Confirm delete', data => request(`${agentUrl(id)}/delete`, { ...data, expectedRevision: deletePreview.expectedRevision })),
   section('Active tasks', tasks.length ? tasks.map(task => record(button(`${ref(task)} ${task.title}`, () => select('Tasks', task.id)))) : p('No active tasks.')),
-  section('Messages', canMessage(agent) ? compose(agent) : p('Direct owner messaging requires an enrolled interactive agent.'),
+  section('Messages', canMessage(agent) ? compose(agent) : p('Direct owner messaging requires a bound receiving chat.'),
     messages.slice(0, 20).map(message => record(e('strong', {}, message.subject || pretty(message.direction)), ' ', pill(message.state),
       p(`${message.id} · ${sast(message.createdAt)}`, 'small mono'), p(message.body), message.source === 'owner_message' && message.state === 'unread' &&
       button('Mark read', () => runRead({ id: `owner-message:${message.id}`, revision: message.revision })))),

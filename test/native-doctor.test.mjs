@@ -28,9 +28,9 @@ function fixture(t) {
   };
 }
 
-test('doctor recognises all three CI-certified OpenCode hosts without changing services', async t => {
+test('doctor recognises the CI-certified OpenCode host without changing services', async t => {
   const inspect = fixture(t);
-  for (const version of ['2.1.0', '2.1.2', '2.2.5']) {
+  for (const version of ['2.5.1']) {
     const result = await inspect(version), check = result.checks.find(check => check.name === 'opencode');
     assert.deepEqual(check, { name: 'opencode', status: 'passed', version, releaseCertified: true });
     assert.equal(result.readOnly, true); assert.equal(result.servicesStarted, false); assert.equal(result.destructiveChanges, false);
@@ -39,7 +39,7 @@ test('doctor recognises all three CI-certified OpenCode hosts without changing s
 
 test('doctor does not turn other admitted patches or prereleases into release certification', async t => {
   const inspect = fixture(t);
-  for (const version of ['2.2.4', '2.2.6', '2.2.5-beta.1', '2.2.5+build.1']) {
+  for (const version of ['2.1.0', '2.1.2', '2.2.5', '2.5.0', '2.5.2', '2.5.1-beta.1', '2.5.1+build.1']) {
     const result = await inspect(version), check = result.checks.find(check => check.name === 'opencode');
     assert.equal(check.status, 'passed'); assert.equal(check.releaseCertified, false);
     assert.match(check.warning, /not a certified patch release/);

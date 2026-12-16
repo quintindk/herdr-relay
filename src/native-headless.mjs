@@ -1,7 +1,6 @@
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { DatabaseSync } from 'node:sqlite';
 import { digest, requireValue } from './protocol.mjs';
 import { nativeNodeConfig } from './native-enrol.mjs';
 import { createPrivateJson, readPrivateJson, writePrivateJson } from './private-files.mjs';
@@ -14,24 +13,26 @@ import { waitHeadlessSetup } from './headless-setup-wait.mjs';
 import { runResultNotifications } from './run-result-notifications.mjs';
 import { listHeadlessGrants, readHeadlessSetupStatus } from './headless-setup-status.mjs';
 import { previewContractUpdate } from './node-headless-contract.mjs';
+import { contractRequestFields } from './headless-contract.mjs';
 import { canonicalDirectory, withinRoots } from './interactive-contract.mjs';
 
 export const headlessHelp = `herdr-relay headless provision --file MANIFEST_JSON [--config NODE_JSON] [--apply] [--schedule-output NEW_JSON]
-  Plan by default. --apply saves a dedicated persistent native binding, never starts a runtime or installs a schedule.
+  --apply saves the worker configuration.
   Manifest: {key,name,directory,executable,config:{model,permissions,...},schedule?:{id,instructions,cron,timezone,reviewPolicy}}
-  Schedule output is disabled and targets the durable agent, not a human conversation.
+  Generated schedules start disabled.
 herdr-relay headless inspect --file MANIFEST_JSON [--config NODE_JSON]
-  Inspect configuration only. Node readiness and schedule acknowledgement must be checked separately.
+  Inspect the worker configuration.
 Also available as herdr-relay native agent provision with the same provisioning options.
 herdr-relay headless connections [--config NODE_JSON]  [enrolled coordinator; no secrets]
 herdr-relay headless grants [--config NODE_JSON] [--context OPERATOR_JSON]
 herdr-relay headless contract-preview|contract-request --file JSON [--config NODE_JSON] [--context OPERATOR_JSON]
-  Run on the setup node. Preview {setupId,files:[{path,content}]}; request also needs key and previewHash.
-  Human approves the exact instruction revision in Grants. Idle-boundary activation preserves worker/grant/schedule.
+  Preview {setupId,files:[{path,content}]}; request also needs key and previewHash.
+  Local previews read the live files. Remote previews use the recorded revision.
+  Edit SKILL.md on the worker for local changes. Use Grants to approve a staged update.
 herdr-relay headless grant|revoke --file PAYLOAD_JSON --key KEY [--config NODE_JSON] [--context OPERATOR_JSON]
   Enrolled chats use their existing agent identity. Outside a chat, the joined node operator is used by default.
   Enrolled coordinators create grants for their own workspace and can revoke owner grants across nodes.
-  Grants require permissions:{mcp:BOOLEAN,shell:BOOLEAN}. Shell allowed is full OS-user access, not an artifact-path sandbox.
+  Grants use permissions:{mcp:BOOLEAN,shell:BOOLEAN}. Shell runs as the local OS user.
 herdr-relay headless setup --grant-id ID --key KEY [--retry] [--config NODE_JSON] [--context OPERATOR_JSON] [--run-result-inbox true|false --run-result-requester true|false]
   Inbox and requester notifications default on. Set the flags to override. Inbox is persistent; requester messages are online-only.
 herdr-relay headless status --id SETUP_ID [--config NODE_JSON] [--context OPERATOR_JSON]`;
@@ -96,7 +97,7 @@ export function provisionHeadless(input) {
     config: p.configFile, existing: p.existing, runtimeStarted: false, scheduleInstalled: false,
     ...(p.schedule ? { scheduleId: p.schedule.id, scheduleEnabled: false } : {}),
     restartRequired: input.apply && !p.existing,
-    instruction: 'Apply configuration on the destination node, then restart only that Relay node. Install the disabled schedule separately using backend owner authority, verify readiness, then explicitly resume it.' });
+    instruction: 'Apply on the destination node and restart it. Install the disabled schedule and resume it when the worker is ready.' });
   if (!input.apply) return result(plan);
   requireValue(!input.scheduleOutput || plan.schedule, 'invalid_schedule', 'Schedule output requires a schedule in the manifest');
   if (input.scheduleOutput) requireValue(resolve(input.scheduleOutput) !== plan.configFile, 'configuration_conflict', 'Schedule output cannot replace node configuration');
@@ -139,26 +140,21 @@ async function operatorContract(api, configFile, action, input) {
   ]);
   requireValue(identity?.type === 'user', 'forbidden', 'Human owner or node operator credential required', 403);
   const config = readPrivateJson(configFile);
-  requireValue(config.nodeId === setup.nodeId && setup.directory === grant.directory,
-    'headless_requester_scope', 'Instruction updates require the setup node', 403);
+  requireValue(setup.directory === grant.directory, 'headless_requester_scope', 'Setup workspace differs from its grant', 403);
   if (identity.scope) {
-    requireValue(identity.scope.kind === 'node_operator' && identity.scope.nodeId === setup.nodeId,
-      'headless_requester_scope', 'Instruction updates require the setup node operator', 403);
+    requireValue(identity.scope.kind === 'node_operator',
+      'headless_requester_scope', 'Joined operator required', 403);
     const policy = await api('GET', `/v1/nodes/${encodeURIComponent(setup.nodeId)}/provisioning-policy`);
     requireValue(canonicalDirectory(setup.directory) && (policy.mode === 'localUser' || withinRoots(setup.directory, policy.roots)),
       'operator_scope_mismatch', 'Headless workspace must stay within the destination node trusted roots', 403);
   }
-  const db = new DatabaseSync(join(config.stateDirectory, 'node.sqlite'), { readOnly: true });
-  let preview;
-  try { preview = previewContractUpdate({ db }, setup, grant, input.files); }
-  finally { db.close(); }
+  const preview = previewContractUpdate(setup, grant, input.files, { local: config.nodeId === setup.nodeId });
   if (action === 'contract-preview') return preview;
   requireValue(typeof input.key === 'string' && /^[A-Za-z0-9:_.-]{1,100}$/.test(input.key) && input.previewHash === preview.previewHash,
     'stale_contract_preview', 'Stable key and exact preview hash required');
   const id = digest([setup.id, input.key]);
   return api('POST', '/v1/commands', { key: `headless-contract:${id}`, action: 'headless.contract_request', payload: {
-    id: `contract_${id}`, setupId: setup.id, expectedRevision: setup.revision, grantRevision: grant.revision,
-    fromDigest: preview.fromDigest, files: preview.files, previewHash: preview.previewHash,
+    id: `contract_${id}`, ...contractRequestFields(preview),
   } });
 }
 

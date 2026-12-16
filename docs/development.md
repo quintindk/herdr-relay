@@ -25,22 +25,21 @@ from checkout imports; a successful plain Node.js import does not prove renderin
 ```sh
 node scripts/verify-cli-bridge.mjs
 node scripts/verify-cli-bridge.mjs --completion-steering
-node scripts/verify-interactive-recovery.mjs
+node scripts/verify-interactive-recovery.mjs # Optional linked repair and capacity regression
 node packages/opencode-relay/smoke-receivers.mjs --model-switch --agent-switch
 node packages/opencode-relay/smoke-receivers.mjs --model-switch --agent-switch --legacy-recovery
 node packages/opencode-relay/smoke-receivers.mjs --agent-switch --legacy-recovery
 node packages/opencode-relay/smoke-receivers.mjs --native-continuation
 node scripts/verify-headless-setup.mjs --shell --mcp-denied
 node scripts/verify-agent-relocation.mjs
-node scripts/verify-headless-setup.mjs --legacy-contract-refusal --capabilities
 node scripts/verify-headless-setup.mjs --connection-change --contract-update --capabilities
 node scripts/verify-headless-setup.mjs --connection-bound-responses --capabilities --shell
 node scripts/verify-headless-setup.mjs --run-result-notifications --capabilities --shell
 node scripts/verify-inbox-read.mjs
 node scripts/verify-owner-inbox.mjs
 node scripts/verify-task-attachments.mjs
-node scripts/verify-herdr-panel.mjs
-node scripts/verify-upgrade.mjs --active-work
+node scripts/verify-herdr-panel.mjs # Optional, requires local Herdr
+umask 022 && node --test --test-concurrency=1 test/service-upgrade.test.mjs test/upgrade-backup.test.mjs
 node scripts/verify-package.mjs
 ```
 
@@ -53,25 +52,19 @@ verifiers. Their entrypoint files are excluded from the production tarball.
 
 `RELAY_PACKAGE_DIRECTORY` selects an already installed package for supported
 verifiers. `verify-installed-tui.mjs --package DIRECTORY --binary OPENCODE_BINARY`
-checks the actual host renderer. Release verification requires the exact supported
-OpenCode host binaries and a fresh production audit.
+checks the actual host renderer. Release verification requires OpenCode 2.5.1 and a fresh production audit.
 
 The task attachment verifier runs real OpenCode tool calls with a deterministic
 provider and two isolated node identities. It checks operator upload, assigned
 worker download and attach, operator download of the deliverable, detach and blob
 collection. Set `RELAY_V2_BINARY` to check another host without adopting live state.
 
-The recovery verifier uses actual scoped OpenCode tool calls, native receiving
-sessions, the Grants transport and concurrent backend HTTP admission. Its Herdr
-placement is a fixture. The real Herdr panel verifier separately exercises keyboard
-repair, approval and revocation. Both run against the installed release package.
-The package CI job downloads checksum-pinned Herdr 0.9.5 for that isolated gate.
 Use a short scratch path when UNIX socket limits apply. `RELAY_TEST_SCRATCH` and
 `TMPDIR` can select a private disk-backed directory when `/tmp` quota is exhausted.
 
 Logs and verification receipts belong in CI artifacts or a private scratch path,
 normally `/tmp/opencode`, not `docs/evidence` or a development ledger in Git.
-The package and upgrade verifiers accept `RELAY_TEST_SCRATCH=/private/scratch`
+The package verifier accepts `RELAY_TEST_SCRATCH=/private/scratch`
 when dependency-heavy fixtures exceed a temporary filesystem's inode capacity.
 Never commit credential files, private task exports, runtime databases or model
 conversation captures. Old records remain available in tagged history.

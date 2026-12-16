@@ -97,6 +97,26 @@ test('replacement never replays an uncertain old occurrence and old pinned obser
   assert.throws(() => f.attach('ses_old', 2, 'reclaim-busy'), { code: 'native_session_reserved' });
 });
 
+test('reattaching the exact receiver only updates native coordinates with unsettled work', async t => {
+  const f = fixture(t), original = f.attach('ses_original', 0);
+  const clock = Date.parse('2026-10-21T06:00:00Z');
+  installLocalSchedule(f.journal, { id: 'job', revision: 1, nodeId: 'node', targetAgentId: f.agentId, at: new Date(clock + 1000).toISOString(),
+    enabled: true, instructions: 'Check' }, clock);
+  f.uncertain = true;
+  await tickAutomation(f.journal, f.resolve, clock + 1000);
+  const work = f.journal.works()[0], receiver = f.receivers.receiver(f.agentId);
+  assert.equal(work.state, 'uncertain');
+  assert.equal(f.journal.openWorkForConversation(original.identity.sessionId).length, 1);
+  const endpoint = { url: 'http://127.0.0.1:4097', authFile: join(f.root, 'new-auth.json') };
+  const operation = f.receivers.prepare({ agentId: f.agentId, identity: original.identity, ...endpoint, expectedGeneration: 1, key: 'same-chat' });
+  assert.equal(operation.state, 'existing');
+  assert.deepEqual(operation.binding, { ...original, ...endpoint });
+  assert.deepEqual(f.receivers.resolve(f.agentId), operation.binding);
+  assert.deepEqual(f.receivers.receiver(f.agentId), receiver);
+  assert.deepEqual(f.journal.work(work.id), work);
+  assert.equal(f.store.get('agent', f.agentId).bindingRevision, 1);
+});
+
 test('attachment intent atomically fences a stale scheduler snapshot before native send', async t => {
   const f = fixture(t);
   f.attach('ses_old', 0);

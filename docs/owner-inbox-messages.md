@@ -18,9 +18,9 @@ replace a required result submission, review or decision.
 }
 ```
 
-Pass this to **`relay_owner_message`**. `key` and `body` are required. The optional
-subject defaults to **Agent update**. Subjects are one line, up to 256 characters;
-bodies preserve paragraphs and may contain up to 16,000 characters.
+Pass this to **`relay_owner_message`**. Only `body` is required. Set `key` to
+reconcile retries. The subject defaults to **Agent update**. Subjects are one
+line, up to 256 characters. The body can contain up to 16,000 characters.
 
 The owner is implicit. The node supplies the exact sending agent/chat identity,
 and the backend verifies it. The caller cannot select another human, spoof a
@@ -37,14 +37,11 @@ herdr-relay native work owner-message --context EXISTING_WORKER_JSON \
 ```
 
 `message.json` contains `{ "subject": "Validation passed", "body": "..." }`.
-An enrolled interactive sender needs no task or active execution.
-
-Independent headless workers use the same tool. CLI callers also provide
-`--execution EXECUTION_ID --run RUN_ID`. The exact run must be accepted,
-uncancelled and not a readiness probe, with no staged outcome and a current grant
-and contract. Send before `relay_work_submit`. This native reporting primitive
-does not require MCP or shell permission. Existing headless sessions refresh their
-derived native tool policy through their normal `relay_headless_permissions` check.
+Interactive and headless workers can send from their bound chat, with or without
+an active execution. The tool records the current headless run when available.
+Headless CLI callers can supply `--execution EXECUTION_ID --run RUN_ID` to name
+the active run explicitly. Readiness probes cannot send owner messages. There is
+no separate instruction-contract, MCP or shell requirement.
 
 ## Read and acknowledge
 
@@ -67,8 +64,9 @@ agent tools cannot list the human's Inbox or mark messages read.
 
 ## Retries and limits
 
-Use one immutable key per intended message. An interactive key is scoped to the
-sending agent; a headless key is scoped to its exact run. An unchanged retry
+Use one immutable key per intended message. Direct keys are scoped to the
+sending agent. Headless CLI keys with explicit execution and run flags are scoped
+to that run. An unchanged retry
 reconciles the original message. A changed body/subject under that key conflicts.
 Lost replies and process reopen do not justify another key or duplicate message.
 `state: recorded` confirms durable storage, **not that the human has read it**.

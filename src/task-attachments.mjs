@@ -407,24 +407,24 @@ export class MemoryBlobStore {
   removeIfExists(sha256) { this.#blobs.delete(validateSha256(sha256)); }
 }
 
-function acceptedInteractiveExecution(store, actor, taskId) {
+function acceptedTaskExecution(store, actor, taskId) {
   return actor.type === 'node' && store.all('execution').some(e => {
-    if (e.targetNodeId !== actor.id || e.state !== 'accepted' || e.cancellationRequested || e.monitor || e.localOccurrence ||
+    if (e.targetNodeId !== actor.id || e.state !== 'accepted' || e.cancellationRequested || !e.taskId || e.monitor || e.localOccurrence ||
       (taskId !== undefined && e.taskId !== taskId) || !e.targetAgentId) return false;
     const agent = store.get('agent', e.targetAgentId, false, true);
-    return Boolean(agent && !agent.deletedAt && agent.mode === 'interactive' && !agent.headlessSetupId);
+    return Boolean(agent && !agent.deletedAt && agent.ownerId === store.owner && agent.nodeId === actor.id);
   });
 }
 
 export function canNodeAttachToTask(store, actor, taskId) {
-  return taskId !== undefined && acceptedInteractiveExecution(store, actor, taskId);
+  return taskId !== undefined && acceptedTaskExecution(store, actor, taskId);
 }
 
 const isAttachmentOwner = (store, actor) => actor.type === 'user' && actor.id === store.owner && actor.scope?.kind !== 'grant_approval';
 
 export function authoriseBlobUpload(store, actor) {
-  requireValue(isAttachmentOwner(store, actor) || acceptedInteractiveExecution(store, actor),
-    'forbidden', 'Owner or node with an accepted interactive execution required', 403);
+  requireValue(isAttachmentOwner(store, actor) || acceptedTaskExecution(store, actor),
+    'forbidden', 'Owner or node with an accepted task execution required', 403);
 }
 
 export function authoriseAttachmentRead(store, actor) {

@@ -89,20 +89,30 @@ test('root owner messages are attributable and visible only to the owner and rec
   assert.equal(outsiderActivity.filter(page => page.items.length === 0 && page.nextCursor).length, 3);
   assert.ok(outsiderActivity.every(page => page.items.every(item => !/^(?:owner_)?message\./.test(item.type))));
   assert.ok(outsiderActivity.some(page => page.items.some(item => item.entityId === 'following-task')));
-  await assert.rejects(f.send('operator', {}, f.operatorApi), { code: 'forbidden' });
+  const operatorNote = await f.send('operator', { replyPolicy: 'open' }, f.operatorApi);
+  assert.equal(operatorNote.sender.userId, f.owner.id); assert.equal(operatorNote.replyPolicy, 'open');
   assert.equal(f.store.all('task').length, 1);
   assert.equal(f.store.all('execution').length, 0);
 });
 
-test('direct owner messages refuse provisioned headless agents before queueing', async t => {
+test('direct owner messages deliver to a legacy headless record with no advertised binding ID or revision', async t => {
   const f = await fixture(t);
+  const journal = new NodeJournal(':memory:', { nodeId: 'node', instanceId: f.store.instance });
+  t.after(() => journal.close());
   f.store.save('agent', { id: 'headless', revision: 1, nodeId: 'node', name: 'Headless', ownerId: f.owner.id, mode: 'headless',
-    headlessSetupId: 'setup', conversationId: 'ses_headless', bindingId: 'binding-headless', bindingRevision: 1 });
-  f.store.save('headless_setup', { id: 'setup', revision: 1, agentId: 'headless', nodeId: 'node', sessionId: 'ses_headless', state: 'ready' });
-  await assert.rejects(f.send('refuse-headless', { recipientAgentId: 'headless' }), {
-    code: 'invalid_recipient', message: 'Direct owner messages require an enrolled interactive agent',
-  });
-  assert.deepEqual(f.store.all('message'), []);
+    headlessSetupId: 'setup', conversationId: 'ses_headless' });
+  f.store.save('headless_setup', { id: 'setup', revision: 1, agentId: 'headless', nodeId: 'node', sessionId: 'ses_headless', state: 'ready', bindingId: 'binding-headless' });
+  const message = await f.send('message-headless', { recipientAgentId: 'headless', replyPolicy: 'once' });
+  assert.equal(message.state, 'queued');
+  journal.reconcileSnapshot(f.store.snapshot());
+  const sends = [];
+  await tickAgentNotices(journal, f.nodeApi, async () => ({ id: 'binding-headless', agentId: 'headless', headlessSetupId: 'setup',
+    identity: { sessionId: 'ses_headless' }, native: { snapshot: async () => ({ idle: true, inbox: [], messages: [] }),
+      send: async invocation => { sends.push(invocation); } }, observe: () => ({ state: 'finished', outcome: 'succeeded' }) }));
+  const delivered = f.store.get('message', message.id);
+  assert.equal(delivered.state, 'delivered');
+  assert.equal(delivered.delivery.bindingRevision, 1);
+  assert.match(sends[0].prompt, /Reply if needed with relay_owner_message/);
 });
 
 test('an individual notice failure is recorded without stalling another receiver in the same tick', async t => {

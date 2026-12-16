@@ -1,10 +1,11 @@
-import { createOpencodeFetch, withSpan } from './telemetry.mjs';
+import { withSpan } from './telemetry.mjs';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { requireValue, digest, RelayError } from './protocol.mjs';
-import { NativeOpenCodeV2, checkV2Version } from '../packages/opencode-relay/native.mjs';
+import { NativeOpenCodeV2 } from '../packages/opencode-relay/native.mjs';
+import { connectRegisteredOpenCode } from './node-opencode-discovery.mjs';
 import { NodeJournal } from './node-journal.mjs';
 import { NativeReceivers } from './native-receivers.mjs';
 import { canonicalDirectory } from './interactive-contract.mjs';
@@ -13,6 +14,13 @@ import { validateMatrixUsername } from './matrix-identity.mjs';
 
 export const nativeNodeConfig = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'herdr-relay-native/node.json');
 const deletedAgentError = () => new RelayError('agent_deleted', 'Agent was deleted. Re-enrol a new agent for this workspace', 410);
+
+export function writeNativeBindingAuth(stateDirectory, agentId, identity, { url, password }) {
+  // Keep renewable credentials separate between sessions and relocations.
+  const path = join(stateDirectory, `native-auth-${digest([agentId, identity.sessionId, identity.directory, url, password])}.json`);
+  writePrivate(path, { password });
+  return path;
+}
 
 export function configureInteractiveNode({ configFile = nativeNodeConfig(), policy }) {
   requireValue(policy && typeof policy === 'object' && !Array.isArray(policy) && Object.keys(policy).every(k =>
@@ -41,23 +49,9 @@ export function configureInteractiveNode({ configFile = nativeNodeConfig(), poli
 
 export async function nativeConnection(input, dependencies = {}) {
   return withSpan('enrol.native_connection', {}, async () => {
-    const endpoint = await withSpan('enrol.service_discover', {}, async () => {
-      const discover = dependencies.discover ?? (await import('@opencode/client/service')).Service.discover;
-      return discover({ ...(input.serviceRegistration ? { file: input.serviceRegistration } : {}), version: version => {
-        try { checkV2Version(version); return true; } catch { return false; }
-      } });
-    });
-    requireValue(endpoint?.auth?.type === 'basic' && endpoint.auth.username === 'opencode' && endpoint.auth.password,
-      'native_service_unavailable', 'An authenticated existing OpenCode 2.x service is required');
-    const origin = new URL(endpoint.url);
-    requireValue(origin.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(origin.hostname) && !origin.username && !origin.password,
-      'invalid_binding', 'Native service must be authenticated loopback HTTP');
-    const makeClient = dependencies.makeClient ?? (await import('@opencode/client')).OpenCode.make;
-    const client = makeClient({ baseUrl: origin.origin, headers: { authorization:
-      `Basic ${Buffer.from(`opencode:${endpoint.auth.password}`).toString('base64')}` },
-      fetch: createOpencodeFetch({ timeoutMs: 15000 }) });
-    await withSpan('opencode.server_info', {}, async () => checkV2Version((await client.server.info()).version));
-    return { client, url: origin.origin, password: endpoint.auth.password };
+    const { client, url, password } = await withSpan('enrol.service_discover', {},
+      () => connectRegisteredOpenCode(input.serviceRegistration, dependencies));
+    return { client, url, password };
   });
 }
 
@@ -250,13 +244,10 @@ export async function attachInteractive(input, dependencies = {}) {
           'operation_conflict', 'Attachment key has a different confirmed scope');
       } else {
         const native = await nativeSession(input, dependencies);
-        const authFile = join(config.stateDirectory, `native-auth-${digest([native.url, native.password])}.json`);
-        if (!existsSync(authFile)) {
-          try { writePrivate(authFile, { password: native.password }, true); }
-          catch (error) { if (error.code !== 'EEXIST') throw error; }
-        }
+        const authFile = writeNativeBindingAuth(config.stateDirectory, input.agentId, native.identity, native);
         operation = receivers.prepare({ agentId: input.agentId, identity: native.identity, url: native.url, authFile,
-          expectedGeneration: input.expectedGeneration, key: input.key });
+          expectedGeneration: input.expectedGeneration, key: input.key,
+          serviceRegistration: input.serviceRegistration && resolve(input.serviceRegistration) });
       }
       if (operation.state !== 'pending' && receivers.isDeleted(input.agentId)) throw deletedAgentError();
       requireValue(operation.state !== 'refused', 'attachment_refused', 'This attachment was definitively refused. Inspect and confirm a new claim', 409);
@@ -293,7 +284,7 @@ export async function attachInteractive(input, dependencies = {}) {
       return { state: operation.state === 'existing' ? 'existing' : 'attached', agentId: input.agentId, nodeId: config.nodeId,
         agentName: receivers.get(`enrolment:${input.agentId}`).name, directory: operation.binding.identity.directory,
         sessionId: operation.binding.identity.sessionId, bindingId: operation.binding.id, generation: current.generation,
-        nativeUrl: operation.binding.url, configFile };
+        nativeUrl: receivers.resolve(input.agentId).url, configFile };
     } finally { journal.close(); }
   });
 }

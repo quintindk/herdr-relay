@@ -29,6 +29,8 @@ export function isNodeStreamAction(action, { inbound = false } = {}) {
   switch (action.type) {
     case 'agent.chat':
       return string(action.roomId) && string(action.sender) && string(action.body) &&
+        (action.peerHop === undefined || typeof action.peerHop === 'boolean') &&
+        (action.ownerOriginated === undefined || typeof action.ownerOriginated === 'boolean') &&
         (action.threadRootId === undefined || string(action.threadRootId)) &&
         (action.context === undefined || Array.isArray(action.context) && action.context.every(item =>
           typeof item === 'string' || record(item) && string(item.sender) && typeof item.body === 'string'));

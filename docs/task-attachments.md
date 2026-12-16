@@ -43,7 +43,7 @@ sanitised metadata and safely shell-quoted download hints.
 | Context | Attachment access |
 | --- | --- |
 | Human owner or node operator (`owner.json` or `operator.json`) | `attach`, `attachments`, `download` and `detach` on any task. |
-| Accepted interactive execution (`worker.json` through `node.sock`) | `attachments`, `download` and `attach` only on its assigned task. Source and output paths are confined to the anchored workspace. No `detach`. |
+| Accepted interactive or headless task execution (`worker.json` through `node.sock`) | `attachments`, `download` and `attach` only on its assigned task. Source and output paths are confined to the anchored workspace. No `detach`. |
 | Enrolled `agent_read` (for example, positively tagged permission, question or message notices) | `attachments` metadata only. No file transfer or detach. |
 | `grant_approval` UI session | No blob or attachment routes or commands. |
 
@@ -51,7 +51,7 @@ Execution-scoped file operations reject symlinks, symlink ancestors and Relay
 state/configuration paths. Execution uploads also reject hard-linked sources
 (`nlink > 1`). Downloads with `--force` replace the destination directory entry
 atomically without changing the contents seen through another hard link.
-Foreign tasks, headless workers, standing monitors, local occurrences, stale `inputRevision` and
+Foreign tasks, standing monitors, local occurrences, stale `inputRevision` and
 cancelled or blocked executions are refused. See the [OpenCode bridge](node-cli-bridge.md#task-file-attachments)
 for supported tool calls.
 

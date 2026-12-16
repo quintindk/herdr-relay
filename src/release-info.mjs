@@ -6,7 +6,7 @@ import { requireValue } from './protocol.mjs';
 
 export const packageDirectory = dirname(dirname(fileURLToPath(import.meta.url)));
 export const releaseVersion = JSON.parse(readFileSync(join(packageDirectory, 'package.json'), 'utf8')).version;
-export const compatibility = Object.freeze({ protocol: 'relay/0.2', backendSchema: 2, nodeSchema: 1 });
+export const compatibility = Object.freeze({ protocol: 'relay/0.2', backendSchema: 2, nodeSchema: 1, scheduledDelegation: 1 });
 export const minimumUpgradeVersion = '0.2.1-rc4';
 export function assertSupportedRelease(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?$/.exec(version ?? '');
@@ -40,5 +40,7 @@ export function releaseInfo(directory) {
     'upgrade_incompatible', 'Unsupported collaboration compatibility protocol');
   requireValue(contract.agentDeletion === undefined || [0, 1].includes(contract.agentDeletion),
     'upgrade_incompatible', 'Unsupported agent deletion compatibility protocol');
+  requireValue(contract.scheduledDelegation === undefined || [0, 1].includes(contract.scheduledDelegation),
+    'upgrade_incompatible', 'Unsupported scheduled delegation compatibility protocol');
   return { directory, version: manifest.version, compatibility: contract, fingerprint: fingerprint(directory) };
 }

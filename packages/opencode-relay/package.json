@@ -18,12 +18,12 @@
     "smoke:messages": "node smoke-messages.mjs"
   },
   "dependencies": {
-    "@opencode/client": "2.1.0",
-    "@opencode/schema": "2.1.0"
+    "@opencode/client": "2.5.1",
+    "@opencode/schema": "2.5.1"
   },
   "devDependencies": {
-    "@opencode/cli": "2.1.0",
-    "@opencode/plugin": "2.1.0",
+    "@opencode/cli": "2.5.1",
+    "@opencode/plugin": "2.5.1",
     "solid-js": "1.9.17"
   },
   "peerDependencies": {

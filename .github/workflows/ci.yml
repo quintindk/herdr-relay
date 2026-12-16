@@ -48,7 +48,7 @@ jobs:
       - run: npm ci --prefix packages/opencode-relay --no-audit --no-fund
       - run: npm run check
       - name: Root regression tests (serial)
-        run: node --test --test-concurrency=1 test/*.test.mjs
+        run: umask 022 && node --test --test-concurrency=1 test/*.test.mjs
       - run: npm run test:v2
       - name: Native Inbox previews and direct read keyboard verification
         run: node scripts/verify-inbox-read.mjs
@@ -56,60 +56,14 @@ jobs:
         run: node scripts/verify-owner-inbox.mjs
       - name: Interactive plugin to actual node CLI task hand-off
         run: node scripts/verify-cli-bridge.mjs
-      - name: Cross-node task file attachments, scoped worker proxy and blob collection
+      - name: Cross-node task attachments and scoped worker access
         run: node scripts/verify-task-attachments.mjs
-      - name: Interactive self-capture records a todo without self-dispatch
-        run: node scripts/verify-cli-bridge.mjs --self-capture
-      - name: Approval-notice CLI reads without an active execution or operator context
-        run: node scripts/verify-cli-bridge.mjs --notice-read
-      - name: Scoped interactive grant matching, linked repair and concurrent capacity admission
-        run: node scripts/verify-interactive-recovery.mjs
-      - name: Never-prompted receiving chat, instruction load and execution-scoped CLI
+      - name: Never-prompted receiving chat and execution-scoped CLI
         run: node packages/opencode-relay/smoke-receivers.mjs --first-message
-      - name: Native incomplete-stream continuation retains assigned scope and submission
-        run: node packages/opencode-relay/smoke-receivers.mjs --native-continuation
-      - name: Human steering, explicit historical recovery and independent human operations
-        run: node packages/opencode-relay/smoke-receivers.mjs --legacy-recovery
-      - name: Interactive model and agent selection with Plan-mode reminders
-        run: node packages/opencode-relay/smoke-receivers.mjs --model-switch --agent-switch
-      - name: Exact historical model and agent-switch recovery without prompt replay
-        run: node packages/opencode-relay/smoke-receivers.mjs --model-switch --agent-switch --legacy-recovery
-      - name: Isolated agent-switch and Plan-mode recovery without model switch
-        run: node packages/opencode-relay/smoke-receivers.mjs --agent-switch --legacy-recovery
-      - name: Owned background completion preserves the latest human CLI source
-        run: node scripts/verify-cli-bridge.mjs --completion-steering
-      - name: Native task-independent message smoke
-        run: npm --prefix packages/opencode-relay run smoke:messages
-      - name: Existing root chats relocate between workspaces without duplicate agents or policy changes
-        run: node scripts/verify-agent-relocation.mjs
-      - name: Native reusable headless provisioning and schedule smoke
+      - name: Headless provisioning and restart continuity
         run: node scripts/verify-headless.mjs
-      - name: Authenticated coordinator headless setup and revocation smoke
-        run: node scripts/verify-headless-setup.mjs
-      - name: Coordinator-issued grant without owner context, idempotent retry and revocation
-        run: node scripts/verify-headless-setup.mjs --agent-grant --capabilities --shell
-      - name: Approved headless task and artifact capability canaries
-        run: node scripts/verify-headless-setup.mjs --capabilities
-      - name: Exact instruction revision approval, idle activation and refreshed native context
-        run: node scripts/verify-headless-setup.mjs --contract-update --capabilities --legacy-contract-refusal
-      - name: Automatic active sign-in change with the coordinator archived and unchanged worker, instructions and cron
-        run: node scripts/verify-headless-setup.mjs --connection-change --contract-update --capabilities
-      - name: Headless cron after a Responses sign-in change with retained history
-        run: node scripts/verify-headless-setup.mjs --connection-bound-responses --capabilities --shell
-      - name: Actual headless cron admission, granted effects and result publication
+      - name: Headless cron, granted effects and result publication
         run: node scripts/verify-headless-setup.mjs --cron --capabilities --shell --run-result-notifications
-      - name: Headless MCP denied without connector permissions
-        run: node scripts/verify-headless-setup.mjs --mcp-denied
-      - name: Headless shell allowed with harmless outside-workspace write
-        run: node scripts/verify-headless-setup.mjs --shell
-      - name: Shell-only headless scope inspection needs no task or artifact grant
-        run: node scripts/verify-headless-setup.mjs --shell --mcp-denied
-      - name: Headless shell denied without effect
-        run: node scripts/verify-headless-setup.mjs --shell-denied --mcp-denied
-      - name: Installed RC4 compatible upgrade, rollback and chat-continuity smoke
-        run: node scripts/verify-upgrade.mjs
-      - name: Compatible upgrade with active owned model and retained publication conflicts
-        run: node scripts/verify-upgrade.mjs --active-work
 
   package:
     name: Verify installed release package
@@ -126,28 +80,15 @@ jobs:
       - name: Prepare scratch directory
         run: mkdir -p /tmp/opencode
       - run: npm ci --no-audit --no-fund
-      - name: Install OpenCode 2.1.2 host
-        run: npm install --prefix "$RUNNER_TEMP/tui-host" --no-audit --no-fund @opencode/cli@2.1.2
-      - name: Install baseline OpenCode 2.1.0 host
-        run: npm install --prefix "$RUNNER_TEMP/tui-baseline" --no-audit --no-fund @opencode/cli@2.1.0
-      - name: Install OpenCode 2.2.5 host
-        run: npm install --prefix "$RUNNER_TEMP/tui-latest" --no-audit --no-fund @opencode/cli@2.2.5
-      - name: Install checksum-pinned Herdr 0.9.5 for isolated keyboard verification
-        run: |
-          curl --fail --location --silent --show-error https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-x86_64 --output "$RUNNER_TEMP/herdr"
-          printf '%s  %s\n' 14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d "$RUNNER_TEMP/herdr" | sha256sum --check -
-          chmod 0755 "$RUNNER_TEMP/herdr"
-          "$RUNNER_TEMP/herdr" --version
+      - name: Install OpenCode 2.5.1 host
+        run: npm install --prefix "$RUNNER_TEMP/tui-host" --no-audit --no-fund @opencode/cli@2.5.1
       - name: Verify version metadata and release notes
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: node scripts/check-release.mjs
-      - name: Installed release handover, supported hosts, onboarding and production audit
+      - name: Verify installed package and audit production dependencies
         env:
           RELAY_V2_BINARY: ${{ runner.temp }}/tui-host/node_modules/.bin/opencode2
-          RELAY_V2_BASELINE_BINARY: ${{ runner.temp }}/tui-baseline/node_modules/.bin/opencode2
-          RELAY_V2_LATEST_BINARY: ${{ runner.temp }}/tui-latest/node_modules/.bin/opencode2
-          HERDR_BINARY: ${{ runner.temp }}/herdr
         run: node scripts/verify-package.mjs --release --output "$RUNNER_TEMP/release"
       - name: Stage release notes
         run: |

@@ -32,11 +32,19 @@ export function assertInteractiveUpgradeCompatibility(identity, release) {
     'upgrade_interactive_protocol_required', 'Pending capacity-aware preparations, held reservations or repair approvals require interactive provisioning protocol 1. Settle or explicitly cancel and inspect them before switching to older code. History and unrelated work remain intact.', 409);
   requireValue(release.compatibility.collaboration === 1 || !identity.collaborationWork?.length,
     'upgrade_collaboration_protocol_required', 'Active bounded collaboration requires protocol 1. Finish or explicitly cancel that job before switching to older code. Unrelated work and historical results are unchanged.', 409);
+  requireValue(release.compatibility.scheduledDelegation === 1 || !identity.scheduledDelegationWork?.length,
+    'upgrade_scheduled_delegation_protocol_required', 'Active scheduled delegation or grantless agent review requires scheduled delegation protocol 1. Settle or cancel the affected work before switching to older code.', 409);
 }
 
 const collaborationWork = executions => executions.filter(e => (e?.collaboration || e?.collaborationDeadline) &&
   !['completed', 'failed', 'cancelled', 'rejected', 'in_review'].includes(e.state))
   .map(e => ({ kind: 'collaboration', id: e.id, state: e.state }));
+
+const scheduledDelegationExecutions = executions => executions.filter(e =>
+  !['completed', 'failed', 'cancelled', 'rejected'].includes(e.state) &&
+  (!e.taskId && (e.allowDelegation === true || ['waiting_children', 'waiting_time', 'continuation_ready'].includes(e.state)) ||
+    e.reviewPolicy === 'agent' && !e.reviewGrantId))
+  .map(e => ({ kind: 'execution', id: e.id, state: e.state }));
 
 export function inspectDatabase(path, role, { checkIntegrity = true } = {}) {
   requireValue(existsSync(path), 'upgrade_state_missing', 'Existing service database is required. Upgrade never initialises a new identity');
@@ -51,9 +59,11 @@ export function inspectDatabase(path, role, { checkIntegrity = true } = {}) {
       const instanceId = db.prepare("SELECT value FROM settings WHERE key='instance'").get()?.value;
       requireValue(instanceId, 'upgrade_state_invalid', 'Existing backend instance identity is missing');
       blockers.push(...backendMaintenanceBlockers(db));
+      const executions = db.prepare("SELECT data FROM entities WHERE kind='execution'").all().map(row => JSON.parse(row.data));
       return { instanceId, schema, blockers,
         agentDeletionRecords: db.prepare("SELECT id FROM entities WHERE kind='agent' AND json_extract(data,'$.deletedAt') IS NOT NULL").all().map(row => row.id),
-        collaborationWork: collaborationWork(db.prepare("SELECT data FROM entities WHERE kind='execution'").all().map(row => JSON.parse(row.data))),
+        collaborationWork: collaborationWork(executions),
+        scheduledDelegationWork: scheduledDelegationExecutions(executions),
         interactiveProtocolWork: interactiveProtocolWork(
         db.prepare("SELECT data FROM entities WHERE kind='provision_request'").all().map(row => JSON.parse(row.data)),
         db.prepare("SELECT data FROM entities WHERE kind='grant_request'").all().map(row => JSON.parse(row.data))) };
@@ -85,15 +95,17 @@ export function inspectDatabase(path, role, { checkIntegrity = true } = {}) {
       const setup = JSON.parse(row.value);
       if (!['ready', 'blocked'].includes(setup.state)) blockers.push({ kind: 'headless_setup', id: setup.id, state: setup.state });
     }
+    const scheduledDelegationWork = [];
     for (const row of db.prepare('SELECT id,state,data FROM occurrences').all()) {
       if (row.state === 'administratively_abandoned' && JSON.parse(row.data).administrativeDisposition?.kind === 'abandonment') continue;
-      if (!['pending', 'completed', 'failed', 'cancelled', 'in_review', 'waiting_question'].includes(row.state)) blockers.push({ kind: 'occurrence', id: row.id, state: row.state });
+      if (row.state === 'waiting_continuation') scheduledDelegationWork.push({ kind: 'occurrence', id: row.id, state: row.state });
+      if (!['pending', 'completed', 'failed', 'cancelled', 'in_review', 'waiting_question', 'waiting_continuation'].includes(row.state)) blockers.push({ kind: 'occurrence', id: row.id, state: row.state });
     }
     const preparations = db.prepare("SELECT value FROM settings WHERE key LIKE 'interactive-request:%'").all().map(row => JSON.parse(row.value));
     const permissions = db.prepare("SELECT data FROM cached_entities WHERE kind='grant_request'").all().map(row => JSON.parse(row.data).entity);
     const pendingRepairs = db.prepare("SELECT key,data FROM outbox WHERE state IN ('pending','conflict')").all()
       .filter(row => JSON.parse(row.data).command.action === 'interactive.repair_request').map(row => ({ kind: 'repair_publication', id: row.key, state: JSON.parse(row.data).state }));
-    return { ...identity, schema, blockers,
+    return { ...identity, schema, blockers, scheduledDelegationWork,
       agentDeletionRecords: db.prepare("SELECT key FROM settings WHERE key LIKE 'agent-deleted:%'").all().map(row => row.key.slice('agent-deleted:'.length)),
       collaborationWork: collaborationWork(db.prepare('SELECT data FROM work').all().map(row => JSON.parse(row.data).execution)),
       interactiveProtocolWork: [...interactiveProtocolWork(preparations, permissions), ...pendingRepairs],

@@ -65,8 +65,7 @@ try {
   await owner('POST', '/v1/commands', { key: 'source', action: 'agent.enrol', payload: { id: 'source', name: 'Panel fixture source', nodeId: joined.nodeId, directory: workspace } });
   await owner('POST', '/v1/commands', { key: 'attach', action: 'agent.attach', payload: { id: 'source', expectedBindingRevision: 0,
     conversationId: 'ses_panel_source', bindingId: 'panel-source', directory: workspace } });
-  const approval = await owner('POST', '/v1/grants/ui-session', { terminalId: 'fixture-seed' }), ui = owner.withToken(approval.token);
-  await ui('POST', '/v1/commands', { key: 'wrong-scope', action: 'grant.create', payload: { id: 'bad-lab-permission', requesterAgentId: 'source', nodeId: joined.nodeId,
+  await owner('POST', '/v1/commands', { key: 'wrong-scope', action: 'grant.create', payload: { id: 'bad-lab-permission', requesterAgentId: 'source', nodeId: joined.nodeId,
     scope: { mode: 'roots', roots: [join(root, 'lab')], profiles: ['build'], maxAgents: 1,
       allowNewEnrolments: true, allowCreateDirectories: true, allowReplacement: false, allowDispatch: true, reviewPolicy: 'human' } } });
   let preparation = await node('POST', '/v1/commands', { key: 'prepare-lab', action: 'interactive.request', payload: { id: 'panel-lab', grantId: 'bad-lab-permission',
@@ -91,7 +90,7 @@ try {
   assert.deepEqual(runningSetup.configReload, { state: 'reloaded', sessions: [name] });
   const plugins = (await herdr('plugin', 'list')).plugins;
   assert.equal(plugins.find(plugin => plugin.plugin_id === 'quintindk.herdr-relay').plugin_root, offlineSetup.installation);
-  const created = await herdr('workspace', 'create', '--cwd', workspace, '--label', 'RC4 panel fixture', '--focus');
+  const created = await herdr('workspace', 'create', '--cwd', workspace, '--label', 'Relay panel fixture', '--focus');
   const anchor = created.root_pane;
   assert.ok(anchor?.pane_id);
   const panes = () => herdr('pane', 'list').then(result => result.panes);
@@ -147,7 +146,7 @@ try {
     const items = await panes(); return !items.some(p => p.pane_id === third.pane_id) && items.some(p => p.pane_id === other.pane_id && p.focused);
   });
   console.log(JSON.stringify({ passed: true, realHerdrServer: true, scopedNodeOnlyBoard: true, nativeTaskDisplayed: true,
-    automaticPanelSetup: true, candidateInstallerHandover: Boolean(artifact), stagedPackageAuditVerified: Boolean(artifact),
+    automaticPanelSetup: true, candidateInstallerHandover: Boolean(artifact),
     stalePluginRelinked: true, shortcutInstalled: true, offlineSetupStartsNoServer: true, runningConfigReloaded: true,
     immediateKeyboardFocus: true, toggleRestoresOrigin: true, quitRestoresOrigin: true, quitDoesNotStealFocus: true,
     keyboardLinkedRepairRequested: true, keyboardRepairApproved: true, keyboardGrantRevocationVerified: true, originalPreparationAndTaskPreserved: true,

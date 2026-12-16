@@ -13,7 +13,7 @@ import { releaseVersion, compatibility } from './release-info.mjs';
 import { resolveTaskIdentity } from './task-identity.mjs';
 import { issueGrantApprovalSession, nodeGrantPolicy } from './grants.mjs';
 import { interactiveRepairPreview } from './interactive-repair.mjs';
-import { agentDeletionPreview, deleteStaleAgents } from './agent-lifecycle.mjs';
+import { agentDeletionPreview, archiveStaleAgents } from './agent-lifecycle.mjs';
 import { runResultDeliveryView, runResultDeliveryViews } from './run-result-notifications.mjs';
 import { authoriseAttachmentRead, authoriseBlobUpload, validateAttachmentSize } from './task-attachments.mjs';
 import { decodeAttachmentReceiptKey, pipeAttachmentDownload } from './attachment-transport.mjs';
@@ -69,7 +69,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
         return store.authenticate(req.headers.authorization?.replace(/^Bearer /, '') ?? '');
       });
       if (actor.scope?.kind === 'grant_approval') requireValue(req.method === 'GET' && url.pathname === '/v1/info' || req.method === 'POST' && url.pathname === '/v1/commands',
-        'forbidden', 'Human Grants sessions are limited to grant decisions', 403);
+        'forbidden', 'This legacy session only manages grants', 403);
       let streamNodeId;
       if ((req.method === 'GET' || req.method === 'POST') && /^\/v1\/nodes\/[^/]+\/stream$/.test(url.pathname)) {
         try { streamNodeId = decodeURIComponent(url.pathname.split('/')[3]); }
@@ -304,7 +304,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
   }
   const ageOutTimer = ageOutIntervalMs > 0 ? setInterval(() => {
     try {
-      if (!maintenanceFile || !existsSync(maintenanceFile)) deleteStaleAgents(store, { type: 'user', id: store.owner });
+      if (!maintenanceFile || !existsSync(maintenanceFile)) archiveStaleAgents(store, { type: 'user', id: store.owner });
     } catch (error) {
       logTelemetry('error', 'backend.age_out_failed', { error });
       console.error(JSON.stringify({ code: 'agent_age_out_failed' }));

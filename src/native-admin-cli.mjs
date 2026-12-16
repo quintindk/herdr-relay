@@ -33,7 +33,7 @@ export const adminHelp = `Installed-release administration (no checkout scripts 
   doctor [--config NODE_JSON] [--context OPERATOR_JSON] [--backend-only]
 For a Cloudflare Tunnel, allow its hostname with --web-allowed-host or RELAY_WEB_ALLOWED_HOSTS (comma-separated).
 No command here clears backend state, upgrades OpenCode or imports tasks implicitly.
-Compaction is read-only by default. Stop the relevant service before using --apply.
+Stop the relevant service before applying compaction.
 Join bundles contain separate scoped daemon/human credentials, never Evo's root owner token.`;
 
 export const defaultBackendState = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'herdr-relay-backend');
@@ -44,7 +44,7 @@ export function inventoryProjection(snapshot) {
     schedules: snapshot.collections.schedule.map(s => ({ id: s.id, enabled: s.definition.enabled, revision: s.revision, appliedRevision: s.appliedRevision })),
     headlessSetups: (snapshot.collections.headless_setup ?? []).map(s => ({ id: s.id, state: s.state,
       contractRevision: s.contract?.revision ?? 0, appliedContractRevision: s.appliedContractRevision ?? 0 })),
-    note: 'Backend projection only. This does not prove native process settlement or business-job completeness.' };
+    note: 'Backend status' };
 }
 export async function nativeAdmin(args) {
   const [group, action] = args;

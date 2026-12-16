@@ -25,8 +25,9 @@ export function buildGrantsView({ requests = [], decisions = [], grants = {}, ag
       ...(scope.capabilities?.sourceNamespaces ? [`Source namespaces: ${scope.capabilities.sourceNamespaces.join(', ')}`] : []),
       ...Object.entries(scope.capabilities?.artifacts ?? {}).map(([kind, path]) => `Artifact ${kind}: ${path}`)] :
       kind === 'headless_contract' ? ['Update this exact instruction revision only. No expansion of existing business scope or capabilities is granted. Review content against the existing job purpose.',
-        `Base digest: ${raw.operation.fromDigest}`, `Preview digest: ${raw.requestHash}`,
-        ...raw.operation.files.flatMap(f => [`File: ${f.path}`, '--- Approved content', f.before ?? '(new file)', '+++ Proposed content', f.after])] :
+        ...(raw.operation.baseline === 'recorded' ? [`Recorded revision: ${raw.operation.baseRevision}. Relay checks the files on the destination before applying.`] : []),
+        `Base digest: ${raw.operation.fromDigest ?? '(initial setup)'}`, `Preview digest: ${raw.requestHash}`,
+        ...raw.operation.files.flatMap(f => [`File: ${f.path}`, ...(raw.operation.baseline === 'recorded' ? [] : ['--- Previous content', f.before ?? '(new file)']), '+++ Proposed content', f.after])] :
       kind === 'reference' ? [`Allocate ${raw.prefix} task references`] : ['Review opted-in direct child results'];
     const enrolled = agents.filter(a => a.nodeId === nodeId && a.standingGrant);
     const reserved = preparations.filter(r => r.nodeId === nodeId && r.admission?.state === 'reserved' && !enrolled.some(a => a.id === r.agentId)).length;

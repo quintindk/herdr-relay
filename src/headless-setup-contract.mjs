@@ -13,6 +13,10 @@ export const setupTerminal = ['ready', 'blocked'];
 export const headlessAccessBlockers = ['model_connection_changed', 'model_integration_mismatch', 'model_connection_unavailable',
   'integration_inspection_unavailable', 'model_unavailable'];
 export const headlessProbeId = setup => `probe_${setup.id}_${setup.attempt ?? 1}`;
+export const isHeadlessProbe = (executionId, setupId) => {
+  const prefix = `probe_${setupId}_`;
+  return Boolean(setupId && typeof executionId === 'string' && executionId.startsWith(prefix) && /^\d+$/.test(executionId.slice(prefix.length)));
+};
 
 export function headlessRequester(store, setup, grant, schedule = store.get('schedule', setup.scheduleId, false)) {
   const scopedSchedule = schedule && schedule.definition?.nodeId === setup.nodeId && schedule.definition?.targetAgentId === setup.agentId ? schedule : null;
@@ -60,8 +64,6 @@ export function headlessRunAuthority(store, actor, p) {
   requireValue(setup.agentId === agent.id && setup.sessionId === agent.conversationId && execution.bindingId === setup.bindingId,
     'headless_scope_mismatch', 'Headless execution, session and binding must match the current grant', 403);
   requireValue(setup.state === 'ready' || execution.id === headlessProbeId(setup), 'headless_not_ready', 'Complete setup before job operations');
-  if (execution.contractRevision !== undefined) requireValue(execution.contractRevision === (setup.appliedContractRevision ?? 0),
-    'job_contract_changed', 'Execution is pinned to another instruction revision');
   return { execution, agent, setup, grant };
 }
 
@@ -191,7 +193,7 @@ export function applyHeadlessSetup(store, actor, action, p, { created, changed, 
     const existing = store.get('agent', setup.agentId, false);
     if (existing) { requireValue(existing.headlessSetupId === setup.id && existing.mode === 'headless', 'headless_setup_conflict', 'Do not adopt another agent'); return existing; }
     const agent = store.apply(actor, 'agent.register', { id: setup.agentId, nodeId: setup.nodeId, name: setup.name, mode: 'headless', directory: setup.directory });
-    const saved = store.save('agent', { ...agent, headlessSetupId: setup.id }); store.event('agent.register', saved, actor, setup.id); return saved;
+    const saved = store.save('agent', { ...agent, headlessSetupId: setup.id, bindingId: setup.bindingId }); store.event('agent.register', saved, actor, setup.id); return saved;
   }
   if (action === 'headless.probe') {
     const existing = store.get('execution', headlessProbeId(setup), false); if (existing) return existing;

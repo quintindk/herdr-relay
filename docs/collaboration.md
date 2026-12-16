@@ -5,7 +5,7 @@ peers. Relay handles waiting, peer outcomes and coordinator continuation. There
 is no additional permission request for each routine peer check.
 
 This is the execution/delegation path, not task-independent messaging. Status
-messages retain their informational one-reply policy and do not dispatch work.
+messages do not dispatch work and support `replyPolicy: 'once'` or `'open'`.
 
 ## Task board
 
@@ -72,6 +72,15 @@ under the original operation key.
 Legacy delegation with `allowDelegation` but no collaboration budget retains its
 explicit `relay_wait_children` protocol.
 
+A managed headless cron occurrence can use `relay_delegate` without a parent
+task. Each child has its own task and cannot delegate. The occurrence can create
+up to 16 direct children across all its turns. Use `relay_wait_children` to resume
+with the selected outcomes, or `relay_delay` to resume at a future instant.
+If peers are still outstanding after 15 minutes, Relay records a failed
+occurrence, cancels outstanding peer work and lets the next cron occurrence
+start. There are at most 32 automatic waits per occurrence. Each continuation
+gets a fresh run ID without starting another occurrence.
+
 ## Failure, review and cancellation
 
 A failed, cancelled or rejected peer wakes the coordinator after the selected
@@ -84,11 +93,9 @@ attempts stay failed, their task/evidence records remain visible, and the final
 report carries `peerFailures` when applicable. Explicit task dependencies and
 unrelated outstanding child tasks still prevent completion.
 
-Internal peer executions default to `reviewPolicy: "none"`. Final human review
-on the coordinator does not add a human gate to every peer exchange. A caller
-can still opt an individual peer into human review or use an explicit formal
-agent-review grant. Existing submitted candidates and explicit review policies
-are preserved.
+Peer executions default to `reviewPolicy: "none"`. Choose `human` for owner
+review or `agent` for review by the direct parent. A parent's own final review
+policy stays unchanged.
 
 The round budget is enforced transactionally. Deadline expiry requests
 cancellation and prevents new rounds. Human cancellation of a collaborative job

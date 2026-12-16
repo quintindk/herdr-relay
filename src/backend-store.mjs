@@ -17,8 +17,8 @@ import { runResultNotifications, runResultReport, scheduleRequester, OnlineRunRe
   createRunResultDelivery, expireRunResultDeliveries, recordRunResultDelivery } from './run-result-notifications.mjs';
 import { backendSchema, taskIdentitySchema, assertTaskIdentityIntegrity, claimTaskReference, indexTaskAliases, authoriseTaskReference, namespaceGrantId, referencePrefix } from './task-identity.mjs';
 import { agentName } from './agent-name.mjs';
-import { collaborationRequest, childTerminal } from './collaboration.mjs';
-import { applyAgentLifecycle, deleteStaleAgents, isHeadlessWorker, requireDeletableAgent, teardownHeadlessWorker } from './agent-lifecycle.mjs';
+import { collaborationRequest, childTerminal, scheduledWaitAvailable, childWaitExpired, DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS } from './collaboration.mjs';
+import { applyAgentLifecycle, deleteStaleAgents, isHeadlessWorker, requireDeletableAgent, revokeAutomaticGrants, teardownHeadlessWorker } from './agent-lifecycle.mjs';
 import { applyOwnerMessage } from './owner-messages.mjs';
 import { applyTaskAttachment, authoriseBlobUpload, FilesystemBlobStore, MemoryBlobStore } from './task-attachments.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
@@ -395,6 +395,7 @@ export class BackendStore {
   }
 
   #executeCommand(actor, { key, action, payload }) {
+    if (action === 'grant.decide') action = 'grant.request_decide';
     const presence = ['node.heartbeat', 'agent.advertise'].includes(action);
     if (!presence && !this.inTransaction) return this.transaction(() => this.#executeCommand(actor, { key, action, payload }));
     string(action, 'action', 100);
@@ -501,7 +502,7 @@ export class BackendStore {
       return updated;
     };
     const cancelCollaborationChildren = (parent, reason) => {
-      if (!parent.collaboration) return;
+      if (!parent.collaboration && !parent.headlessScheduled) return;
       for (const child of this.all('execution').filter(e => e.parentExecutionId === parent.id && !childTerminal(e) && !e.result && !e.cancellationRequested)) {
         const cancelled = changed('execution', child, { cancellationRequested: true, cancellationReason: reason,
           ...(child.state === 'requested' ? { state: 'cancelled' } : {}) });
@@ -586,6 +587,7 @@ export class BackendStore {
       requireValue(validId(p.id), 'invalid_request', 'Exact bounded agent identity required');
       const agent = this.get('agent', p.id); this.revision(agent, p.expectedRevision);
       string(p.reason, 'reason', 2000); requireDeletableAgent(this, agent);
+      revokeAutomaticGrants(this, actor, agent.id);
       teardownHeadlessWorker(this, actor, agent, p.reason, { changed });
       // Retain identity/history and make older code refuse new execution as well.
       const deleted = changed('agent', agent, { deletedAt: now(), deletion: { userId: actor.id, reason: p.reason,
@@ -851,7 +853,8 @@ export class BackendStore {
         intendedAt: p.intendedAt, targetAgentId: agent.id, targetNodeId: actor.id, targetConversationId: p.conversationId,
         bindingId: p.bindingId, runId: p.runId, instructions: schedule.definition.instructions, reviewPolicy: schedule.definition.reviewPolicy ?? 'none',
         responsibleUserId: this.owner, originAgentId, originNodeId, state: 'accepted',
-        localOccurrence: true, headlessScheduled: true, grantRevision: grant.revision, contractRevision: setup.appliedContractRevision ?? 0,
+        localOccurrence: true, headlessScheduled: true, allowDelegation: true, childWaitTimeoutSeconds: DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS,
+        grantRevision: grant.revision, contractRevision: setup.appliedContractRevision ?? 0,
         ...(setup.contract ? { contractDigest: setup.contract.digest } : {}), cancellationRequested: false });
       this.event('execution.schedule_admitted', execution, actor, p.id);
       return execution;
@@ -881,8 +884,12 @@ export class BackendStore {
         state: failed ? 'failed' : installation.definition.reviewPolicy === 'human' ? 'in_review' : 'completed' });
       const execution = this.get('execution', p.id, false);
       if (execution) {
-        requireValue(execution.localOccurrence && execution.targetNodeId === actor.id && execution.state === 'accepted' && !execution.cancellationRequested,
+        const expiredChildWait = failed && p.reason === 'scheduled_child_wait_timeout' && execution.state === 'waiting_children' && childWaitExpired(execution);
+        requireValue(execution.localOccurrence && execution.targetNodeId === actor.id && (execution.state === 'accepted' || expiredChildWait) && !execution.cancellationRequested,
           'occurrence_ineligible', 'Materialised scheduled work is no longer active');
+        if (failed) cancelCollaborationChildren(execution, p.reason);
+        else if (execution.headlessScheduled) requireValue(this.all('execution').every(child => child.parentExecutionId !== execution.id || childTerminal(child)),
+          'execution_blocked', 'Active peer work prevents submission');
         const settled = changed('execution', execution, { state: occurrence.state,
           ...(failed ? { failure: { reason: p.reason, evidence: p.evidence, ...(p.failure ? { diagnostic: p.failure } : {}) } } : {
             result: { candidate: p.candidate, summary: p.summary, evidence: p.evidence, digest: digest({ candidate: p.candidate, summary: p.summary }),
@@ -1063,11 +1070,11 @@ export class BackendStore {
       requireValue(actor.type === 'user' || !p.allowDelegation, 'forbidden', 'Only human may grant fresh delegation scope', 403);
       let collaboration;
       if (p.collaboration !== undefined) {
-        requireValue(p.allowDelegation === true && !p.monitor && !target.headlessSetupId, 'invalid_collaboration', 'Use a general coordinator with human-authorised delegation, not a separately pinned headless job');
+        requireValue(p.allowDelegation === true && !p.monitor, 'invalid_collaboration', 'Collaboration requires human-authorised delegation and cannot be a monitor');
         const budget = collaborationRequest(p.collaboration);
         for (const id of budget.peerAgentIds) {
           const peer = this.get('agent', id);
-          requireValue(id !== target.id && peer.ownerId === target.ownerId && !peer.headlessSetupId && !peer.capabilities.includes('observation_only'),
+          requireValue(id !== target.id && peer.ownerId === target.ownerId && !peer.capabilities.includes('observation_only'),
             'invalid_collaboration', 'Collaboration peers must be independent enrolled agents with the same owner');
         }
         collaboration = { ...budget, deadline: new Date(Date.now() + budget.timeoutSeconds * 1000).toISOString() };
@@ -1099,18 +1106,14 @@ export class BackendStore {
       this.ownerOnly(actor);
       fields(p, ['id', 'expectedRevision'], ['id', 'expectedRevision']);
       const grant = this.get('review_grant', p.id); this.revision(grant, p.expectedRevision);
-      const revoked = changed('review_grant', grant, { state: 'revoked' });
-      for (const child of this.all('execution').filter(e => e.reviewGrantId === grant.id && e.state === 'in_review')) {
-        const recovery = changed('execution', child, { reviewerMode: 'human_recovery' });
-        this.event('execution.review_recovery', recovery, actor, grant.id);
-      }
-      return revoked;
+      return changed('review_grant', grant, { state: 'revoked' });
     }
     if (action === 'execution.delegate') {
       fields(p, ['id', 'parentExecutionId', 'expectedRevision', 'taskId', 'title', 'instructions', 'targetAgentId', 'reviewPolicy', 'reviewGrantId'],
         ['id', 'parentExecutionId', 'expectedRevision', 'taskId', 'title', 'instructions', 'targetAgentId']);
       const parent = this.get('execution', p.parentExecutionId); this.nodeOnly(actor, parent.targetNodeId); this.revision(parent, p.expectedRevision);
-      requireValue(parent.state === 'accepted' && parent.allowDelegation && !parent.cancellationRequested && !terminal(this.get('task', parent.taskId)),
+      requireValue(parent.state === 'accepted' && (parent.allowDelegation || parent.headlessScheduled) && !parent.parentExecutionId &&
+        !parent.cancellationRequested && (parent.taskId == null || !terminal(this.get('task', parent.taskId))),
         'delegation_not_authorised', 'Current parent execution needs an explicit delegation grant', 403);
       string(p.title, 'title', 512); string(p.instructions, 'instructions');
       const target = this.get('agent', p.targetAgentId);
@@ -1118,18 +1121,15 @@ export class BackendStore {
       if (parent.collaboration) {
         requireValue(Date.now() < Date.parse(parent.collaboration.deadline), 'collaboration_deadline', 'Collaboration deadline reached', 409);
         requireValue(parent.collaboration.peerAgentIds.includes(target.id), 'collaboration_peer_not_allowed', 'Use a peer selected in the original handover', 403);
-        requireValue(this.all('execution').filter(e => e.parentExecutionId === parent.id).length < parent.collaboration.maxRounds,
-          'collaboration_round_limit', 'The authorised peer-round budget is exhausted', 409);
       }
-      requireValue(target.id !== parent.targetAgentId && ['none', 'human', 'agent'].includes(p.reviewPolicy ?? 'none'),
+      const maxRounds = parent.collaboration?.maxRounds ?? 16;
+      requireValue(this.all('execution').filter(e => e.parentExecutionId === parent.id).length < maxRounds,
+        'collaboration_round_limit', 'The authorised peer-round budget is exhausted', 409);
+      requireValue(target.id !== parent.targetAgentId && target.ownerId === this.get('agent', parent.targetAgentId).ownerId &&
+        ['none', 'human', 'agent'].includes(p.reviewPolicy ?? 'none'),
         'invalid_delegation', 'Independent target and supported review policy required');
-      if (p.reviewPolicy === 'agent') {
-        const grant = this.get('review_grant', p.reviewGrantId);
-        requireValue(grant.state === 'active' && grant.parentExecutionId === parent.id && grant.reviewerAgentId === parent.targetAgentId,
-          'review_grant_inactive', 'Explicit active parent review grant required', 403);
-      } else requireValue(!p.reviewGrantId, 'invalid_review_grant', 'Only agent review may reference a grant');
       const task = { id: p.taskId, title: p.title, description: p.instructions, status: 'todo', priority: 'medium',
-        parentId: parent.taskId, dependencies: [], labels: [], responsibleUserId: this.owner };
+        parentId: parent.taskId ?? null, dependencies: [], labels: [], responsibleUserId: this.owner };
       this.validateTask(task);
       const child = created('task', task);
       this.event('task.create', child, actor, p.id);
@@ -1138,7 +1138,7 @@ export class BackendStore {
         targetConversationId: target.standingGrant ? null : target.conversationId ?? null, targetBindingRevision: target.standingGrant ? null : target.bindingRevision ?? null,
         instructions: p.instructions, reviewPolicy: p.reviewPolicy ?? 'none',
         ...(parent.collaboration ? { collaborationDeadline: parent.collaboration.deadline } : {}),
-        ...(p.reviewGrantId ? { reviewGrantId: p.reviewGrantId } : {}), allowDelegation: false,
+        allowDelegation: false,
         responsibleUserId: this.owner, state: 'requested', cancellationRequested: false });
     }
     if (action === 'execution.wait_children') {
@@ -1149,15 +1149,23 @@ export class BackendStore {
         'invalid_child_wait', 'Current parent and bounded child set required');
       for (const id of p.childExecutionIds) requireValue(this.get('execution', id).parentExecutionId === parent.id,
         'invalid_child_wait', 'Wait references unrelated execution');
-      return changed('execution', parent, { state: 'waiting_children', childExecutionIds: [...p.childExecutionIds].sort() });
+      requireValue(scheduledWaitAvailable(parent), 'scheduled_wait_limit', 'Scheduled continuation budget is exhausted', 409);
+      return changed('execution', parent, { state: 'waiting_children', childExecutionIds: [...p.childExecutionIds].sort(),
+        ...(parent.headlessScheduled ? { automaticWaitCount: (parent.automaticWaitCount ?? 0) + 1,
+          childWaitDeadline: new Date(Date.now() + (parent.childWaitTimeoutSeconds ?? DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS) * 1000).toISOString() } : {}) });
     }
     if (action === 'execution.delay') {
       fields(p, ['id', 'expectedRevision', 'until', 'reason'], ['id', 'expectedRevision', 'until', 'reason']);
       const e = this.get('execution', p.id); this.nodeOnly(actor, e.targetNodeId); this.revision(e, p.expectedRevision);
-      requireValue(e.state === 'accepted' && !e.cancellationRequested && Number.isFinite(Date.parse(p.until)) && Date.parse(p.until) > Date.now(),
+      // The node validates a scheduled delay at staging; native settlement or a
+      // disconnected outbox may arrive after that instant. It is then due already.
+      requireValue(e.state === 'accepted' && !e.cancellationRequested && Number.isFinite(Date.parse(p.until)) &&
+        (e.headlessScheduled || Date.parse(p.until) > Date.now()),
         'invalid_delay', 'Future continuation time and current execution required');
       string(p.reason, 'reason', 2000);
-      return changed('execution', e, { state: 'waiting_time', nextCheckAt: new Date(p.until).toISOString(), delayReason: p.reason });
+      requireValue(scheduledWaitAvailable(e), 'scheduled_wait_limit', 'Scheduled continuation budget is exhausted', 409);
+      return changed('execution', e, { state: 'waiting_time', nextCheckAt: new Date(p.until).toISOString(), delayReason: p.reason,
+        ...(e.headlessScheduled ? { automaticWaitCount: (e.automaticWaitCount ?? 0) + 1 } : {}) });
     }
     if (action === 'execution.monitor_result') {
       fields(p, ['id', 'expectedRevision', 'candidate', 'summary', 'evidence'], ['id', 'expectedRevision', 'candidate', 'summary', 'evidence']);
@@ -1201,23 +1209,29 @@ export class BackendStore {
       const children = parent.childExecutionIds.map(id => this.get('execution', id));
       const ready = children.filter(child => child.state === 'in_review' && child.reviewPolicy === 'agent');
       requireValue(ready.length > 0, 'review_not_ready', 'No opted-in candidates ready');
-      for (const child of ready) {
-        const grant = this.get('review_grant', child.reviewGrantId);
-        requireValue(grant.state === 'active' && grant.parentExecutionId === parent.id, 'review_grant_inactive', 'Review grant inactive');
-      }
       const fingerprint = digest(ready.map(child => [child.id, child.revision, child.result.digest]));
       requireValue(parent.reviewWakeFingerprint !== fingerprint, 'review_already_notified', 'These candidates were already offered for review');
+      const continuationId = digest([parent.id, parent.revision, fingerprint]);
       return changed('execution', parent, { state: 'continuation_ready', reviewWakeFingerprint: fingerprint,
-        childContinuationId: fingerprint, continuationId: fingerprint });
+        childContinuationId: continuationId, continuationId });
     }
     if (action === 'execution.check_children') {
       fields(p, ['id', 'expectedRevision'], ['id', 'expectedRevision']);
       const parent = this.get('execution', p.id); this.nodeOnly(actor, parent.targetNodeId); this.revision(parent, p.expectedRevision);
       requireValue(parent.state === 'waiting_children' && !parent.cancellationRequested, 'invalid_child_wait', 'Waiting parent required');
       const children = parent.childExecutionIds.map(id => this.get('execution', id));
-      requireValue(children.every(child => childTerminal(child) && (child.state !== 'completed' || child.result)),
-        'children_pending', 'Required peer executions must return a result or a terminal failure', 409);
-      const continuationId = digest(children.map(child => [child.id, child.revision, child.state, child.result?.digest ?? null]));
+      const pending = children.filter(child => !childTerminal(child) || child.state === 'completed' && !child.result);
+      if (pending.length) {
+        requireValue(childWaitExpired(parent), 'children_pending', 'Required peer executions must return a result or a terminal failure', 409);
+        const { id, scheduleId, definitionRevision, intendedAt } = parent;
+        const reason = 'scheduled_child_wait_timeout';
+        const occurrence = this.apply(actor, 'schedule.fail', { id, scheduleId, definitionRevision, intendedAt, reason,
+          evidence: `Child wait expired at ${parent.childWaitDeadline ?? now()}. Outstanding: ${pending.map(child => `${child.id} (${child.state})`).join(', ')}`.slice(0, 4000),
+          failure: { stage: 'admission', code: reason, message: 'Scheduled child wait expired before all peer executions returned.' } });
+        this.event('schedule.fail', occurrence, actor, id);
+        return this.get('execution', id);
+      }
+      const continuationId = digest([parent.id, parent.revision, children.map(child => [child.id, child.revision, child.state, child.result?.digest ?? null])]);
       return changed('execution', parent, { state: 'continuation_ready', childContinuationId: continuationId, continuationId,
         childOutcome: children.every(child => child.state === 'completed') ? 'completed' : 'partial_failure' });
     }
@@ -1381,12 +1395,13 @@ export class BackendStore {
     if (action === 'execution.continue') {
       fields(p, ['id', 'expectedRevision', 'runId'], ['id', 'expectedRevision', 'runId']);
       const e = this.get('execution', p.id); this.nodeOnly(actor, e.targetNodeId); this.revision(e, p.expectedRevision);
-      requireValue(e.state === 'continuation_ready' && !e.cancellationRequested && !terminal(this.get('task', e.taskId)) && validId(p.runId),
+      const task = e.taskId == null ? null : this.get('task', e.taskId);
+      requireValue(e.state === 'continuation_ready' && !e.cancellationRequested && (task ? !terminal(task) : e.headlessScheduled) && validId(p.runId),
         'continuation_ineligible', 'Continuation is no longer eligible', 409);
       requireValue(p.runId !== e.runId, 'run_identity_reused', 'Continuation requires a new run identity');
       if (e.monitor) requireValue(Date.now() >= Date.parse(e.monitor.startsAt) && Date.now() < Date.parse(e.monitor.endsAt),
         'monitor_expired', 'Standing monitor is outside its continuation window');
-      requireValue(this.get('task', e.taskId).dependencies.every(id => this.get('task', id).status === 'done'),
+      requireValue((task?.dependencies ?? []).every(id => this.get('task', id).status === 'done'),
         'dependencies_pending', 'Dependencies must remain complete before continuation');
       return changed('execution', e, { state: 'accepted', runId: p.runId, waitingQuestionId: null });
     }
@@ -1404,9 +1419,7 @@ export class BackendStore {
           (!failedPeerTasks.has(child.id) || this.all('execution').some(run => run.taskId === child.id && !childTerminal(run)))),
         'execution_blocked', 'Task dependencies or open child tasks prevent completion');
       taskDisposition(e.taskId, e.reviewPolicy !== 'none' ? 'in_review' : 'done', e.id);
-      const revokedReview = e.reviewPolicy === 'agent' && this.get('review_grant', e.reviewGrantId).state !== 'active';
       return changed('execution', e, { state: e.reviewPolicy !== 'none' ? 'in_review' : 'completed',
-        ...(revokedReview ? { reviewerMode: 'human_recovery' } : {}),
         result: { candidate: p.candidate, summary: p.summary, evidence: p.evidence,
           ...(failedPeerTasks.size ? { peerFailures: peers.filter(child => child.state !== 'completed').map(child => ({ id: child.id,
             taskId: child.taskId, state: child.state, settlement: child.settlement })) } : {}),
@@ -1466,20 +1479,18 @@ export class BackendStore {
         ['id', 'expectedRevision', 'candidate', 'decision', 'reason', 'reviewerExecutionId', 'reviewerRunId']);
       const child = this.get('execution', p.id); this.revision(child, p.expectedRevision);
       const parent = this.get('execution', p.reviewerExecutionId); this.nodeOnly(actor, parent.targetNodeId);
-      const grant = this.get('review_grant', child.reviewGrantId);
       requireValue(child.reviewPolicy === 'agent' && child.state === 'in_review' && !child.cancellationRequested &&
-        grant.state === 'active' && grant.parentExecutionId === parent.id && grant.reviewerAgentId === parent.targetAgentId &&
         child.parentExecutionId === parent.id && parent.targetAgentId !== child.targetAgentId &&
         parent.state === 'accepted' && parent.runId === p.reviewerRunId && !parent.cancellationRequested &&
         child.result.candidate === p.candidate && ['accept', 'reject'].includes(p.decision),
-        'review_not_authorised', 'Current independent parent reviewer and exact granted candidate required', 403);
-      requireValue(!terminal(this.get('task', child.taskId)) && !terminal(this.get('task', parent.taskId)),
+        'review_not_authorised', 'Current parent coordinator and exact candidate required', 403);
+      requireValue(!terminal(this.get('task', child.taskId)) && (!parent.taskId || !terminal(this.get('task', parent.taskId))),
         'review_ineligible', 'Task disposition changed');
       string(p.reason, 'reason', 4000);
       taskDisposition(child.taskId, p.decision === 'accept' ? 'done' : 'todo', child.id);
       return changed('execution', child, { state: p.decision === 'accept' ? 'completed' : 'rejected', review: {
         decision: p.decision, candidate: p.candidate, resultDigest: child.result.digest, reason: p.reason,
-        reviewerAgentId: parent.targetAgentId, reviewerRunId: parent.runId, grantId: grant.id, at: now(),
+        reviewerAgentId: parent.targetAgentId, reviewerRunId: parent.runId, at: now(),
       } });
     }
     requireValue(false, 'unsupported_operation', 'Unknown native backend command');
@@ -1580,12 +1591,18 @@ export class BackendStore {
         'invalid_cursor', 'Collection cursor scope changed');
       after = value.after;
     }
-    const items = this.db.prepare(`SELECT data FROM entities WHERE kind=? AND id>?
+    // Comment IDs are random; SQLite rowid records insertion order when their
+    // millisecond timestamps tie. Keep the existing ID-shaped cursor as anchor.
+    const commentOrder = "json_extract(data,'$.createdAt'), rowid";
+    const continuation = kind === 'comment' ? (after ? `AND (${commentOrder}) >
+      (SELECT ${commentOrder} FROM entities WHERE kind='comment' AND id=?)` : '') : 'AND id>?';
+    const items = this.db.prepare(`SELECT data FROM entities WHERE kind=? ${continuation}
       ${kind === 'agent' ? `AND json_extract(data,'$.deletedAt') IS NULL${includeArchived ? '' : " AND json_extract(data,'$.archivedAt') IS NULL"}` : ''}
       ${filterTask ? "AND json_extract(data,'$.taskId')=?" : ''}
       ${filterStatus ? "AND COALESCE(json_extract(data,'$.status'),json_extract(data,'$.state'))=?" : ''}
-      ${kind === 'task_attachment' && !filterStatus ? "AND json_extract(data,'$.state')='active'" : ''} ORDER BY id LIMIT ?`)
-      .all(kind, after, ...(filterTask ? [taskId] : []), ...(filterStatus ? [status] : []), limit + 1)
+      ${kind === 'task_attachment' && !filterStatus ? "AND json_extract(data,'$.state')='active'" : ''}
+      ORDER BY ${kind === 'comment' ? commentOrder : 'id'} LIMIT ?`)
+      .all(kind, ...(kind !== 'comment' || after ? [after] : []), ...(filterTask ? [taskId] : []), ...(filterStatus ? [status] : []), limit + 1)
       .map(row => this.withPresence(kind, JSON.parse(row.data)));
     const hasMore = items.length > limit;
     const page = items.slice(0, limit);

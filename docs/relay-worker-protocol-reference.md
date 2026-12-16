@@ -68,8 +68,8 @@ cases. The concise `relay-work` skill is the normal entry point for an assignmen
 - Delegate only with an explicit execution grant and exact target agent ID.
   Use `relay_delegate`, refresh with `relay_children`, and stage
   `relay_wait_children` when needed. Finish the turn after staging the wait.
-- Review a child only when an explicit parent-review grant permits it, using the
-  exact candidate and revision. Otherwise leave the decision to the human.
+- Use `relay_review_child` for a direct child with `reviewPolicy: 'agent'`.
+  Supply the exact candidate and revision. Leave `human` reviews to the owner.
 - `relay_delay` stages a delayed continuation under the existing assignment.
   Finish immediately after success. It does not install a recurring schedule.
 - Do not provision workers or change schedules through human-chat authority from

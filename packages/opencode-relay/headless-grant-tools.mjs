@@ -1,7 +1,8 @@
 import { workerConnection } from './worker-context.mjs';
 import { call } from '../../src/client.mjs';
 import { runResultNotificationsSchema } from '../../src/run-result-notifications.mjs';
-import { assertNotRunResultNotice } from './run-result-notice.mjs';
+import { randomUUID } from 'node:crypto';
+import { interactiveCliSource } from './cli-bridge.mjs';
 
 const text = { type: 'string', minLength: 1, maxLength: 256 };
 export const headlessGrantInput = { type: 'object', properties: {
@@ -21,10 +22,10 @@ export function registerHeadlessGrantTools(editor, ctx, { connection = workerCon
       'Revoke a headless grant and pause its schedule.',
     options: { codemode: false }, input: { type: 'object', properties: { key: { type: 'string', minLength: 1, maxLength: 100 },
       payload: operation === 'grant' ? headlessGrantInput : { type: 'object', properties: { id: text, expectedRevision: { type: 'integer', minimum: 1 } }, required: ['id', 'expectedRevision'], additionalProperties: false },
-    }, required: ['key', 'payload'], additionalProperties: false },
+    }, required: ['payload'], additionalProperties: false },
     async execute(input, context) {
-      await assertNotRunResultNotice(ctx, context);
       const worker = connection(ctx.options, context.sessionID);
-      return { content: JSON.stringify(await request(worker, 'POST', `/agent/headless-${operation}`, input)) };
+      await interactiveCliSource(ctx, context, () => worker, request, { requireHuman: true });
+      return { content: JSON.stringify(await request(worker, 'POST', `/agent/headless-${operation}`, { ...input, key: input.key ?? randomUUID() })) };
     } });
 }

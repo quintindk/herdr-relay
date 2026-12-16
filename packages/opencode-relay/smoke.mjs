@@ -531,7 +531,7 @@ try {
     }
     tuiVerified = true;
   }
-  console.log(JSON.stringify({ runtime: version, plugin: '2.1.0', client: '2.1.0',
+  console.log(JSON.stringify({ runtime: version, plugin: '2.5.1', client: '2.5.1',
     serverPluginLoaded: true, readOnlyToolRegistered: true, readOnlyToolExecuted: true, typedRpc: true,
     exactPromptObserved: true, terminalOutcome: terminal.outcome, model: 'local deterministic fixture',
     modelRequests: requests, realModel: false, tuiVerified,

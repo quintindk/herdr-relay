@@ -207,7 +207,7 @@ test('Inbox acknowledgement is informational, retains full result and changes ne
   const journal = new NativeDecisionJournal(); t.after(() => journal.close());
   const board = nativeBoard(f.api, { decisionJournal: journal }), state = await board.read();
   const item = state.inbox.find(item => item.kind === 'run_result'); assert.ok(item);
-  assert.equal(item.summary, o.summary); assert.match(item.effect, /does not approve/);
+  assert.equal(item.summary, o.summary); assert.equal(item.effect, 'Mark this result read.');
   const before = f.store.get('schedule', 'inbox-sweep');
   const result = await board.decideInbox({ item, key: 'read-result' });
   assert.equal(result.state, 'recorded'); assert.match(result.message, /marked read/);

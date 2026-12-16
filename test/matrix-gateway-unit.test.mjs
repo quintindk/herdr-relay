@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter, on } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -40,6 +40,57 @@ async function until(read, label = 'expected Matrix side effect', timeoutMs = 30
     await delay(5);
   }
 }
+
+const bootAddress = '192.0.2.34';
+function simulateAppserviceBind(t, fail) {
+  const listen = Server.prototype.listen;
+  let attempts = 0;
+  t.mock.method(Server.prototype, 'listen', function (port, host, ...args) {
+    if (host !== bootAddress) return listen.call(this, port, host, ...args);
+    const code = fail(++attempts);
+    if (!code) return listen.call(this, port, '127.0.0.1', ...args);
+    process.nextTick(() => this.emit('error', Object.assign(new Error('Fixture bind failed'), { code })));
+    return this;
+  });
+  return () => attempts;
+}
+
+test('backend serves before a missing appservice address appears, then starts normal Matrix reconciliation', async t => {
+  const config = configInput(null), hs = await homeserver(t, config);
+  const attempts = simulateAppserviceBind(t, attempt => attempt === 1 && 'EADDRNOTAVAIL');
+  const backend = await startBackend({ database: ':memory:', matrixConfig: { ...config, homeserverUrl: hs.url, appserviceBind: bootAddress } });
+  t.after(() => backend.close());
+  assert.equal(backend.matrixGateway.url, null);
+  assert.equal(attempts(), 1);
+  const token = backend.store.bootstrap().token;
+  const info = await fetch(`${backend.origin}/v1/info`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(info.status, 200);
+  assert.equal((await info.json()).protocol, 'relay/0.2');
+  assert.equal(hs.rooms.length, 0, 'Matrix reconciliation must wait for the listener');
+  await backend.matrixGateway.ready;
+  assert.equal(attempts(), 2);
+  assert.ok(hs.rooms.length > 0);
+  const response = await fetch(`${backend.matrixGateway.url}/_matrix/app/v1/transactions/recovered`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${config.hsToken}` }, body: JSON.stringify({ events: [] }),
+  });
+  assert.equal(response.status, 200);
+});
+
+test('backend close cancels a pending appservice bind retry and settles readiness', async t => {
+  const attempts = simulateAppserviceBind(t, () => 'EADDRNOTAVAIL');
+  const backend = await startBackend({ database: ':memory:', matrixConfig: { ...configInput('http://127.0.0.1:1'), appserviceBind: bootAddress } });
+  assert.equal(backend.matrixGateway.url, null);
+  await backend.close();
+  await backend.matrixGateway.ready;
+  await delay(1100);
+  assert.equal(attempts(), 1);
+});
+
+for (const code of ['EADDRINUSE', 'EACCES']) test(`Matrix startup fails immediately on ${code}`, async t => {
+  const attempts = simulateAppserviceBind(t, () => code);
+  await assert.rejects(startBackend({ database: ':memory:', matrixConfig: { ...configInput('http://127.0.0.1:1'), appserviceBind: bootAddress } }), { code });
+  assert.equal(attempts(), 1);
+});
 
 async function homeserver(t, config) {
   const calls = [], sent = [], rooms = [], users = new Set(), media = new Map(), uploaded = [], appliedTyping = new Map();
@@ -340,13 +391,13 @@ test('routing state has bounded LRU maps and preserves only routing records afte
   for (let i = 0; i < 20; i++) state.setThreadRoot('lisa', `ses_${i}`, `$root${i}`);
   assert.equal(state.getThreadRoot('lisa', 'ses_0'), '$root0');
   state.setThreadRoot('lisa', 'ses_20', '$root20');
-  for (let i = 0; i < 200; i++) state.setInboxQuestion(`$question${i}`, `question${i}`);
+  for (let i = 0; i < 400; i++) state.setInboxQuestion(`$question${i}`, `question${i}`);
   assert.equal(state.getInboxQuestion('$question0'), 'question0');
-  state.setInboxQuestion('$question200', 'question200');
+  state.setInboxQuestion('$question400', 'question400');
   const restored = new MatrixState(file);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(Object.keys(restored.data.agents.lisa.threadRoots).length, 20);
-  assert.equal(Object.keys(restored.data.inboxQuestions).length, 200);
+  assert.equal(Object.keys(restored.data.inboxQuestions).length, 400);
   assert.equal(restored.getThreadRoot('lisa', 'ses_0'), '$root0');
   assert.equal(restored.getThreadRoot('lisa', 'ses_1'), undefined);
   assert.equal(restored.getInboxQuestion('$question0'), 'question0');
@@ -879,6 +930,8 @@ test('multi-agent rooms join, default to Smithers, fetch rolling context and cap
   await until(() => f.actions.some(action => action.body === 'Default wake'));
   const chats = () => f.actions.filter(action => action.type === 'agent.chat');
   assert.deepEqual(chats().map(action => action.agentId), ['smithers']);
+  assert.equal(chats()[0].ownerOriginated, true);
+  assert.equal(chats()[0].peerHop, undefined);
   assert.deepEqual(chats()[0].context.map(item => item.body), ['oldest', 'newest']);
   assert.equal(f.hs.calls.filter(call => call.route.startsWith('/join/')).length, 2);
   const firstRead = f.hs.calls.find(call => call.route.endsWith('/messages'));
@@ -901,6 +954,8 @@ test('multi-agent rooms join, default to Smithers, fetch rolling context and cap
     f.turn(name, `Your turn @${target}.`, { emptyFinal: hop === 0 });
     await until(() => chats().length === 4 + hop);
     assert.equal(chats().at(-1).agentId, target);
+    assert.equal(chats().at(-1).peerHop, true);
+    assert.notEqual(chats().at(-1).ownerOriginated, true);
     assert.equal(chats().at(-1).threadRootId, root);
   }
   f.turn('lisa', 'Try a fifth hop @smithers');

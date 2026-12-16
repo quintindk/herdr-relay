@@ -2,11 +2,38 @@ import { digest, now, requireValue } from './protocol.mjs';
 import { reconcileObservationConflict } from './native-observation-recovery.mjs';
 import { reconcileInteractiveWork, installInteractionPublicationGuard } from './native-interaction.mjs';
 import { abandonedWork, hasActiveNoticeForBinding, reservesBinding } from './node-journal.mjs';
-import { childTerminal, peerExecutions } from './collaboration.mjs';
+import { childTerminal, childWaitExpired, peerExecutions } from './collaboration.mjs';
 import { withSpan } from './telemetry.mjs';
 import { deferSnapshot, saveIncompleteSnapshot, snapshotBackedOff, snapshotIncomplete } from './native-snapshot-recovery.mjs';
 
 const noPromptIntent = 'No native prompt intent exists for this execution';
+
+export const peerOutcomes = children => children?.length ? `Peer outcomes: ${JSON.stringify(children.map(child => ({
+  id: child.id, revision: child.revision, reviewPolicy: child.reviewPolicy, reviewGrantId: child.reviewGrantId,
+  state: child.state, result: child.result, settlement: child.settlement, cancellationReason: child.cancellationReason,
+})))}\n` : '';
+
+export async function checkWaitingExecution(journal, api, execution, clock = Date.now()) {
+  if (execution.state === 'waiting_time') {
+    if (clock < Date.parse(execution.nextCheckAt)) return;
+    journal.queue({ key: `time-ready:${digest([execution.id, execution.revision])}`, action: 'execution.check_time',
+      payload: { id: execution.id, expectedRevision: execution.revision } });
+  } else {
+    const expired = childWaitExpired(execution, clock);
+    const children = expired ? [] : await Promise.all(execution.childExecutionIds.map(id => api('GET', `/v1/executions/${encodeURIComponent(id)}`)));
+    if (expired || children.every(child => childTerminal(child) && (child.state !== 'completed' || child.result))) {
+      journal.queue({ key: `children-ready:${digest([execution.id, execution.revision])}`, action: 'execution.check_children',
+        payload: { id: execution.id, expectedRevision: execution.revision } });
+    } else {
+      const ready = children.filter(child => child.state === 'in_review' && child.reviewPolicy === 'agent');
+      const fingerprint = ready.length ? digest(ready.map(child => [child.id, child.revision, child.result.digest])) : null;
+      if (!fingerprint || fingerprint === execution.reviewWakeFingerprint) return;
+      journal.queue({ key: `children-review:${digest([execution.id, fingerprint])}`, action: 'execution.review_children',
+        payload: { id: execution.id, expectedRevision: execution.revision } });
+    }
+  }
+  await journal.flush(api);
+}
 
 async function settleUnstartedCancellation(journal, api, work, connected) {
   if (!connected) return;
@@ -66,29 +93,8 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
       work = journal.save({ ...work, execution });
     }
     if (execution.monitor && Date.now() < Date.parse(execution.monitor.startsAt)) return;
-    if (execution.state === 'waiting_time' && connected && work.state === 'settled_waiting' && !execution.cancellationRequested) {
-      if (Date.now() >= Date.parse(execution.nextCheckAt) && !execution.cancellationRequested) {
-        journal.queue({ key: `time-ready:${digest([execution.id, execution.revision])}`, action: 'execution.check_time',
-          payload: { id: execution.id, expectedRevision: execution.revision } });
-        await journal.flush(api);
-      }
-      return;
-    }
-    if (execution.state === 'waiting_children' && connected && work.state === 'settled_waiting' && !execution.cancellationRequested) {
-      const children = await Promise.all(execution.childExecutionIds.map(id => api('GET', `/v1/executions/${encodeURIComponent(id)}`)));
-      if (children.every(child => childTerminal(child) && (child.state !== 'completed' || child.result))) {
-        journal.queue({ key: `children-ready:${digest([execution.id, execution.revision])}`, action: 'execution.check_children',
-          payload: { id: execution.id, expectedRevision: execution.revision } });
-        await journal.flush(api);
-      } else {
-        const ready = children.filter(child => child.state === 'in_review' && child.reviewPolicy === 'agent');
-        const fingerprint = ready.length ? digest(ready.map(child => [child.id, child.revision, child.result.digest])) : null;
-        if (fingerprint && fingerprint !== execution.reviewWakeFingerprint) {
-          journal.queue({ key: `children-review:${digest([execution.id, fingerprint])}`, action: 'execution.review_children',
-            payload: { id: execution.id, expectedRevision: execution.revision } });
-          await journal.flush(api);
-        }
-      }
+    if (['waiting_time', 'waiting_children'].includes(execution.state) && connected && work.state === 'settled_waiting' && !execution.cancellationRequested) {
+      await checkWaitingExecution(journal, api, execution);
       return;
     }
     const recoveringAdmission = work.state === 'admitting' && work.attempt && journal.receipt(`admit:${work.attempt}`);
@@ -215,9 +221,7 @@ async function tickExecution(work, journal, api, resolveBinding, connected) {
           ...(snapshot.model ? { initialModel: snapshot.model } : {}) } : {}),
         prompt: `Relay execution ${execution.id}, run ${execution.runId}.\n${execution.instructions}\n` +
           (work.answer ? `Clarification answer: ${work.answer.body}\n` : '') +
-          (work.children?.length ? `Peer outcomes: ${JSON.stringify(work.children.map(child => ({ id: child.id, revision: child.revision,
-            reviewPolicy: child.reviewPolicy, reviewGrantId: child.reviewGrantId, state: child.state, result: child.result,
-            settlement: child.settlement, cancellationReason: child.cancellationReason })))}\n` : '') +
+          peerOutcomes(work.children) +
           (execution.monitor ? `Standing monitor through ${execution.monitor.endsAt}. Submit one check result; Relay schedules the next interval.\n` : '') +
           (binding.workerInstructions?.(execution) ?? ''), createdAt: now() };
       work = journal.save({ ...work, state: 'intent', invocation });

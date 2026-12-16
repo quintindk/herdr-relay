@@ -18,7 +18,8 @@ import { nodeHeartbeat } from './node-heartbeat.mjs';
 import { provisionNodeWorktree, finaliseNodeWorktree, retireNodeWorktree } from './node-resources.mjs';
 import { nodeTasks } from './node-tasks.mjs';
 import { enrolledDirectory, resolveFolderBinding } from './node-folder.mjs';
-import { configureV2WorkerSession, v2WorkerInstructions, usesV2WorkerTools } from './node-worker-instructions.mjs';
+import { configureV2WorkerSession, nativeModelResolver, v2WorkerInstructions, usesV2WorkerTools } from './node-worker-instructions.mjs';
+import { withHeadlessWorkerTools } from './headless-permissions.mjs';
 import { NativeReceivers, receiverHotLoad, receiverRefresh, receiverWorkerIndex } from './native-receivers.mjs';
 import { tickInteractive } from './node-interactive.mjs';
 import { releaseVersion } from './release-info.mjs';
@@ -29,9 +30,11 @@ import { tickHeadlessContractUpdates } from './node-headless-contract.mjs';
 import { HeadlessAccess } from '../packages/opencode-relay/headless-access.mjs';
 import { NodeRunResultMessages } from './node-run-result-messages.mjs';
 import { NodeStreamClient } from './node-stream-client.mjs';
+import { createLocalOpenCodeBindings } from './node-opencode-discovery.mjs';
+import { opencodeConnectionError } from './opencode-connection-errors.mjs';
 import { openNoFollowDirectory } from './task-attachments-cli.mjs';
 import { safeErrorCode } from './telemetry-policy.mjs';
-import { createOpencodeFetch, extractEnvContext, initTelemetry, logTelemetry, recordOperationMetric, shutdownTelemetry,
+import { extractEnvContext, initTelemetry, logTelemetry, recordOperationMetric, shutdownTelemetry,
   telemetryEnabled, withSpan } from './telemetry.mjs';
 
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
@@ -41,7 +44,10 @@ const workerWorkspace = directory => {
   finally { closeSync(fd); }
 };
 const transientBindingStatus = status => status === 408 || status === 429 || status >= 500;
-const transientBindingError = error => error?.code !== 'maintenance' && (transientBindingStatus(error?.status) || transientBindingStatus(error?.cause?.status) ||
+const staleOpencodeConnection = (error, entry) => entry?.harness === 'opencode-v2' &&
+  !(error instanceof RelayError) && opencodeConnectionError(error);
+const transientBindingError = (error, entry) => error?.code !== 'maintenance' && (
+  staleOpencodeConnection(error, entry) || transientBindingStatus(error?.status) || transientBindingStatus(error?.cause?.status) ||
   error?.name === 'ClientError' && error.reason === 'Transport' || error?.message === 'fetch failed' ||
   ['runtime_launch_uncertain', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN',
     'UND_ERR_CONNECT_TIMEOUT'].includes(error?.code) || error?.name === 'TimeoutError');
@@ -94,8 +100,10 @@ try {
     const nativeEndpoints = new Map();
     const socketPath = join(directory, 'node.sock');
     const receivers = new NativeReceivers(journal);
+    const loadLocalOpenCode = createLocalOpenCodeBindings(receivers, [config.interactive?.serviceRegistration, config.headless?.serviceRegistration]);
     const historicalBindings = new Map();
     const contextFiles = new Map();
+    const recoveringBindings = new Map();
     const updateStreamFeatures = async fresh => {
       if (closed || fresh?.instanceId !== info.instanceId || fresh.protocol !== info.protocol) return;
       if (fresh.features?.matrixGateway === true) {
@@ -148,7 +156,7 @@ try {
     };
     const bindingNativeIdentity = (entry, binding) => digest(entry.harness === 'hermes'
       ? ['hermes', entry.hermes.url, entry.hermes.profile ?? '', entry.conversationId]
-      : ['opencode-v2', binding.runtime?.descriptor.origin ?? entry.url, binding.identity?.sessionId ?? entry.identity.sessionId]);
+      : ['opencode-v2', binding.identity?.sessionId ?? entry.identity.sessionId]);
     const unloadConfiguredBinding = entry => {
       const binding = bindings.get(entry.agentId);
       if (binding?.id !== entry.id) return;
@@ -173,7 +181,27 @@ try {
       unloadConfiguredBinding(entry);
       startupIncomplete = false;
     };
-    const loadBinding = entry => withSpan('node.load_binding', { 'agent.id': entry.agentId }, () => loadBindingEntry(entry));
+    const workerContextPath = entry => join(directory, `worker-${digest(entry.receiverGeneration ? [entry.agentId, entry.id] : entry.agentId)}.json`);
+    const loadBinding = entry => withSpan('node.load_binding', { 'agent.id': entry.agentId }, async () => {
+      try {
+        const binding = await loadBindingEntry(entry);
+        recoveringBindings.delete(entry.id);
+        return binding;
+      } catch (error) {
+        if (entry.identity && staleOpencodeConnection(error, entry)) {
+          const path = workerContextPath(entry);
+          const worker = existsSync(path) ? readPrivateConfig(path) : null;
+          // Retain a previously published context while its exact runtime is
+          // down. This is not a loaded receiver and does not admit work.
+          if (worker?.agentId === entry.agentId && worker.sessionId === entry.identity.sessionId &&
+            (!entry.receiverGeneration || worker.bindingId === entry.id)) {
+            contextFiles.set(entry.id, path);
+            recoveringBindings.set(entry.id, entry);
+          }
+        } else recoveringBindings.delete(entry.id);
+        throw error;
+      }
+    });
     const loadBindingEntry = async entry => {
       if (receivers.isDeleted(entry.agentId)) return;
       if (backendConnected) {
@@ -193,7 +221,7 @@ try {
         return;
       }
       requireValue(entry.receiverGeneration || !bindings.has(entry.agentId), 'duplicate_binding', 'Agent has multiple local bindings');
-      const contextFile = join(directory, `worker-${digest(entry.receiverGeneration ? [entry.agentId, entry.id] : entry.agentId)}.json`);
+      const contextFile = workerContextPath(entry);
       if (entry.worktree) {
         requireValue(entry.harness === 'opencode-v2-owned' && entry.directory === entry.worktree.path,
           'invalid_worktree', 'Owned worktree path must equal the explicit owned runtime directory');
@@ -208,13 +236,10 @@ try {
         const { provisionOwnedV2 } = await import('../packages/opencode-relay/provision.mjs');
         requireValue(entry.directory && entry.executable && entry.config && entry.reserved === true,
           'invalid_binding', 'Owned v2 executable, directory, private policy and reservation required');
-        const canRestart = !bindingUnsettled(entry.id) &&
-          !journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-            .some(row => JSON.parse(row.data).bindingId === entry.id);
         try {
           binding = await provisionOwnedV2({ stateDirectory: directory, bindingId: entry.id, agentId: entry.agentId,
             executable: entry.executable, workspace: entry.directory, config: entry.config, workerContextFile: contextFile,
-            resume: entry.resume === true && canRestart });
+            resume: entry.resume === true });
         } catch (error) {
           if (error.code !== 'runtime_launch_uncertain') throw error;
           journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
@@ -222,60 +247,53 @@ try {
           return;
         }
       } else {
-        const { OpenCode } = await import('@opencode/client');
-        const { NativeOpenCodeV2, observeV2, checkV2Version } = await import('../packages/opencode-relay/native.mjs');
+        const { observeV2 } = await import('../packages/opencode-relay/native.mjs');
         requireValue(entry.identity && entry.url && entry.authFile && entry.reserved === true,
           'invalid_binding', 'Exact OpenCode identity, private auth and explicit conversation reservation required');
-        const origin = new URL(entry.url);
-        requireValue(origin.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(origin.hostname) && !origin.username && !origin.password,
-          'invalid_binding', 'Native service must be local');
-        const auth = readPrivateConfig(entry.authFile);
-        requireValue(typeof auth.password === 'string' && auth.password, 'invalid_native_auth', 'Native password required');
-        const authorization = `Basic ${Buffer.from(`opencode:${auth.password}`).toString('base64')}`;
-        const client = OpenCode.make({ baseUrl: origin.origin, headers: { authorization },
-        fetch: createOpencodeFetch({ timeoutMs: 15000 }) });
-        checkV2Version((await client.server.info()).version);
-        const native = new NativeOpenCodeV2(client, entry.identity);
+        binding = await loadLocalOpenCode(entry);
+        binding.observe = observeV2;
+        const { native } = binding;
         // Historical conversations can be archived. They must not prevent the
         // new receiver starting or erase their pinned recovery obligations.
         if (!entry.receiverGeneration) await native.verify();
         if (entry.headlessSetupId) {
           const verify = native.verify.bind(native);
           native.verify = async options => {
-            const { grant } = await assertHeadlessAccess(api, client, entry.headlessSetupId, entry.identity.directory);
+            const authority = await api('GET', `/v1/headless_setups/${encodeURIComponent(entry.headlessSetupId)}/authority`);
+            const { grant } = await native.withClient(client => assertHeadlessAccess(api, client, entry.headlessSetupId, entry.identity.directory, authority), options);
             const session = await verify(options);
             requireValue(session.model?.providerID === grant.model.providerID && session.model?.id === grant.model.id,
               'headless_model_changed', 'Headless session model changed from the authorised connection');
             return session;
           };
         }
-        binding = { id: entry.id, identity: entry.identity, native, observe: observeV2,
-          streamEndpointKey: digest([origin.origin, authorization]) };
       }
-      if (entry.harness.startsWith('opencode-v2')) await configureV2WorkerSession(binding, entry.sessionPermissions);
+      if (entry.harness.startsWith('opencode-v2')) await configureV2WorkerSession(binding,
+        entry.headlessSetupId && Array.isArray(entry.sessionPermissions) ? withHeadlessWorkerTools(entry.sessionPermissions) : entry.sessionPermissions);
       else requireValue(entry.sessionPermissions === undefined, 'invalid_permissions', 'Session permissions require a V2 binding');
       const nativeIdentity = bindingNativeIdentity(entry, binding);
       requireValue(!nativeEndpoints.has(nativeIdentity) || entry.receiverGeneration && nativeEndpoints.get(nativeIdentity) === entry.agentId,
-        'conversation_alias', 'One exact conversation may receive work for only one agent');
+        'conversation_alias', 'This chat already receives work for another agent');
       const worker = existsSync(contextFile) ? readPrivateConfig(contextFile) :
         { socketPath, agentId: entry.agentId, sessionId: binding.identity?.sessionId ?? entry.identity?.sessionId ?? entry.conversationId,
           ...(entry.directory ? workerWorkspace(entry.directory) : {}),
           ...(entry.mode ? { mode: entry.mode } : {}),
           ...(entry.headlessSetupId ? { headlessSetupId: entry.headlessSetupId } : {}),
           ...(entry.receiverGeneration ? { bindingId: entry.id, bindingRevision: entry.receiverGeneration } : {}), token: randomBytes(32).toString('hex') };
-      requireValue(worker.socketPath === socketPath && worker.agentId === entry.agentId, 'context_conflict', 'Worker context changed');
+      requireValue(worker.socketPath === socketPath && worker.agentId === entry.agentId, 'context_conflict', 'Worker settings changed');
       requireValue(worker.sessionId === (binding.identity?.sessionId ?? entry.identity?.sessionId ?? entry.conversationId),
         'context_conflict', 'Worker context belongs to a different conversation');
       if (!existsSync(contextFile)) writeFileSync(contextFile, JSON.stringify(worker), { flag: 'wx', mode: 0o600 });
       const cli = `herdr-relay native work --context ${quote(contextFile)}`;
-      const configured = { ...binding, nativeEndpoint: nativeIdentity, interactive: entry.mode === 'interactive' && !!entry.receiverGeneration, agentId: entry.agentId, ...(entry.headlessSetupId ? { headlessSetupId: entry.headlessSetupId } : {}), ...(entry.receiverGeneration ? { receiverGeneration: entry.receiverGeneration } : {}),
+      const configured = Object.assign(binding, { nativeEndpoint: nativeIdentity, interactive: entry.mode === 'interactive' && !!entry.receiverGeneration, agentId: entry.agentId,
+        ...(entry.mode ? { mode: entry.mode } : {}), ...(entry.headlessSetupId ? { headlessSetupId: entry.headlessSetupId } : {}), ...(entry.receiverGeneration ? { receiverGeneration: entry.receiverGeneration } : {}),
         ...(entry.directory ? { directory: resolve(entry.directory) } : {}), agentInstructions: () => nodeAgentInstructions({ directTools: directWorkerTools, cli }),
       workerInstructions: execution => directWorkerTools ? v2WorkerInstructions(execution) :
         `Read and check cancellation: ${cli} read --execution ${quote(execution.id)} --run ${quote(execution.runId)}\n` +
         (execution.allowDelegation ? `Explicit bounded delegation is granted. Use ${cli} delegate --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key KEY --file CHILD_JSON with {id,taskId,title,instructions,targetAgentId,reviewPolicy}. Then stage ${cli} wait-children --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key WAIT_KEY --file WAIT_JSON with {childExecutionIds:[...]}, and finish the turn.\n` : '') +
-        (execution.childExecutionIds?.length ? `Inspect supplied child receipts and refresh with ${cli} children --execution ${quote(execution.id)} --run ${quote(execution.runId)}. Only children with explicit agent review grants may be decided using ${cli} review-child --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key KEY --file JSON with {id,expectedRevision,candidate,decision,reason}. Others require the human. Final root review remains human.\n` : '') +
+        (execution.childExecutionIds?.length ? `Refresh child results with ${cli} children --execution ${quote(execution.id)} --run ${quote(execution.runId)}. Review direct children with reviewPolicy: 'agent' using ${cli} review-child --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key KEY --file JSON with {id,expectedRevision,candidate,decision,reason}. Your own review policy is unchanged.\n` : '') +
         `Use the assigned scope. Do not read credentials. When read returns inputRevision, pass --input-revision with that exact value on subsequent worker mutations. A stale revision means new human steering must be read first. To ask asynchronously, create JSON {"prompt":"...","humanRequired":false} and call ${cli} ask --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key QUESTION_KEY --file /absolute/question.json.\n` +
-        `Otherwise write JSON {"candidate":"EXACT_CANDIDATE","summary":"RESULT"} and call ${cli} submit --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key RESULT_KEY --file /absolute/result.json. After ask or submit finish this turn immediately.\n` };
+        `Otherwise write JSON {"candidate":"EXACT_CANDIDATE","summary":"RESULT"} and call ${cli} submit --execution ${quote(execution.id)} --run ${quote(execution.runId)} --key RESULT_KEY --file /absolute/result.json. After ask or submit finish this turn immediately.\n` });
       if (!workers.some(existing => existing.agentId === worker.agentId && existing.sessionId === worker.sessionId && existing.bindingId === worker.bindingId)) workers.push(worker);
       contextFiles.set(entry.id, contextFile);
       if (entry.harness === 'opencode-v2-owned') ownedDefinitions.set(entry.agentId, { entry, contextFile, failures: 0 });
@@ -284,12 +302,8 @@ try {
       if (!entry.receiverGeneration) bindings.set(entry.agentId, configured);
       return configured;
     };
-    // Terminal-unresolved rows must still fence restarts even though tickWork
-    // intentionally excludes terminal executions already marked unresolved.
-    const bindingUnsettled = id => journal.unsettledWorkForBinding(id).some(work =>
-      !['native_finished', 'settled', 'settled_waiting'].includes(work.state)) || journal.terminalUnresolvedWorkForBinding(id);
     const publishWorkerIndex = config.identityVersion === 2 ? receiverWorkerIndex({ path: join(directory, 'worker-index.json'),
-      nodeId: config.nodeId, bindings, historicalBindings, contextFiles }) : () => {};
+      nodeId: config.nodeId, bindings, historicalBindings, contextFiles, recoveringBindings }) : () => {};
     const registerPendingConfiguredBindings = async ({ startup = false } = {}) => {
       if (!backendConnected) return;
       let indexChanged = false;
@@ -332,7 +346,7 @@ try {
       },
       extraBindings: () => [...deferredBindings, ...receivers.list('headless-op').flatMap(op => op.binding ? [op.binding] : [])],
       onExtraBindingError: (error, entry) => {
-        if (deferredBindings.has(entry) && !transientBindingError(error)) blockConfiguredBinding(entry, error);
+        if (deferredBindings.has(entry) && !transientBindingError(error, entry)) blockConfiguredBinding(entry, error);
         else if (entry.headlessSetupId) console.error(JSON.stringify({ code: 'headless_binding_blocked', agentId: entry.agentId }));
         else reportPhaseError('node.load_binding', error);
       },
@@ -350,7 +364,7 @@ try {
           else deferredBindings.add(entry);
         }
       } catch (error) {
-        if (!transientBindingError(error)) throw error;
+        if (!transientBindingError(error, entry)) throw error;
         deferredBindings.add(entry);
         reportPhaseError('node.load_binding', error);
       }
@@ -375,13 +389,8 @@ try {
         const binding = coordinatorClient(worker); return binding.native.client.rpc(HeadlessAccess).inspect({}, { location: { directory: binding.identity.directory } });
       },
       getHeadlessAccess: async (worker, setup) => assertHeadlessAccess(api, coordinatorClient(worker).native.client, setup.id, setup.directory),
-      getNativeModel: async worker => {
-      const binding = historicalBindings.get(worker.bindingId);
-      requireValue(binding?.native.verify, 'native_model_unavailable', 'Requester native model cannot be resolved');
-      const session = await binding.native.verify(), model = session.model;
-      requireValue(model?.providerID && model.id, 'native_model_unavailable', 'Requester has no resolved native model');
-      return { providerID: model.providerID, id: model.id, ...(model.variant && model.variant !== 'default' ? { variant: model.variant } : {}) };
-    } });
+      getNativeModel: nativeModelResolver(bindings, historicalBindings),
+    });
     if (connectedAtStartup) await updateStreamFeatures(info);
     let lastHeartbeat = 0;
     const runResultMessages = new NodeRunResultMessages();
@@ -396,12 +405,8 @@ try {
         if (journal.db.prepare('SELECT value FROM settings WHERE key=?').get(`retired-binding:${binding.id}`)) return null;
         try { binding.runtime.verify(); return binding; }
         catch {
-          // A dead process is not proof that an unsettled native turn completed.
-          // Recovery only resumes an idle owned binding with all old evidence kept.
-          const unsettled = bindingUnsettled(binding.id);
-          const notices = journal.db.prepare("SELECT data FROM notices WHERE state IN ('observing','uncertain','conflict')").all()
-            .some(row => JSON.parse(row.data).bindingId === binding.id);
-          if (unsettled || notices || owned.failures >= 3) return null;
+          // Restart the process to observe the same transcript, not the turn.
+          if (owned.failures >= 3) return null;
           try {
             const { provisionOwnedV2 } = await import('../packages/opencode-relay/provision.mjs');
             const recovered = await provisionOwnedV2({ stateDirectory: directory, bindingId: owned.entry.id, agentId,
@@ -411,13 +416,14 @@ try {
             // Provisioning resumes the same persisted session ID and worker context path.
             // The runtime generation changes, but its worker-index entry does not.
             bindings.set(agentId, next); owned.failures = 0;
+            historicalBindings.set(binding.id, next);
             journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-              .run(`runtime-health:${agentId}`, JSON.stringify({ state: 'ready', generation: recovered.runtime.descriptor.generation, at: new Date().toISOString() }));
+              .run(`runtime-health:${agentId}`, JSON.stringify({ state: 'ready', generation: recovered.runtime.descriptor.generation, invocationReplayed: false, at: new Date().toISOString() }));
             return next;
           } catch (error) {
             owned.failures++;
             journal.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-              .run(`runtime-health:${agentId}`, JSON.stringify({ state: 'blocked', attempts: owned.failures, reason: error.code ?? 'recovery_failed' }));
+              .run(`runtime-health:${agentId}`, JSON.stringify({ state: 'blocked', attempts: owned.failures, reason: error.code ?? 'recovery_failed', invocationReplayed: false }));
             return null;
           }
         }

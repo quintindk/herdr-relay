@@ -646,7 +646,7 @@ test('a new interactive preparation can reuse an aged-out agent name and preserv
     });
   };
   const historical = complete(request('first'));
-  assert.throws(() => request('blocked'), { code: 'preparation_repair_required' });
+  assert.throws(() => request('blocked'), { code: 'provisioning_busy' });
   f.heartbeat(actor.id);
   f.advertise(historical.agentId, { inHerdr: false, lastActivityAt });
   assert.deepEqual(f.command(owner, 'agent.age_out', { nowMs }).deletedIds, [historical.agentId]);
@@ -658,7 +658,7 @@ test('a new interactive preparation can reuse an aged-out agent name and preserv
   assert.deepEqual(f.store.get('provision_request', historical.id), historical);
 });
 
-test('backend periodically ages out agents, honours maintenance and stops the timer on close', async t => {
+test('backend periodically archives stale agents, honours maintenance and stops the timer on close', async t => {
   const root = temp(t), maintenanceFile = join(root, 'maintenance.json');
   writeFileSync(maintenanceFile, '{}');
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: nowMs });
@@ -668,6 +668,7 @@ test('backend periodically ages out agents, honours maintenance and stops the ti
   const api = nativeBackendClient({ url: backend.origin, token: backend.store.bootstrap().token });
   assert.equal((await api('GET', '/v1/info')).features.agentPresenceAging, true);
   f.stale('timer');
+  f.store.changed('agent', f.store.get('agent', 'timer'), { ephemeral: true });
   const transact = f.store.transaction.bind(f.store);
   let failNext = true;
   const transactions = t.mock.method(f.store, 'transaction', (...args) => {
@@ -677,13 +678,15 @@ test('backend periodically ages out agents, honours maintenance and stops the ti
   const stderr = t.mock.method(console, 'error', () => {});
   t.mock.timers.tick(100);
   assert.equal(transactions.mock.callCount(), 0);
-  assert.equal(f.store.get('agent', 'timer').deletedAt, undefined);
+  assert.equal(f.store.get('agent', 'timer').archivedAt, null);
   unlinkSync(maintenanceFile);
   t.mock.timers.tick(50);
-  assert.equal(f.store.get('agent', 'timer').deletedAt, undefined);
+  assert.equal(f.store.get('agent', 'timer').archivedAt, null);
   assert.deepEqual(stderr.mock.calls.map(call => call.arguments), [['{"code":"agent_age_out_failed"}']]);
   t.mock.timers.tick(50);
-  assert.match(f.store.get('agent', 'timer', true, true).deletedAt, /^2026-12-08T09:00:00\./);
+  const archived = f.store.get('agent', 'timer');
+  assert.match(archived.archivedAt, /^2026-12-08T09:00:00\./);
+  assert.equal(archived.deletedAt, undefined);
   const calls = transactions.mock.callCount();
   assert.ok(calls > 0);
   await backend.close();

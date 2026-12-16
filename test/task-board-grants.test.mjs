@@ -71,6 +71,8 @@ test('Grants request detail sanitises source text and stays within a narrow view
   assert.ok(frame(instance).split('\n').length <= 22);
   for (let i = 0; i < 20; i++) await input(instance, '\x1b[6~');
   assert.match(frame(instance), /END_CONTEX[\s│]*T/); assert.match(frame(instance), /Esc close/);
+  await input(instance, '\x1b[H'); assert.doesNotMatch(frame(instance), /END_CONTEX/);
+  await input(instance, '\x1b[F'); assert.match(frame(instance), /END_CONTEX[\s│]*T/);
 });
 
 test('Active searches originating request IDs and v previews the selected grant before revocation', async t => {

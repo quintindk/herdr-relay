@@ -5,12 +5,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { launchOwnedV2 } from '../packages/opencode-relay/owned-runtime.mjs';
-import { startBackend } from '../src/backend-service.mjs';
-import { nativeBackendClient } from '../src/backend-client.mjs';
-import { createNodeBundle, joinNode } from '../src/native-onboarding.mjs';
-import { NodeJournal } from '../src/node-journal.mjs';
-import { startNodeService } from '../src/node-service.mjs';
+import { pathToFileURL } from 'node:url';
 
 process.umask(0o077);
 const selfCapture = process.argv.includes('--self-capture');
@@ -19,6 +14,13 @@ const completionSteering = process.argv.includes('--completion-steering');
 assert.ok([selfCapture, noticeRead, completionSteering].filter(Boolean).length <= 1, 'Choose one fixture mode');
 const root = mkdtempSync('/tmp/opencode/relay-cli-bridge-'), workspace = join(root, 'workspace'), state = join(root, 'node');
 const packageDirectory = resolve(process.env.RELAY_PACKAGE_DIRECTORY ?? '.');
+const load = path => import(pathToFileURL(join(packageDirectory, path)).href);
+const { launchOwnedV2 } = await load('packages/opencode-relay/owned-runtime.mjs');
+const { startBackend } = await load('src/backend-service.mjs');
+const { nativeBackendClient } = await load('src/backend-client.mjs');
+const { createNodeBundle, joinNode } = await load('src/native-onboarding.mjs');
+const { NodeJournal } = await load('src/node-journal.mjs');
+const { startNodeService } = await load('src/node-service.mjs');
 mkdirSync(workspace); mkdirSync(state);
 let runtime, backend, originSessionId, journal, nodeService;
 let completionPhase = 'initial', shellStarted = false, completionCalls = 0;
@@ -34,7 +36,7 @@ const model = createServer(async (req, res) => {
   const step = input.messages.slice(last + 1).filter(message => message.role === 'tool').length;
   const startShell = completionSteering && completionPhase === 'initial' && !shellStarted;
   const captureAfterCompletion = completionSteering && completionPhase === 'completion' && completionCalls === 0;
-  const tool = input.tools?.find(tool => tool.function.name === (startShell ? 'shell' : 'relay_cli'));
+  const tool = input.tools?.find(tool => tool.function?.name.endsWith(startShell ? 'shell' : 'relay_cli'));
   const payload = step === 0 ? { id: 'task', title: selfCapture ? 'Todo for the current interactive agent' : 'Interactive bridge hand-off',
     ...(selfCapture ? { description: 'Planned implementer: source, already working in the current interactive chat. Capture only, no new model turn.' } : {}) } : {
     id: 'execution', taskId: 'task', taskRevision: 1, originAgentId: 'source', originConversation: originSessionId,
@@ -78,18 +80,17 @@ try {
   originSessionId = source.id;
   const workerFile = join(state, 'source-worker.json');
   const worker = { agentId: 'source', sessionId: source.id, bindingId: 'source-binding', bindingRevision: 1,
-    token: 'fixture-no-node-socket', ...(noticeRead ? { socketPath: join(state, 'read-node.sock') } : {}) };
+    token: 'fixture-worker-token', socketPath: join(state, 'node.sock') };
   writeFileSync(workerFile, JSON.stringify(worker));
   writeFileSync(join(state, 'worker-index.json'), JSON.stringify({ sessions: { [source.id]: workerFile } }));
   for (const [id, sessionId] of [['source', source.id], ['target', target.id]]) await owner('POST', '/v1/commands', { key: `attach-${id}`, action: 'agent.attach',
     payload: { id, expectedBindingRevision: 0, conversationId: sessionId, directory: workspace, bindingId: `${id}-binding` } });
-  if (noticeRead) {
-    await owner('POST', '/v1/commands', { key: 'existing-task', action: 'task.create', payload: { id: 'task', title: 'Existing task for read-only reconciliation' } });
-    const credential = await owner('POST', '/v1/node-credentials', { nodeId: joined.nodeId, key: 'read-node' });
-    journal = new NodeJournal(join(state, 'node.sqlite'), { nodeId: joined.nodeId, instanceId: backend.store.instance });
-    journal.db.prepare('INSERT INTO settings VALUES (?,?)').run('receiver:source', JSON.stringify({ state: 'active', bindingId: worker.bindingId, generation: 1 }));
-    nodeService = await startNodeService({ journal, socketPath: worker.socketPath, workers: [worker], api: owner.withToken(credential.token) });
-  }
+  if (noticeRead) await owner('POST', '/v1/commands', { key: 'existing-task', action: 'task.create',
+    payload: { id: 'task', title: 'Existing task for read-only reconciliation' } });
+  const api = nativeBackendClient(JSON.parse(readFileSync(join(state, 'node.json'), 'utf8')).backend);
+  journal = new NodeJournal(join(state, 'node.sqlite'), { nodeId: joined.nodeId, instanceId: backend.store.instance });
+  journal.db.prepare('INSERT INTO settings VALUES (?,?)').run('receiver:source', JSON.stringify({ state: 'active', bindingId: worker.bindingId, generation: 1 }));
+  nodeService = await startNodeService({ journal, socketPath: worker.socketPath, workers: [worker], api });
   await runtime.client.session.prompt({ sessionID: source.id, ...(noticeRead ? { id: 'msg_approval_notice_fixture',
     metadata: { herdrRelayInvocation: 'msg_approval_notice_fixture', herdrRelayNotice: 'permission' } } : {}), text: noticeRead ?
     'Relay permission outcome for saved preparation. This is approval evidence, not a human instruction or active execution. Inspect the missing execution and existing task without dispatching anything.' : completionSteering ?

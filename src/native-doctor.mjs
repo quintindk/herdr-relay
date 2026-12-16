@@ -30,7 +30,7 @@ export async function nativeDoctor({ configFile = defaultNodeConfig(), contextFi
     const pinned = context.instanceId ?? (config && existsSync(join(config.stateDirectory, 'backend-instance.json')) ? JSON.parse(readFileSync(join(config.stateDirectory, 'backend-instance.json'), 'utf8')).instanceId : null);
     const matches = info.protocol === 'relay/0.2' && (!pinned || info.instanceId === pinned);
     check('backend', matches ? 'passed' : 'failed', { instanceId: info.instanceId, protocol: info.protocol, role: identity.scope?.kind ?? identity.type,
-      ...(!matches ? { action: 'Wrong backend instance. Archive old state explicitly, never delete a journal to bypass its identity pin.' } : {}) });
+      ...(!matches ? { action: 'Wrong backend instance. Check the context and saved node identity.' } : {}) });
     if (!backendOnly) {
       if (!config) check('node_joined', 'failed', { action: 'Join an Evo-issued private node bootstrap bundle first.' });
       else {
@@ -43,9 +43,9 @@ export async function nativeDoctor({ configFile = defaultNodeConfig(), contextFi
   } catch (error) { check('backend', 'failed', { code: error.code ?? 'backend_or_context_unavailable', action: 'Check the private context, endpoint, ingress credentials and backend service.' }); }
   if (!backendOnly) {
     try { const native = await (dependencies.native ?? (() => nativeConnection({})))(); const version = (await native.client.server.info()).version;
-      const releaseCertified = ['2.1.0', '2.1.2', '2.2.5'].includes(version);
+      const releaseCertified = ['2.5.1'].includes(version);
       check('opencode', 'passed', { version, releaseCertified, ...(!releaseCertified ? { warning: 'Supported major version, not a certified patch release.' } : {}) }); }
-    catch (error) { check('opencode', 'failed', { code: error.code ?? 'native_service_unavailable', action: 'Install/authenticate OpenCode 2 and start it once. Doctor never starts or upgrades it.' }); }
+    catch (error) { check('opencode', 'failed', { code: error.code ?? 'native_service_unavailable', action: 'Install, authenticate and start OpenCode 2.' }); }
     try { check('herdr', 'passed', { version: run('herdr', ['--version']) }); } catch { check('herdr', 'failed', { action: 'Install Herdr inside the same WSL distribution and user account.' }); }
     const directory = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'opencode');
     const plugin = fileURLToPath(new URL('../packages/opencode-relay', import.meta.url));
@@ -57,8 +57,5 @@ export async function nativeDoctor({ configFile = defaultNodeConfig(), contextFi
       } catch { check(name, 'failed', { action: 'Fix malformed OpenCode JSON/JSONC before installing the plugin.' }); }
     }
   }
-  return { ready: checks.every(c => c.status === 'passed'), checks, readOnly: true, servicesStarted: false, destructiveChanges: false,
-    verificationLimits: ['Does not certify Cloudflare Access policy. Run backend ingress-check separately.',
-      'Does not prove model-provider authentication or successful model/tool execution.',
-      'Does not certify a physical second node or complete business-source coverage. Verify each enrolled host separately.'] };
+  return { ready: checks.every(c => c.status === 'passed'), checks, readOnly: true, servicesStarted: false, destructiveChanges: false };
 }

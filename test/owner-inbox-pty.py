@@ -57,9 +57,10 @@ try:
     until("RELAY / AGENTS")
     send(b"\t")
     until("RELAY / INBOX")
-    text = until("OWNER_BODY_05...")
+    until("OWNER_BODY_05...")
+    text = until("Owner message sender")
+    assert "OWNER_BODY_05..." in text
     assert "OWNER_BODY_06" not in text and "OWNER_BODY_40" not in text
-    assert "Owner message sender" in text
     send(b"\r")
     until("Mark message read")
     send(b"\x1b[F")

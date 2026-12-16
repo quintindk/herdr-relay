@@ -14,9 +14,10 @@ import { nativeBoard } from '../src/native-board.mjs';
 import { bootstrapNode } from '../src/node-bootstrap.mjs';
 import { agentDeletionPreview } from '../src/agent-lifecycle.mjs';
 import { inspectDatabase } from '../src/upgrade-safety.mjs';
-import { requestContractUpdate } from '../src/headless-contract.mjs';
 import { readHeadlessSetupStatus } from '../src/headless-setup-status.mjs';
 import { tickAutomation } from '../src/node-automation.mjs';
+import relayPlugin from '../packages/opencode-relay/server.mjs';
+import { headlessSessionPermissions } from '../src/headless-permissions.mjs';
 
 async function fixture(t, { joined = true } = {}) {
   const root = mkdtempSync('/tmp/opencode/contract-revisions-'), database = join(root, 'backend.sqlite'), store = new BackendStore(database);
@@ -73,7 +74,7 @@ async function fixture(t, { joined = true } = {}) {
   return f;
 }
 
-test('standalone contract requests require the setup node operator, while remote operators can request setup', async t => {
+test('joined operators can request headless setup and contract updates across nodes', async t => {
   const f = await fixture(t);
   const bundle = bootstrapNode(f.store, f.owner, { key: 'remote', id: 'remote', name: 'Remote', mode: 'roots', roots: [join(f.root, 'elsewhere')] });
   const remote = f.store.authenticate(bundle.operatorToken);
@@ -82,13 +83,80 @@ test('standalone contract requests require the setup node operator, while remote
     contract: f.contract, schedule: { ...f.grant.schedule, id: 'remote-schedule' } }, remote);
   const remoteSetup = f.command('remote-setup', 'headless.request', { grantId: remoteGrant.id }, remote);
   assert.equal(remoteSetup.state, 'requested'); assert.equal(remoteSetup.nodeId, f.setup.nodeId);
-  const { setupId, expectedRevision, grantRevision, fromDigest, files, previewHash } = await f.preview();
-  const input = { id: 'operator-contract', setupId, expectedRevision, grantRevision, fromDigest, files, previewHash };
-  const mismatch = { code: 'headless_requester_scope', status: 403 };
-  assert.throws(() => f.command('remote-contract', 'headless.contract_request', input, remote), mismatch);
-  assert.throws(() => requestContractUpdate(f.store, remote, input, { created: () => assert.fail('Remote scope bypassed the contract check') }), mismatch);
-  assert.equal(f.command('local-contract', 'headless.contract_request', input, f.operator).state, 'awaiting_approval');
+  const { setupId, expectedRevision, grantRevision, baseRevision, baseline, fromDigest, files, previewHash } = await f.preview();
+  const input = { id: 'operator-contract', setupId, expectedRevision, grantRevision, baseRevision, baseline, fromDigest, files, previewHash };
+  assert.equal(f.command('remote-contract', 'headless.contract_request', input, remote).state, 'awaiting_approval');
+  assert.equal(f.command('local-contract', 'headless.contract_request', { ...input, id: 'local-contract' }, f.operator).state, 'awaiting_approval');
   assert.equal(f.command('root-contract', 'headless.contract_request', { ...input, id: 'owner-contract' }).state, 'awaiting_approval');
+});
+
+test('a remote enrolled plugin previews and requests a recorded baseline without the destination journal', async t => {
+  const f = await fixture(t);
+  const remoteBundle = bootstrapNode(f.store, f.owner, { key: 'remote', id: 'remote', name: 'Remote', mode: 'roots', roots: ['/source-node'] });
+  const node = f.store.authenticate(remoteBundle.nodeToken);
+  f.command('source', 'agent.enrol', { id: 'source', nodeId: node.id, directory: '/source-node', name: 'Remote coordinator' });
+  f.command('source-attach', 'agent.attach', { id: 'source', expectedBindingRevision: 0, conversationId: 'ses_remote', directory: '/source-node', bindingId: 'remote-binding' });
+  const journal = new NodeJournal(':memory:', { nodeId: node.id, instanceId: f.store.instance });
+  const worker = { agentId: 'source', sessionId: 'ses_remote', bindingId: 'remote-binding', bindingRevision: 1,
+    socketPath: join(f.root, 'remote.sock'), token: 'fixture' };
+  journal.db.prepare('INSERT INTO settings VALUES (?,?)').run('receiver:source', JSON.stringify({ state: 'active', bindingId: worker.bindingId, generation: 1 }));
+  const api = (method, path, body) => method === 'POST' ? f.store.command(node, body) : path.endsWith('/authority') ?
+    headlessAuthority(f.store, node, f.setup.id) : f.api(method, path, body);
+  const service = await startNodeService({ journal, api, socketPath: worker.socketPath, workers: [worker], getBackendFeatures: () => ({ headlessContractRevisions: true }) });
+  t.after(async () => { await service.close(); journal.close(); });
+  const workerContextFile = join(f.root, 'remote-worker.json'); writeFileSync(workerContextFile, JSON.stringify(worker), { mode: 0o600 });
+  const tools = new Map(), close = await relayPlugin.setup({ options: { workerContextFile },
+    tool: { transform: async fn => { fn({ add: tool => tools.set(tool.name, tool) }); return { dispose() {} }; } },
+    rpc: { register: async () => ({ dispose() {} }) } });
+  t.after(close);
+  const invoke = async input => JSON.parse((await tools.get('relay_headless_contract').execute({ setupId: f.setup.id, files: f.candidates, ...input }, { sessionID: worker.sessionId })).content);
+  const preview = await invoke({ operation: 'preview' });
+  assert.equal(preview.baseline, 'recorded'); assert.equal(preview.baseRevision, 0); assert.equal(preview.fromDigest, null);
+  assert.ok(preview.files.every(file => file.before === null));
+  const { receipt } = await invoke({ operation: 'request', previewHash: preview.previewHash });
+  assert.equal(receipt.state, 'awaiting_approval'); assert.equal(receipt.requesterNodeId, 'remote'); assert.equal(receipt.nodeId, f.setup.nodeId);
+  f.approve(receipt); await f.tick();
+  const updated = f.store.get('headless_setup', f.setup.id);
+  assert.equal(updated.appliedContractRevision, 1);
+  assert.equal(readFileSync(join(f.root, f.contract), 'utf8'), f.candidates[0].content);
+
+  const nextFiles = f.candidates.map(file => ({ ...file, content: `${file.content}\nRevised` }));
+  const next = await invoke({ operation: 'preview', files: nextFiles });
+  assert.equal(next.baseRevision, 1); assert.equal(next.fromDigest, updated.contract.digest);
+  const { receipt: late } = await invoke({ operation: 'request', files: nextFiles, previewHash: next.previewHash });
+  writeFileSync(join(f.root, f.contract), 'Destination edit after the remote preview');
+  f.approve(late); await f.tick();
+  assert.equal(f.store.get('headless_setup', f.setup.id).appliedContractRevision, 1);
+  assert.equal(readFileSync(join(f.root, f.contract), 'utf8'), 'Destination edit after the remote preview');
+  assert.equal((await call(f.worker, 'POST', '/agent/headless-status', { id: f.setup.id })).contractActivation.blocker, 'stale_contract_preview');
+});
+
+test('local edits are a valid formal preview baseline before and after the first recorded revision', async t => {
+  const f = await fixture(t);
+  for (const baseRevision of [0, 1]) {
+    const local = `Local edit ${baseRevision}`;
+    writeFileSync(join(f.root, f.contract), local);
+    const { request, preview } = await f.request(`local-${baseRevision}`);
+    assert.equal(preview.baseRevision, baseRevision); assert.equal(preview.baseline, 'live');
+    assert.equal(preview.files.find(file => file.path === f.contract).before, local);
+    f.approve(request); await f.tick();
+    assert.equal(f.store.get('headless_setup', f.setup.id).appliedContractRevision, baseRevision + 1);
+    assert.equal(readFileSync(join(f.root, f.contract), 'utf8'), f.candidates[0].content);
+  }
+});
+
+test('scheduled runs read local skill edits without reauthorisation', async t => {
+  const f = await fixture(t);
+  const access = () => call(f.headless, 'POST', '/agent/headless-access', {});
+  assert.match((await access()).contractInstructions, /Approved instructions/);
+  writeFileSync(join(f.root, f.contract), 'Locally edited instructions');
+  const intendedAt = '2026-10-27T08:00:00.000Z', id = `occurrence_${digest(['sweep', intendedAt])}`;
+  const execution = f.command('admit-local-edit', 'schedule.admit', { id, scheduleId: 'sweep', definitionRevision: 1,
+    intendedAt, targetAgentId: f.setup.agentId, bindingId: f.setup.bindingId, conversationId: f.setup.sessionId, runId: `run_${digest(id)}` }, f.node);
+  assert.equal(execution.state, 'accepted');
+  assert.equal(headlessRunAuthority(f.store, f.node, { executionId: id, runId: execution.runId }).grant.id, f.grant.id);
+  assert.match((await access()).contractInstructions, /Locally edited instructions/);
+  assert.equal(f.store.all('grant_request').length, 0);
 });
 
 test('operator setup and contract requests fail closed without a destination policy', async t => {
@@ -132,6 +200,31 @@ function admitScheduled(f, agent, intendedAt) {
   return f.command(`admit-${id}`, 'schedule.admit', { id, scheduleId: schedule.id, definitionRevision: schedule.revision,
     intendedAt, targetAgentId: agent.id, bindingId: f.setup.bindingId, conversationId: f.setup.sessionId, runId: `run_${digest(id)}` }, f.node);
 }
+
+test('active headless parents use relay_review_child to accept and reject direct candidates', async t => {
+  const f = await fixture(t), agent = f.store.get('agent', f.setup.agentId);
+  const parent = admitScheduled(f, agent, '2026-10-27T08:00:00.000Z');
+  f.journal.save({ id: parent.id, execution: parent, bindingId: parent.bindingId, nativeConversationId: f.headless.sessionId, state: 'observing' });
+  const activePermissions = headlessSessionPermissions(f.grant);
+  assert.ok(activePermissions.some(rule => rule.action === 'relay_review_child' && rule.effect === 'allow'));
+  assert.ok(!headlessSessionPermissions({ noticeOnly: true }).some(rule => rule.action === 'relay_review_child'));
+  const workerContextFile = join(f.root, 'active-worker.json'); writeFileSync(workerContextFile, JSON.stringify(f.headless), { mode: 0o600 });
+  const tools = new Map(), close = await relayPlugin.setup({ options: { workerContextFile },
+    tool: { transform: async fn => { fn({ add: tool => tools.set(tool.name, tool) }); return { dispose() {} }; } },
+    rpc: { register: async () => ({ dispose() {} }) } });
+  t.after(close);
+  for (const [decision, state] of [['accept', 'completed'], ['reject', 'rejected']]) {
+    let child = f.command(`delegate-${decision}`, 'execution.delegate', { id: `child-${decision}`, taskId: `task-${decision}`, parentExecutionId: parent.id,
+      expectedRevision: parent.revision, targetAgentId: f.peer.agentId, title: 'Validate report', instructions: 'Review it', reviewPolicy: 'agent' }, f.node);
+    child = f.command(`start-${decision}`, 'execution.admit', { id: child.id, expectedRevision: child.revision, bindingId: f.peer.bindingId, runId: `run-${decision}` }, f.node);
+    child = f.command(`submit-${decision}`, 'execution.submit', { id: child.id, expectedRevision: child.revision, candidate: `candidate-${decision}`,
+      summary: 'Validation complete', evidence: 'Fixture review' }, f.node);
+    const response = await tools.get('relay_review_child').execute({ payload: { id: child.id, expectedRevision: child.revision, candidate: child.result.candidate,
+      decision, reason: 'Reviewed the candidate' } }, { sessionID: f.headless.sessionId });
+    assert.equal(JSON.parse(response.content).receipt.state, state);
+    assert.equal(f.store.get('execution', child.id).review.reviewerRunId, parent.runId);
+  }
+});
 
 for (const role of ['root owner', 'cross-node operator']) test(`${role} can delete an online worker with stuck scheduled work in one command`, async t => {
   const f = await fixture(t), { request } = await f.request();
@@ -328,7 +421,8 @@ test('stale preview, symlinks, capability fields and changed live content cannot
   writeFileSync(join(f.root, f.contract), 'Unapproved human edit'); await f.tick();
   assert.equal(readFileSync(join(f.root, f.contract), 'utf8'), 'Unapproved human edit');
   assert.equal(f.store.get('headless_setup', f.setup.id).appliedContractRevision, 0);
-  assert.throws(() => inspectContract(f.journal, f.setup, f.grant), { code: 'job_contract_changed' });
+  assert.equal((await call(f.worker, 'POST', '/agent/headless-status', { id: f.setup.id })).contractActivation.blocker, 'stale_contract_preview');
+  assert.match(inspectContract(f.journal, f.setup, f.grant).contractInstructions, /Unapproved human edit/);
   assert.equal(preview.previewHash, request.requestHash);
 });
 

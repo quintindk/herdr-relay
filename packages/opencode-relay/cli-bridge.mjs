@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { requireValue } from '../../src/protocol.mjs';
 import { nativeAdministrationGroups, nativeCliCollections, nativeCliInvocation, executionCliInvocation, readOnlyCliInvocation } from '../../src/native-cli-surface.mjs';
 import { workerConnection, workerContextPath } from './worker-context.mjs';
-import { supportingInput, humanInput, humanSource, agentSelectionInput, modelSelectionInput } from './native-input.mjs';
+import { supportingInput, humanInput, humanSource } from './native-input.mjs';
 import { call } from '../../src/client.mjs';
 import { injectEnv, SPAN_KIND, telemetryEnabled, withSpan } from '../../src/telemetry.mjs';
 import { withPluginOperation } from './operation-telemetry.mjs';
+import { isHeadlessWorker } from '../../src/agent-lifecycle.mjs';
 
 const execute = promisify(execFile);
 const cli = fileURLToPath(new URL('../../src/cli.mjs', import.meta.url));
@@ -23,6 +24,23 @@ const cliActions = new Set([...nativeAdministrationGroups, ...Object.keys(native
   'configure-interactive', 'upgrade', 'shortcut', 'uninstall', 'plan', 'apply', 'rollback', '--help']);
 const cliLabel = (known, value) => value == null ? 'unknown' : known.has(value) ? value : 'other';
 
+const noticeCliGroups = new Set(['task', 'task-attachment', 'comment', 'agent', 'execution', 'work', 'schedule', 'occurrence']);
+const noticeCommandActions = /^(?:task\.(?:create|update|attach|detach)|comment\.create|execution\.(?:request|delegate|cancel)|message\.send|owner_message\.send|reference\.attach)$/;
+function noticeCliInvocation({ args, payload }) {
+  if (args.length === 1 && ['--help', '--version'].includes(args[0])) return true;
+  if (args[0] !== 'native') return false;
+  if (readOnlyCliInvocation(args)) return true;
+  if (noticeCliGroups.has(args[1])) return args[2] !== 'upgrade';
+  // Inspect the exact inline envelope. Never let a notice substitute a file,
+  // duplicate --file option, or second command after this check.
+  if (args[1] !== 'command' || typeof payload?.action !== 'string' || !noticeCommandActions.test(payload.action)) return false;
+  const options = args.slice(2), file = options.indexOf('--file');
+  if (file < 0 || options[file + 1] !== '{payload}') return false;
+  options.splice(file, 2);
+  return options.length === 0 || options.length === 2 && options[0] === '--context' && !options[1].startsWith('-') ||
+    options.length === 1 && options[0].startsWith('--context=');
+}
+
 function redact(value) {
   if (Array.isArray(value)) return value.map(redact);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sensitive.test(key) ? '[redacted]' : redact(item)]));
@@ -34,8 +52,8 @@ export function cliBridgeOutput(text) {
   catch { return text.replace(/(["']?(?:token|password|secret|clientSecret|apiKey|accessToken|refreshToken|operatorToken|nodeToken)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,}]+)/gi, '$1"[redacted]"'); }
 }
 
-// Invoke the installed CLI itself. There is deliberately no second command or
-// mutation implementation, and no per-operation bridge allowlist to drift.
+// Invoke the installed CLI itself. It still validates the command and performs
+// the mutation after the bridge checks the turn's scope.
 export async function runRelayCli(input, dependencies) {
   if (!telemetryEnabled()) return runCli(input, dependencies);
   const args = Array.isArray(input?.args) ? input.args : [];
@@ -55,8 +73,8 @@ async function runCli({ args, directory, sessionId, operatorContextFile, workerC
       `${arg} is only available as the value of ${placeholderOptions[arg]}`);
   });
   requireValue(!executionSource || executionCliInvocation(args), 'execution_cli_scope',
-    'Assigned work has execution scope, not human operator authority. Use ordinary reads or comment/edit on the assigned task; lifecycle, new task creation and dispatch need separate authority', 403);
-  requireValue(!agentReadSource || readOnlyCliInvocation(args), 'agent_cli_read_only', 'Enrolled read-only scope cannot create tasks, dispatch work or administer services', 403);
+    'Assigned CLI work supports reads and updates to its task', 403);
+  requireValue(!agentReadSource || readOnlyCliInvocation(args), 'agent_cli_read_only', 'This turn has read-only CLI access', 403);
   const scoped = Boolean(executionSource || agentReadSource);
   let scratch;
   const substitutions = { '{operator}': scoped ? undefined : operatorContextFile, '{worker}': workerContextFile,
@@ -72,7 +90,7 @@ async function runCli({ args, directory, sessionId, operatorContextFile, workerC
     argv = args.map(arg => {
       if (!Object.hasOwn(substitutions, arg)) return arg;
       requireValue(substitutions[arg], 'cli_context_unavailable', agentReadSource && arg === '{operator}'
-        ? 'This turn uses enrolled read-only scope, not operator authority. Omit --context or use {worker} for this read'
+        ? 'Omit --context or use {worker} for this read'
         : `Configured ${arg} is unavailable`);
       return substitutions[arg];
     });
@@ -118,55 +136,64 @@ async function runCli({ args, directory, sessionId, operatorContextFile, workerC
   }
 }
 
-export async function interactiveCliSource(ctx, context, connection = workerConnection, request = call, { readOnly = false } = {}) {
-  return withSpan('relay.cli_source', {}, () => resolveInteractiveCliSource(ctx, context, connection, request, readOnly));
+export async function interactiveCliSource(ctx, context, connection = workerConnection, request = call, { readOnly = false, requireHuman = false } = {}) {
+  return withSpan('relay.cli_source', {}, () => resolveInteractiveCliSource(ctx, context, connection, request, readOnly, requireHuman));
 }
 
-async function resolveInteractiveCliSource(ctx, context, connection, request, readOnly) {
+function assertCurrentHumanTurn(messages, triggerIndex, callIndex) {
+  const trigger = messages[triggerIndex];
+  // Instruction loads are passive. Wakeups and completed turns cannot reuse a
+  // human source. Completion of a tool-call step alone does not end the turn.
+  requireValue(humanInput(trigger) && !Object.hasOwn(trigger.metadata ?? {}, 'herdrRelayNotice') &&
+    callIndex > triggerIndex && !messages.slice(triggerIndex + 1, callIndex).some(message =>
+      message.type === 'user' || message.type === 'idle' || message.type === 'synthetic' && !message.metadata?.instruction ||
+      message.type === 'assistant' && (message.finish === 'stop' || message.finish !== 'tool-calls' &&
+        (message.finish != null || message.time?.completed != null) && !message.content?.some(part => part.type === 'tool'))),
+    'human_source_required', 'Use a current human request for grant administration and other operator commands', 403);
+}
+
+async function resolveInteractiveCliSource(ctx, context, connection, request, readOnly, requireHuman) {
   const worker = connection(ctx.options, context.sessionID);
-  requireValue(!worker.headlessSetupId, 'interactive_cli_required', 'Headless jobs retain their own granted tools');
+  const headless = isHeadlessWorker(worker);
   const session = await ctx.session.get({ sessionID: context.sessionID });
-  requireValue(!session.metadata?.relayHeadlessSetup && session.location?.directory === ctx.location.directory,
-    'interactive_cli_required', 'CLI bridge belongs to this interactive location');
+  requireValue((!session.metadata?.relayHeadlessSetup || headless && session.metadata.relayHeadlessSetup === worker.headlessSetupId) &&
+    session.location?.directory === ctx.location.directory && worker.sessionId === context.sessionID,
+    'cli_context_mismatch', 'CLI bridge belongs to this worker chat and location');
+  const readSource = () => ({ id: context.messageID, authority: 'agent_read', agentId: worker.agentId, sessionId: context.sessionID });
+  if (headless && readOnly && !requireHuman) return readSource();
   const messages = await ctx.session.context({ sessionID: context.sessionID });
   const callIndex = messages.findIndex(message => message.id === context.messageID);
-  requireValue(callIndex >= 0, 'human_source_required', 'Native tool message must belong to this chat');
-  let sourceIndex = -1, ownershipStart = -1;
-  for (let index = 0; index < messages.length; index++) {
-    const message = messages[index];
-    if (!['user', 'synthetic', 'shell', 'location-switched', 'agent-switched', 'model-switched'].includes(message.type)) continue;
-    if (supportingInput(message, messages.slice(ownershipStart + 1, index))) continue;
-    if (agentSelectionInput(message)) continue;
-    // Human follow-ups supersede authority, not the ownership of already started
-    // background tools. Native model control preserves correlation but is never
-    // itself a human source. Other boundaries start a separate ownership segment.
-    if (ownershipStart < 0 || !humanInput(message) && !modelSelectionInput(message)) ownershipStart = index;
-    sourceIndex = index;
-  }
-  const trigger = messages[sourceIndex];
+  const triggerIndex = messages.findLastIndex(message =>
+    ['user', 'shell', 'location-switched'].includes(message.type) && !supportingInput(message));
+  const trigger = messages[triggerIndex];
+  if (requireHuman) assertCurrentHumanTurn(messages, triggerIndex, callIndex);
   const standingRead = readOnly && worker.bindingId && Number.isSafeInteger(worker.bindingRevision) && worker.bindingRevision > 0;
-  const readSource = () => ({ id: context.messageID, authority: 'agent_read', agentId: worker.agentId, sessionId: context.sessionID });
   let source;
-  if (trigger?.type === 'user' && trigger.metadata?.herdrRelayInvocation === trigger.id) {
+  if (trigger?.type === 'user' && (trigger.metadata?.herdrRelayInvocation || trigger.metadata?.herdrRelayNotice)) {
     const runResult = trigger.metadata?.herdrRelayRunResult;
     if (['permission', 'question', 'message'].includes(trigger.metadata?.herdrRelayNotice)) {
-      requireValue(standingRead, 'execution_source_required', 'This Relay notice cannot execute mutations or acquire operator authority', 403);
+      requireValue(standingRead, 'execution_source_required', 'Relay notices have read-only CLI access', 403);
       source = readSource();
-    } else if (typeof runResult === 'string' && runResult.length > 0 && runResult.length <= 256 && runResult.trim() === runResult && !/[\x00-\x1f\s]/.test(runResult)) {
+    } else if (!headless && typeof runResult === 'string' && runResult.length > 0 && runResult.length <= 256 && runResult.trim() === runResult && !/[\x00-\x1f\s]/.test(runResult)) {
       source = { id: trigger.id, text: trigger.text, createdAt: trigger.time?.created, runResultNotice: runResult };
     } else {
       const current = await request(worker, 'POST', '/work/current', { sessionId: context.sessionID });
-      requireValue(current && !current.blocked && current.execution?.state === 'accepted' && !current.execution.cancellationRequested && current.sourceMessageId === trigger.id,
-        'execution_source_required', 'This Relay input has no matching active execution. Peer notices cannot acquire operator authority', 403);
+      requireValue(current && !current.blocked && current.execution?.state === 'accepted' && !current.execution.cancellationRequested &&
+        (!headless || current.execution.taskId) && current.sourceMessageId === trigger.id,
+        'execution_source_required', 'No matching active execution', 403);
       source = { id: trigger.id, text: trigger.text, createdAt: trigger.time?.created, authority: 'execution', executionId: current.execution.id, runId: current.execution.runId,
         ...(current.inputRevision ? { inputRevision: current.inputRevision } : {}) };
     }
   } else {
-    try { source = humanSource(trigger); }
-    catch (error) { if (!standingRead) throw error; source = readSource(); }
+    requireValue(!headless, 'execution_source_required', 'Headless CLI writes require an active assigned task', 403);
+    if (humanInput(trigger)) source = humanSource(trigger);
+    else if (standingRead) source = readSource();
+    else throw new Error('Current human input required');
   }
-  requireValue(messages.findIndex(message => message.id === source.id) <= callIndex,
-    'human_source_changed', 'A newer input arrived after this tool invocation');
+  // The host can run tools before the assistant message is visible in context.
+  requireValue(callIndex < 0 || triggerIndex <= callIndex,
+    'human_source_changed', 'A newer input arrived');
+  requireValue(!headless || source.authority === 'execution', 'execution_source_required', 'Headless CLI writes require an active assigned task', 403);
   return source;
 }
 
@@ -176,16 +203,21 @@ export function registerCliBridge(editor, ctx, dependencies = {}) {
     input: { type: 'object', properties: {}, additionalProperties: false },
     async execute() {
       const sections = await Promise.all([['native', '--help'], ['upgrade', '--help'], ['headless', '--help']].map(args => run({ args, directory: ctx.location.directory })));
-      return { content: JSON.stringify({ sections, transport: 'installed_cli_argv', terminalCommands: 'TTY-only commands retain their CLI terminal requirement. Use documented JSON/dry-run modes for tool calls.' }) };
+      return { content: JSON.stringify({ sections, transport: 'installed_cli_argv', terminalCommands: 'Use JSON or dry-run modes where available.' }) };
     } });
   editor.add({ name: 'relay_cli', description: 'Run the native Relay CLI with an argv array. Task verbs start with native. Placeholders {operator}, {worker}, {node-config}, {payload}, and {session} resolve automatically.', options: { codemode: false },
     input: { type: 'object', properties: { args: { type: 'array', minItems: 1, items: { type: 'string' } }, payload: { type: 'object', additionalProperties: true }, timeout: { type: 'integer', minimum: 0 } }, required: ['args'], additionalProperties: false },
     async execute(input, context) {
       const readOnly = readOnlyCliInvocation(input.args);
-      const source = await interactiveCliSource(ctx, context, dependencies.connection, dependencies.request, { readOnly });
+      const connection = dependencies.connection ?? workerConnection;
+      if (isHeadlessWorker(connection(ctx.options, context.sessionID))) requireValue(readOnly ||
+        input.args[0] === 'native' && input.args[1] === 'task' && ['edit', 'comment', 'attach', 'download'].includes(input.args[2]),
+      'execution_cli_scope', 'Headless CLI supports reads and assigned-task edits, comments and attachments', 403);
+      const sourceOptions = { readOnly, requireHuman: !noticeCliInvocation(input) };
+      const source = await interactiveCliSource(ctx, context, dependencies.connection, dependencies.request, sourceOptions);
       await ctx.permission.assert({ sessionID: context.sessionID, agent: context.agent, action: 'relay_cli', resources: [input.args.join(' ')],
         source: { type: 'tool', messageID: context.messageID, id: context.id } });
-      const current = await interactiveCliSource(ctx, context, dependencies.connection, dependencies.request, { readOnly });
+      const current = await interactiveCliSource(ctx, context, dependencies.connection, dependencies.request, sourceOptions);
       requireValue(JSON.stringify(current) === JSON.stringify(source), 'human_source_changed', 'Human input changed during permission evaluation');
       const directory = ctx.options.workerDirectory ? resolve(ctx.options.workerDirectory) : ctx.options.workerContextFile ? dirname(resolve(ctx.options.workerContextFile)) : undefined;
       requireValue(directory, 'cli_context_unavailable', 'Joined node directory is required');

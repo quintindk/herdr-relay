@@ -8,6 +8,11 @@ import { refusedDispatchErrors } from './interactive-dispatch-reconciliation.mjs
 import { publicationOutcome, definitivePublicationRefusal } from './publication-outcomes.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
 
+const readinessRefusals = new Map([
+  ['execution.check_children', { status: 409, code: 'children_pending' }],
+  ['execution.check_time', { status: 400, code: 'continuation_not_due' }],
+]);
+
 export const abandonedWork = work => work?.state === 'administratively_abandoned';
 export const hasBackendExecution = execution => Boolean(execution.headlessScheduled || Number.isSafeInteger(execution.revision));
 // Older offline schedules retained a synthetic `accepted` projection on
@@ -371,7 +376,7 @@ export class NodeJournal {
   assertReceiver(binding) {
     requireValue(!this.db.prepare('SELECT 1 FROM settings WHERE key=?').get(`agent-deleted:${binding.agentId}`),
       'agent_deleted', 'Deleted agents cannot receive new work', 410);
-    if (!binding.receiverGeneration) return;
+    if (!binding.receiverGeneration || binding.headlessSetupId || binding.mode === 'headless') return;
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(`receiver:${binding.agentId}`);
     const receiver = row && JSON.parse(row.value);
     requireValue(receiver?.state === 'active' && receiver.bindingId === binding.id && receiver.generation === binding.receiverGeneration,
@@ -463,15 +468,25 @@ export class NodeJournal {
   queue(command, { inputRevision } = {}) {
     return this.transaction(() => {
       const previous = this.db.prepare('SELECT hash,data FROM outbox WHERE key=?').get(command.key);
+      let deferred;
       if (previous) {
         requireValue(previous.hash === digest(command), 'operation_conflict', 'Queued command payload changed');
-        return JSON.parse(previous.data);
+        const item = JSON.parse(previous.data);
+        if (!(item.state === 'superseded' && item.outcome === 'not_ready' && readinessRefusals.has(command.action) &&
+          readinessRefusals.get(command.action).code === item.error)) return item;
+        deferred = item;
       }
       const ownerId = commandWorkId(command);
       const owner = typeof ownerId === 'string' ? this.work(ownerId) : null;
       requireValue(!abandonedWork(owner), 'work_abandoned', 'Administrative abandonment forbids new dispatch/publication for the original invocation');
       const count = this.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state IN ('pending','conflict')").get().n;
       requireValue(count < this.maxPending, 'outbox_full', 'Publication outbox is full. Resolve pending/conflicting operations before admitting more work', 503);
+      if (deferred) {
+        const item = { ...deferred, state: 'pending', error: undefined, outcome: undefined, applied: undefined,
+          effectsUncertain: undefined, attemptedAt: undefined };
+        this.db.prepare('UPDATE outbox SET state=?,data=? WHERE key=?').run(item.state, JSON.stringify(item), command.key);
+        return item;
+      }
       const item = { command, state: 'pending', createdAt: now(), ...(inputRevision ? { inputRevision } : {}) };
       this.db.prepare('INSERT INTO outbox VALUES (?,?,?,?)').run(command.key, digest(command), item.state, JSON.stringify(item));
       return item;
@@ -532,6 +547,13 @@ export class NodeJournal {
           const recorded = { ...item, state: 'recorded', receipt, ...(item.command.action === 'interactive.dispatch' ? { outcome: 'applied', applied: true, error: undefined } : {}) };
           this.recordPublication(recorded);
         } catch (error) {
+          const defer = readinessRefusals.get(item.command.action);
+          if (requestStarted && !backendReplied && defer && defer.status === error.status && defer.code === error.code) {
+            // The backend made no change. Let the next execution tick decide
+            // whether to retry this same key, without blocking the outbox or upgrades.
+            this.recordPublication({ ...item, state: 'superseded', outcome: 'not_ready', error: error.code, applied: false, effectsUncertain: false });
+            continue;
+          }
           if (['execution.monitor_result', 'execution.submit'].includes(item.command.action) && error.code === 'monitor_expired') {
             const skipped = { ...item, state: 'superseded', error: error.code };
             this.recordPublication(skipped);

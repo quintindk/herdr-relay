@@ -351,6 +351,27 @@ test('tasks resolve by reference or ID and support filtering, comments, blockers
   assert.equal(ok(await f.get('/api/tasks?includeDone=true')).items.length, 2);
 });
 
+test('comments with identical timestamps retain insertion order across pages and in task detail', async t => {
+  const f = await fixture(t);
+  const { task } = ok(await f.post('/api/tasks', { title: 'Order of comments' }));
+  const ids = [];
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-15T00:00:00Z') });
+  try {
+    for (let pair = 0; pair < 20; pair++) {
+      for (const id of [`z-${pair}`, `a-${pair}`]) {
+        const comment = f.command('comment.create', { id, taskId: task.id, body: id });
+        assert.equal(comment.createdAt, '2026-12-15T00:00:00.000Z');
+        ids.push(comment.id);
+      }
+    }
+  } finally { t.mock.timers.reset(); }
+  const first = f.store.query('comment', { taskId: task.id, limit: 19 });
+  const second = f.store.query('comment', { taskId: task.id, limit: 19, cursor: first.nextCursor });
+  const third = f.store.query('comment', { taskId: task.id, limit: 19, cursor: second.nextCursor });
+  assert.deepEqual([...first.items, ...second.items, ...third.items].map(comment => comment.id), ids);
+  assert.deepEqual(ok(await f.get(`/api/tasks/${task.reference}`)).comments.map(comment => comment.id), ids);
+});
+
 test('attachments are exact downloads, safely previewed, still available in maintenance, and inaccessible after detachment', async t => {
   const f = await fixture(t);
   const { task } = ok(await f.post('/api/tasks', { title: 'Evidence' }));

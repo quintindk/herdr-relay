@@ -55,7 +55,7 @@ export async function deliverAgentMessage(journal, api, resolveBinding, initial,
   const binding = await resolveBinding(notice.agentId, notice.bindingId ? notice : undefined);
   if (!binding) { save({ recovery: { state: 'waiting', reason: 'recipient_unavailable' } }); return; }
   const conversation = binding.identity?.sessionId ?? binding.conversationId ?? null;
-  if (notice.nativeConversationId && notice.nativeConversationId !== conversation) {
+  if (notice.bindingId && notice.bindingId !== binding.id || notice.nativeConversationId && notice.nativeConversationId !== conversation) {
     if (!message.delivery || await progress('blocked', 'Exact receiving conversation was replaced after message admission',
       { terminalState: 'conflict', error: 'native_conversation_replaced' })) {
       save({ state: 'conflict', error: 'native_conversation_replaced', pendingProgress: null });
@@ -67,7 +67,8 @@ export async function deliverAgentMessage(journal, api, resolveBinding, initial,
     if (hasActiveNoticeForBinding(journal, binding.id, notice.id)) return;
     const snapshot = await binding.native.snapshot();
     if (!snapshot.idle || snapshot.inbox?.length) { save({ recovery: { state: 'waiting', reason: 'recipient_busy' } }); return; }
-    requireValue(conversation && binding.receiverGeneration, 'standing_enrolment_required', 'Message delivery requires an exact enrolled chat');
+    requireValue(conversation && binding.id && (binding.receiverGeneration || binding.headlessSetupId || binding.mode === 'headless'),
+      'standing_enrolment_required', 'Message delivery requires an exact bound chat');
     const ownerMessage = message.sender?.type === 'owner';
     const header = ownerMessage ? `Relay owner ${message.kind} ${message.id} from ${message.sender.name || 'Owner'}`
       : `Relay peer ${message.kind} ${message.id} from ${message.sender.name} (${message.sender.agentId})`;
@@ -76,13 +77,13 @@ export async function deliverAgentMessage(journal, api, resolveBinding, initial,
       ...(binding.prepareInvocation?.(snapshot) ?? {}), createdAt: new Date(clock()).toISOString(), noticeKind: 'message',
       prompt: `${header}:\n` +
         `${message.subject ? `Subject: ${message.subject}\n` : ''}${message.body}\n` +
-        (message.replyPolicy === 'once' && !message.replyToMessageId && !message.replyMessageId
-          ? ownerMessage ? 'Reply if needed with relay_owner_message.\n' : `Reply once if needed with replyToMessageId=${JSON.stringify(message.id)}.\n`
+        ((message.replyPolicy === 'open' || message.replyPolicy === 'once' && !message.replyMessageId)
+          ? ownerMessage ? 'Reply if needed with relay_owner_message.\n' : `Reply ${message.replyPolicy === 'once' ? 'once ' : ''}if needed with replyToMessageId=${JSON.stringify(message.id)}.\n`
           : '') +
         (binding.agentInstructions?.() ?? '') };
     const command = { key: `message-admit:${digest([message.id, binding.id])}`, action: 'message.admit', payload: {
       id: message.id, expectedRevision: message.revision, bindingId: binding.id, conversationId: conversation,
-      bindingRevision: binding.receiverGeneration, nativeMessageId: invocation.messageId,
+      bindingRevision: binding.receiverGeneration ?? 1, nativeMessageId: invocation.messageId,
     } };
     journal.transaction(() => {
       journal.assertReceiver(binding);
@@ -128,7 +129,7 @@ export async function deliverAgentMessage(journal, api, resolveBinding, initial,
   const observation = binding.observe(snapshot, notice.invocation);
   save({ observation });
   if (observation.state === 'finished') {
-    if (await progress('delivered', `Correlated native turn finished: ${observation.outcome}. Delivery is not approval or proof of action.`)) {
+    if (await progress('delivered', `Correlated native turn finished: ${observation.outcome}.`)) {
       save({ state: 'settled', error: null, pendingProgress: null });
     }
   } else if (observation.state === 'conflict') {

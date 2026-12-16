@@ -108,12 +108,6 @@ test('standalone operator lists, requests, retries and inspects setups, then pre
   assert.deepEqual(await f.cli(requestArgs), request);
   assert.equal(readFileSync(contract, 'utf8'), 'Approved workload');
 
-  const foreignConfig = join(f.root, 'foreign.json');
-  writeFileSync(foreignConfig, JSON.stringify({ nodeId: 'other', stateDirectory: f.state }), { mode: 0o600 });
-  for (const operation of ['contract-preview', 'contract-request']) {
-    await assert.rejects(f.cli([operation, '--file', candidateFile, '--context', operatorFile], undefined, foreignConfig),
-      error => error.stderr.includes('headless_requester_scope'));
-  }
   const outsideGrant = await command(f.owner, 'outside-grant', 'headless.grant', { ...f.payload, id: 'outside', name: 'Outside', directory: dirname(f.root),
     schedule: { ...f.payload.schedule, id: 'outside-schedule' } });
   await assert.rejects(f.cli(['setup', '--grant-id', outsideGrant.id, '--key', 'outside']), error => error.stderr.includes('operator_scope_mismatch'));
@@ -132,10 +126,17 @@ test('standalone operator lists, requests, retries and inspects setups, then pre
   const remoteBundle = join(f.root, 'remote-bundle.json'), remoteState = join(f.root, 'remote');
   mkdirSync(remoteState);
   await createNodeBundle({ api: f.owner, output: remoteBundle, key: 'remote', name: 'Remote', url: f.backend.origin, mode: 'roots', roots: [f.root] });
-  await joinNode({ bundleFile: remoteBundle, configFile: join(remoteState, 'node.json') });
+  const remoteConfig = join(remoteState, 'node.json');
+  const remote = await joinNode({ bundleFile: remoteBundle, configFile: remoteConfig });
   writeFileSync(candidateFile, JSON.stringify(input));
-  await assert.rejects(f.cli(['contract-preview', '--file', candidateFile, '--context', join(remoteState, 'operator.json')]),
-    error => error.stderr.includes('headless_requester_scope'));
+  const remotePreview = await f.cli(['contract-preview', '--file', candidateFile], undefined, remoteConfig);
+  assert.equal(remotePreview.baseline, 'recorded'); assert.equal(remotePreview.baseRevision, 0);
+  assert.equal(remotePreview.files[0].before, null); assert.notEqual(remotePreview.previewHash, preview.previewHash);
+  writeFileSync(candidateFile, JSON.stringify({ ...input, key: 'remote-update', previewHash: remotePreview.previewHash }));
+  const remoteRequest = await f.cli(['contract-request', '--file', candidateFile], undefined, remoteConfig);
+  assert.equal(remoteRequest.state, 'awaiting_approval'); assert.equal(remoteRequest.nodeId, grant.nodeId);
+  assert.equal(remoteRequest.decision, undefined);
+  assert.equal(remoteRequest.operation.baseline, 'recorded'); assert.notEqual(remote.nodeId, grant.nodeId);
 });
 
 test('standalone contract preview rejects a node daemon credential before opening its journal', async t => {

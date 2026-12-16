@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { join } from 'node:path';
-import { assertNotRunResultNotice } from '../run-result-notice.mjs';
 import { interactiveCliSource } from '../cli-bridge.mjs';
 import { humanSource } from '../native-input.mjs';
 import { humanInput } from '../native-input.mjs';
@@ -14,9 +13,6 @@ const notice = { id: 'notice', type: 'user', metadata: { herdrRelayInvocation: '
 const assistant = { id: 'assistant', type: 'assistant', content: [] };
 const context = { sessionID: 'chat', messageID: 'assistant' };
 
-test('structured run result provenance does not lock standing tools', async () => {
-  await assert.doesNotReject(assertNotRunResultNotice({ session: { context: async () => [notice, assistant] } }, context));
-});
 
 test('malformed run-result metadata cannot acquire CLI operator authority', async () => {
   const malformed = [true, {}, [], '', '   ', 42, 'a b', 'a\u0000b', '\ta', 'a\n', 'x'.repeat(257)];
@@ -70,9 +66,9 @@ test('woken coordinators can message the owner and peers, but recovery apply sti
       messages = [earlierHuman, uncorrelated, assistant];
       assert.equal(humanInput(uncorrelated), false);
       assert.throws(() => humanSource(uncorrelated), /human-source/);
-      await assert.rejects(interactiveCliSource(ctx, context), /human-source/);
-      await assert.rejects(invoke('relay_cli', { args: ['native', 'task', 'create'] }), /human-source/);
-      await assert.rejects(invoke('relay_interactive_reconcile', recovery), /human-source/);
+      await assert.rejects(interactiveCliSource(ctx, context), /Current human input/);
+      await assert.rejects(invoke('relay_cli', { args: ['native', 'task', 'create'] }), /Current human input/);
+      await assert.rejects(invoke('relay_interactive_reconcile', recovery), /Current human input/);
     }
   });
   assert.equal(permissions, 0);

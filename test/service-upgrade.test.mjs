@@ -12,21 +12,22 @@ import { readOpenCodeConfig } from '../src/opencode-config-file.mjs';
 import { serviceIdentity, identityFingerprint } from '../src/upgrade-safety.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { maintenanceCli } from '../src/upgrade-cli.mjs';
+import { writePrivateJson } from '../src/private-files.mjs';
 
-function fixture(t) {
+function fixture(t, { from = '0.2.1-rc4', to = '0.2.1', contract = compatibility, previousContract = contract } = {}) {
   const root = mkdtempSync('/tmp/opencode/upgrade-');
   const backend = join(root, 'backend'), node = join(root, 'node'), config = join(root, 'config'), bin = join(root, 'bin'), units = join(root, 'units');
   mkdirSync(backend, { recursive: true, mode: 0o700 });
   for (const directory of [node, config, bin, units]) mkdirSync(directory);
-  const makePackage = (version, contract = compatibility) => {
+  const makePackage = (version, relayCompatibility) => {
     const directory = join(root, `release ${version}`); mkdirSync(join(directory, 'src'), { recursive: true });
     mkdirSync(join(directory, 'packages/opencode-relay'), { recursive: true });
-    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'herdr-relay', version, ...(contract ? { relayCompatibility: contract } : {}) }));
+    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'herdr-relay', version, ...(relayCompatibility ? { relayCompatibility } : {}) }));
     for (const file of ['cli.mjs', 'backend-cli.mjs', 'node-cli.mjs']) writeFileSync(join(directory, 'src', file), '#!/usr/bin/env node\n');
     writeFileSync(join(directory, 'packages/opencode-relay/package.json'), JSON.stringify({ name: '@herdr/relay-opencode', version }));
     return directory;
   };
-  const previous = makePackage('0.2.1-rc4'), candidate = makePackage('0.2.1');
+  const previous = makePackage(from, previousContract), candidate = makePackage(to, contract);
   symlinkSync(join(previous, 'src/cli.mjs'), join(bin, 'herdr-relay'));
   const store = new BackendStore(join(backend, 'backend.sqlite'));
   const ownerToken = store.bootstrap().token, owner = store.authenticate(ownerToken);
@@ -56,7 +57,7 @@ function fixture(t) {
     start: async name => { calls.push(['start', name]); states.get(name).active = true; states.get(name).pid++; },
     reload: async () => { calls.push(['reload']); },
   };
-  f.dependencies = { manager: f.manager, stageRelease: async () => ({ directory: candidate, version: '0.2.1', auditVerified: true }), healthAttempts: 1, healthDelay: 0,
+  f.dependencies = { manager: f.manager, stageRelease: async () => ({ directory: candidate, version: to, auditVerified: true }), healthAttempts: 1, healthDelay: 0,
     installSkills: () => ({ state: 'skills_current' }), installHerdrPanel: async () => ({ state: 'herdr_skipped', complete: true }),
     health: async (service, unit, manager, paused, required) => {
       assert.equal((await manager.inspect(service.name)).active, service.active);
@@ -64,7 +65,7 @@ function fixture(t) {
       if (f.failHealth && candidateRequired) throw Error('candidate failed');
       if (f.onHealth) f.onHealth(service, unit, paused, candidateRequired);
     } };
-  f.input = { services: ['backend', 'node'], version: '0.2.1', key: 'test-upgrade', nodeConfig,
+  f.input = { services: ['backend', 'node'], version: to, key: 'test-upgrade', nodeConfig,
     directory: join(root, 'upgrades'), configDirectory: config, binDirectory: bin };
   f.apply = extra => serviceUpgrade({ ...f.input, apply: true, ...extra }, f.dependencies);
   f.operation = id => join(root, 'upgrades/operations', id);
@@ -107,6 +108,65 @@ test('rollback to a pre-admission release refuses new reservations before stoppi
   assert.equal(f.calls.length, calls); assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.candidate, 'src/cli.mjs'));
   f.store.save('provision_request', { ...request, revision: 2, admission: { protocol: 1, state: 'released' } });
   assert.equal((await serviceUpgrade({ rollback: result.operationId, directory: f.input.directory, apply: true }, f.dependencies)).state, 'rolled_back');
+});
+
+test('rollback to 1.1.0 refuses waiting scheduled delegation until the occurrence settles', async t => {
+  const { scheduledDelegation, ...base } = compatibility;
+  const previousContract = { ...base, interactiveProvisioning: 1, agentDeletion: 1, collaboration: 1 };
+  const f = fixture(t, { from: '1.1.0', to: '1.2.0', previousContract, contract: { ...previousContract, scheduledDelegation } });
+  const result = await f.apply(), calls = f.calls.length;
+  const occurrence = { id: 'occurrence', scheduleId: 'schedule', state: 'waiting_continuation' };
+  f.journal.db.prepare('INSERT INTO occurrences VALUES (?,?,?,?)').run(occurrence.id, occurrence.scheduleId, occurrence.state, JSON.stringify(occurrence));
+  const rollback = () => serviceUpgrade({ rollback: result.operationId, directory: f.input.directory, apply: true }, f.dependencies);
+  await assert.rejects(rollback(), { code: 'upgrade_scheduled_delegation_protocol_required', status: 409 });
+  assert.equal(f.calls.length, calls);
+  assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.candidate, 'src/cli.mjs'));
+  const update = state => f.journal.db.prepare('UPDATE occurrences SET state=?,data=? WHERE id=?')
+    .run(state, JSON.stringify({ ...occurrence, state }), occurrence.id);
+  update('completed');
+  f.onStop = () => update('waiting_continuation');
+  await assert.rejects(rollback(), { code: 'upgrade_scheduled_delegation_protocol_required', status: 409 });
+  assert.ok([...f.states.values()].every(state => state.active));
+  assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.candidate, 'src/cli.mjs'));
+  update('completed');
+  assert.equal((await rollback()).state, 'rolled_back');
+  assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.previous, 'src/cli.mjs'));
+});
+
+for (const [label, active] of [
+  ['taskless execution allowed to delegate', { state: 'accepted', allowDelegation: true }],
+  ['taskless execution waiting for continuation', { state: 'waiting_children' }],
+  ['grantless agent-reviewed child', { state: 'in_review', taskId: 'task', parentExecutionId: 'parent', reviewPolicy: 'agent' }],
+]) test(`backend-only rollback to 1.1.0 fences a live ${label} until settlement`, async t => {
+  const { scheduledDelegation, ...base } = compatibility;
+  const previousContract = { ...base, interactiveProvisioning: 1, agentDeletion: 1, collaboration: 1 };
+  const f = fixture(t, { from: '1.1.0', to: '1.2.0', previousContract, contract: { ...previousContract, scheduledDelegation } });
+  const node = f.states.get('herdr-relay-node-test-node.service'), nodePid = node.pid;
+  const result = await f.apply({ services: ['backend'] });
+  assert.deepEqual(result.services, ['backend']);
+  const calls = f.calls.length;
+  const save = execution => f.store.save('execution', { id: 'active', revision: 1, ...execution });
+  const rollback = (apply = true) => serviceUpgrade({ rollback: result.operationId, directory: f.input.directory, apply }, f.dependencies);
+  const blocked = { code: 'upgrade_scheduled_delegation_protocol_required', status: 409 };
+  save(active);
+  await assert.rejects(rollback(false), blocked);
+  await assert.rejects(rollback(), blocked);
+  assert.equal(f.calls.length, calls);
+  assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.candidate, 'src/cli.mjs'));
+
+  save({ ...active, state: 'completed' });
+  f.onStop = () => save(active);
+  await assert.rejects(rollback(), blocked);
+  assert.ok(f.states.get('herdr-relay-backend.service').active);
+  assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.candidate, 'src/cli.mjs'));
+
+  save({ ...active, state: 'completed' });
+  f.store.save('execution', { id: 'compatible-review', revision: 1, state: 'in_review', taskId: 'task', reviewPolicy: 'agent', reviewGrantId: 'grant' });
+  f.store.save('execution', { id: 'compatible-parent', revision: 1, state: 'waiting_children', taskId: 'task', allowDelegation: true });
+  assert.equal((await rollback()).state, 'rolled_back');
+  assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.previous, 'src/cli.mjs'));
+  assert.equal(f.store.get('execution', 'active').state, 'completed');
+  assert.equal(node.pid, nodePid);
 });
 
 test('a repair approval pending on the coordinating node fences a downgrade without affecting other work', async t => {
@@ -400,39 +460,101 @@ test('an unfinished operation fences CLI-only activation too', async t => {
   assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.previous, 'src/cli.mjs'));
 });
 
-test('pending forms defer only the plugin reload while compatible services upgrade; saved reload resumes without service restarts', async t => {
-  const f = fixture(t), before = readFileSync(f.serverConfig, 'utf8');
-  const blocked = () => { const error = Error('pending decision'); error.code = 'upgrade_pending_decisions'; throw error; };
-  f.dependencies.nativeDecisions = blocked;
-  const result = await f.apply(); assert.equal(result.state, 'committed'); assert.equal(result.pluginReloadDeferred.reason, 'upgrade_pending_decisions');
-  assert.equal(readFileSync(f.serverConfig, 'utf8'), before);
-  assert.equal(realpathSync(join(f.bin, 'herdr-relay')), join(f.candidate, 'src/cli.mjs'));
-  f.dependencies.nativeDecisions = async () => ({ pendingForms: 0, pendingPermissions: 0 }); f.calls.length = 0;
-  const resumed = await serviceUpgrade({ resume: result.operationId, directory: f.input.directory, apply: true }, f.dependencies);
-  assert.equal(resumed.pluginReloadDeferred, null); assert.equal(resumed.servicesRestarted, false); assert.equal(f.calls.length, 0);
-  assert.notEqual(readFileSync(f.serverConfig, 'utf8'), before);
-});
-
-test('a committed supported release can finish its saved plugin reload without enabling pre-RC4 rollback', async t => {
-  const f = fixture(t);
-  f.dependencies.nativeDecisions = async () => { throw Object.assign(Error('pending'), { code: 'upgrade_pending_decisions' }); };
+test('a 1.1.0 to 1.2.0 upgrade applies both plugin configurations without inspecting OpenCode forms or availability', async t => {
+  const f = fixture(t, { from: '1.1.0', to: '1.2.0',
+    contract: { ...compatibility, interactiveProvisioning: 1, agentDeletion: 1, collaboration: 1 } });
+  f.dependencies.nativeDecisions = () => assert.fail('Upgrade must not inspect OpenCode decisions');
   const result = await f.apply();
-  // The committed code is supported even when its retained predecessor is not.
-  const path = join(f.previous, 'package.json'), manifest = JSON.parse(readFileSync(path));
-  writeFileSync(path, JSON.stringify({ ...manifest, version: '0.2.1-rc3' }));
-  f.dependencies.nativeDecisions = async () => ({}); f.calls.length = 0;
+  assert.equal(result.state, 'committed'); assert.equal(result.pluginReloadDeferred, null);
+  for (const path of [f.serverConfig, f.terminalConfig]) {
+    assert.equal(readOpenCodeConfig(path).value.plugins[0].package, join(f.candidate, 'packages/opencode-relay'));
+  }
+  f.calls.length = 0;
   const resumed = await serviceUpgrade({ resume: result.operationId, directory: f.input.directory, apply: true }, f.dependencies);
-  assert.equal(resumed.pluginReloadDeferred, null); assert.equal(resumed.servicesRestarted, false);
-  await assert.rejects(serviceUpgrade({ rollback: result.operationId, directory: f.input.directory, apply: true }, f.dependencies), { code: 'upgrade_incompatible' });
-  assert.equal(f.calls.length, 0);
+  assert.equal(resumed.replayed, true); assert.equal(resumed.pluginReloadDeferred, null); assert.equal(f.calls.length, 0);
 });
 
-test('a permission arriving in the stop window also defers the plugin rather than rolling back compatible code', async t => {
-  const f = fixture(t), before = readFileSync(f.serverConfig, 'utf8');
-  let checks = 0;
-  f.dependencies.nativeDecisions = async () => { if (++checks === 2) throw Object.assign(Error('pending'), { code: 'upgrade_pending_decisions' }); return { pendingForms: 0, pendingPermissions: 0 }; };
-  const result = await f.apply(); assert.equal(result.state, 'committed'); assert.ok(result.pluginReloadDeferred);
-  assert.equal(readFileSync(f.serverConfig, 'utf8'), before); assert.ok([...f.states.values()].every(s => s.active));
+for (const direction of ['forward', 'rollback']) test(`resume completes a 1.1.0 deferred plugin update (${direction}) without restarting services`, async t => {
+  const f = fixture(t, { from: '1.0.4', to: '1.1.0' });
+  const { operationId } = await f.apply();
+  const forward = direction === 'forward', phase = forward ? 'committed' : 'rolled_back';
+  if (!forward) await serviceUpgrade({ rollback: operationId, directory: f.input.directory, apply: true }, f.dependencies);
+  const operationPath = f.operation(operationId), receiptPath = join(operationPath, 'operation.json');
+  const readReceipt = () => JSON.parse(readFileSync(receiptPath, 'utf8'));
+  const receipt = readReceipt(), deferred = { direction, reason: 'upgrade_pending_decisions' };
+  assert.equal(receipt.phase, phase);
+  // Recreate the 1.1.0 record: the services and CLI switched but the plugin files did not.
+  writePrivateJson(receiptPath, { ...receipt, deferredPluginReload: deferred });
+  const plugins = receipt.files.filter(file => file.kind === 'plugin');
+  assert.deepEqual(plugins.map(file => file.path), [f.serverConfig, f.terminalConfig]);
+  const bytes = file => readFileSync(file.path, 'utf8');
+  const saved = (file, side) => readFileSync(join(operationPath, file[`${side}File`]), 'utf8');
+  const original = plugins.map(file => saved(file, forward ? 'before' : 'after'));
+  const target = plugins.map(file => saved(file, forward ? 'after' : 'before'));
+  plugins.forEach((file, i) => writeFileSync(file.path, original[i]));
+  f.calls.length = 0;
+  f.dependencies.nativeDecisions = () => assert.fail('Legacy recovery must not inspect OpenCode decisions');
+
+  let output;
+  t.mock.method(console, 'log', value => { output = JSON.parse(value); });
+  const cli = async (command, ...args) => {
+    await maintenanceCli(['upgrade', command, operationId, '--upgrade-dir', f.input.directory, ...args], f.dependencies);
+    return output;
+  };
+  assert.deepEqual((await cli('status')).operations[0].pluginReloadDeferred, deferred);
+  await assert.rejects(cli('resume'), { code: 'invalid_request' });
+
+  // Both fences must refuse the update without touching either file or clearing the receipt.
+  const edited = original[1] + '\n';
+  writeFileSync(f.terminalConfig, edited);
+  await assert.rejects(cli('resume', '--apply'), { code: 'upgrade_configuration_changed' });
+  assert.deepEqual(plugins.map(bytes), [original[0], edited]);
+  writeFileSync(f.terminalConfig, original[1]);
+  rmSync(receipt.cli.path); symlinkSync(forward ? receipt.cli.before : receipt.cli.after, receipt.cli.path);
+  await assert.rejects(cli('resume', '--apply'), { code: 'upgrade_superseded' });
+  assert.deepEqual(plugins.map(bytes), original);
+  assert.deepEqual(readReceipt().deferredPluginReload, deferred);
+  rmSync(receipt.cli.path); symlinkSync(forward ? receipt.cli.after : receipt.cli.before, receipt.cli.path);
+
+  assert.deepEqual(await cli('resume', '--apply'), { state: phase, operationId, pluginReloadDeferred: null, servicesRestarted: false });
+  assert.deepEqual(plugins.map(bytes), target);
+  const release = forward ? f.candidate : f.previous;
+  for (const file of plugins) assert.equal(readOpenCodeConfig(file.path).value.plugins[0].package, join(release, 'packages/opencode-relay'));
+  assert.equal(readReceipt().deferredPluginReload, null);
+  assert.equal((await cli('status')).operations[0].pluginReloadDeferred, null);
+  assert.equal((await cli('resume', '--apply')).replayed, true);
+  assert.deepEqual(f.calls, []);
+});
+
+test('one resume commits an interrupted 1.1.0 activation only after applying both deferred plugin files', async t => {
+  const f = fixture(t, { from: '1.1.0', to: '1.2.0' });
+  const { operationId } = await f.apply();
+  const operationPath = f.operation(operationId), receiptPath = join(operationPath, 'operation.json');
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  const deferred = { direction: 'forward', reason: 'upgrade_pending_decisions' };
+  // The legacy writer moved the units and CLI, then stopped before committing.
+  writePrivateJson(receiptPath, { ...receipt, phase: 'activating', deferredPluginReload: deferred });
+  for (const file of receipt.files.filter(file => file.kind === 'plugin')) {
+    writeFileSync(file.path, readFileSync(join(operationPath, file.beforeFile)));
+    assert.equal(readOpenCodeConfig(file.path).value.plugins[0].package, join(f.previous, 'packages/opencode-relay'));
+  }
+  f.calls.length = 0;
+  const assertPluginsUpdated = () => {
+    for (const path of [f.serverConfig, f.terminalConfig]) {
+      assert.equal(readOpenCodeConfig(path).value.plugins[0].package, join(f.candidate, 'packages/opencode-relay'));
+    }
+  };
+  f.onHealth = assertPluginsUpdated;
+  let output;
+  t.mock.method(console, 'log', value => { output = JSON.parse(value); });
+  await maintenanceCli(['upgrade', 'resume', operationId, '--upgrade-dir', f.input.directory, '--apply'], f.dependencies);
+  assert.equal(output.state, 'committed');
+  assert.equal(output.pluginReloadDeferred, null);
+  assertPluginsUpdated();
+  const committed = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  assert.equal(committed.phase, 'committed');
+  assert.equal(committed.deferredPluginReload, null);
+  assert.deepEqual(f.calls, []);
 });
 
 test('compatible code upgrades preserve active/conflicted turns, pending publications and accepted backend work without requiring settlement', async t => {
@@ -527,17 +649,6 @@ test('compatible upgrades permit concurrent enrolment/index growth but retain ch
   assert.match(readFileSync(join(f.node, 'worker-index.json'), 'utf8'), /worker-new/);
   const changed = fixture(t); changed.onStop = () => writeFileSync(join(changed.node, 'operator.json'), '{"token":"unexpected replacement"}');
   await assert.rejects(changed.apply(), error => ['upgrade_recovery_required', 'upgrade_rolled_back'].includes(error.code));
-});
-
-test('unavailable decision inspection defers only UI code, and a later CLI activation fences stale deferred reloads', async t => {
-  const f = fixture(t), before = readFileSync(f.serverConfig, 'utf8');
-  f.dependencies.nativeDecisions = async () => { throw Object.assign(Error('Unavailable'), { code: 'upgrade_plugin_state_unavailable' }); };
-  const result = await f.apply(); assert.equal(result.state, 'committed'); assert.equal(result.pluginReloadDeferred.reason, 'upgrade_plugin_state_unavailable');
-  assert.equal(readFileSync(f.serverConfig, 'utf8'), before);
-  assert.ok((await f.apply()).pluginReloadDeferred, 'Original operation retry must disclose deferred UI work');
-  rmSync(join(f.bin, 'herdr-relay')); symlinkSync(join(f.previous, 'src/cli.mjs'), join(f.bin, 'herdr-relay'));
-  await assert.rejects(serviceUpgrade({ resume: result.operationId, directory: f.input.directory, apply: true }, f.dependencies), { code: 'upgrade_superseded' });
-  assert.equal(readFileSync(f.serverConfig, 'utf8'), before);
 });
 
 test('later user configuration edits fence rollback rather than being overwritten', async t => {

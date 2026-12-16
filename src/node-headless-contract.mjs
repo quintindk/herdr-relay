@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync, lstatSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { digest, requireValue } from './protocol.mjs';
-import { validateContractFiles, contractDigest } from './headless-contract.mjs';
+import { validateContractFiles, contractDigest, liveContractDigest } from './headless-contract.mjs';
 import { definitivePublicationRefusal } from './publication-outcomes.mjs';
 import { commandWorkId } from './node-journal.mjs';
 
@@ -20,27 +20,34 @@ function exactPath(directory, relative) {
 }
 export function inspectContract(journal, setup, grant) {
   const op = getOp(journal, setup.id), paths = op.contractManifest ?? [{ path: grant.contract, digest: op.contractDigest }];
+  // Keep the staged revision metadata for old receipts, but always read live instructions.
   const files = paths.map(file => {
     const path = exactPath(setup.directory, file.path);
     requireValue(existsSync(path), 'job_contract_missing', 'Pinned instruction resource is missing');
     const content = readFileSync(path, 'utf8');
-    requireValue(digest(content) === file.digest, 'job_contract_changed', 'The authorised job contract changed; reauthorisation required');
     return { path: file.path, content };
   });
   return { contractRevision: op.contractRevision ?? 0, contractDigest: op.contractManifest ? digest(op.contractManifest) : op.contractDigest,
     contractFiles: paths, contractInstructions: files.map(f => `Instructions: ${f.path}\n${f.content}`).join('\n\n') };
 }
 
-export function previewContractUpdate(journal, setup, grant, candidates) {
+function readContractFile(directory, relative) {
+  const path = exactPath(directory, relative);
+  return existsSync(path) ? readFileSync(path, 'utf8') : null;
+}
+
+export function previewContractUpdate(setup, grant, candidates, { local } = {}) {
   requireValue(Array.isArray(candidates) && candidates.every(f => f && Object.keys(f).every(k => ['path', 'content'].includes(k)) && typeof f.content === 'string'),
     'invalid_contract_update', 'Supply exact candidate paths and Markdown content only');
   // Validate relative paths before resolving anything on the filesystem.
-  validateContractFiles(candidates.map(f => ({ path: f.path, before: null, after: f.content })), grant.contract);
-  const current = inspectContract(journal, setup, grant);
-  const files = candidates.map(f => { const path = exactPath(setup.directory, f.path); return { path: f.path, before: existsSync(path) ? readFileSync(path, 'utf8') : null, after: f.content }; });
-  validateContractFiles(files, grant.contract);
+  const files = validateContractFiles(candidates.map(f => ({ path: f.path, before: null, after: f.content })), grant.contract);
+  if (local) {
+    for (const file of files) file.before = readContractFile(setup.directory, file.path);
+    validateContractFiles(files, grant.contract);
+  }
   const operation = { setupId: setup.id, expectedRevision: setup.revision, grantRevision: grant.revision,
-    fromDigest: current.contractDigest, files, scopeDigest: digest(grant) };
+    baseRevision: setup.appliedContractRevision ?? 0, baseline: local ? 'live' : 'recorded',
+    fromDigest: local ? liveContractDigest(files) : setup.contract?.digest ?? null, files, scopeDigest: digest(grant) };
   return { previewHash: digest(operation), toDigest: contractDigest(files), ...operation,
     capabilitiesUnchanged: true, instructionRevisionOnly: true,
     businessScopeReview: 'Review the exact content against the existing job purpose. This update cannot grant scope or capability expansion.' };
@@ -87,17 +94,25 @@ export async function tickHeadlessContractUpdates(journal, api, resolveBinding) 
       'stale_contract_preview', 'Exact approved bundle and unchanged grant required');
       validateContractFiles(p.files, grant.contract);
       const resuming = op.contractActivation?.requestId === request.id && ['applying', 'files_applied'].includes(op.contractActivation.state);
+      if (p.baseline) requireValue(p.baseRevision === (setup.appliedContractRevision ?? 0), 'stale_contract_preview', 'Applied instruction revision changed after preview');
+      const recorded = p.baseline === 'recorded' ? new Map(resuming ? op.contractActivation.beforeHashes :
+        p.baseRevision === 0 ? [[grant.contract, op.contractDigest]] : op.contractManifest?.map(file => [file.path, file.digest])) : null;
+      if (recorded) requireValue(/^[a-f0-9]{64}$/.test(recorded.get(grant.contract)) &&
+        (p.baseRevision === 0 || digest([...recorded].map(([path, digest]) => ({ path, digest }))) === p.fromDigest),
+      'stale_contract_preview', 'Recorded instruction baseline changed');
+      const matchesBefore = (file, current) => !recorded ? current === file.before :
+        recorded.has(file.path) ? current !== null && digest(current) === recorded.get(file.path) : current === null;
       if (!resuming) {
-        requireValue(inspectContract(journal, setup, grant).contractDigest === p.fromDigest, 'stale_contract_preview', 'Active instructions changed after preview');
+        if (!p.baseline) requireValue(inspectContract(journal, setup, grant).contractDigest === p.fromDigest, 'stale_contract_preview', 'Active instructions changed after preview');
+        if (p.baseline === 'live') requireValue(liveContractDigest(p.files) === p.fromDigest, 'stale_contract_preview', 'Invalid live baseline');
         for (const f of p.files) {
-          const path = exactPath(setup.directory, f.path), current = existsSync(path) ? readFileSync(path, 'utf8') : null;
-          requireValue(current === f.before, 'stale_contract_preview', 'Instruction resource changed after approval');
+          requireValue(matchesBefore(f, readContractFile(setup.directory, f.path)), 'stale_contract_preview', 'Instruction files changed after preview');
         }
-        op = { ...op, contractActivation: { state: 'applying', requestId: request.id } }; saveOp(journal, setup.id, op);
+        op = { ...op, contractActivation: { state: 'applying', requestId: request.id, ...(recorded ? { beforeHashes: [...recorded] } : {}) } }; saveOp(journal, setup.id, op);
       }
       for (const f of p.files) {
         const path = exactPath(setup.directory, f.path), current = existsSync(path) ? readFileSync(path, 'utf8') : null;
-        requireValue(current === f.before || current === f.after, 'stale_contract_preview', 'Instruction resource changed during activation');
+        requireValue(matchesBefore(f, current) || current === f.after, 'stale_contract_preview', 'Instruction resource changed during activation');
         if (current === f.after) continue;
         const temporary = join(dirname(path), `.relay-contract-${digest([request.id, f.path])}.new`);
         if (!existsSync(temporary)) {
@@ -112,7 +127,7 @@ export async function tickHeadlessContractUpdates(journal, api, resolveBinding) 
       }
       op = { ...op, contractWait: null, contractRevision: setup.contract.revision, contractManifest: setup.contract.files,
         contractDigest: digest(p.files.find(f => f.path === grant.contract).after), contractBlocker: null,
-        contractActivation: { state: 'files_applied', requestId: request.id } };
+        contractActivation: { ...op.contractActivation, state: 'files_applied', requestId: request.id } };
       saveOp(journal, setup.id, op);
       journal.queue({ key, action: 'headless.contract_applied', payload: { id: setup.id, expectedRevision: setup.revision, requestId: request.id, digest: setup.contract.digest } });
       await journal.flush(api);

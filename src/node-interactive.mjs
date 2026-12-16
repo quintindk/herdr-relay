@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, realpathSync, readFileSync, writeFile
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { NativeReceivers } from './native-receivers.mjs';
-import { nativeConnection } from './native-enrol.mjs';
+import { nativeConnection, writeNativeBindingAuth } from './native-enrol.mjs';
 import { canonicalDirectory, withinRoots, interactiveTerminal } from './interactive-contract.mjs';
 import { digest, now, RelayError, requireValue } from './protocol.mjs';
 import { inspectInteractiveCheckpoint } from './node-interactive-recovery.mjs';
@@ -437,11 +437,10 @@ async function runInteractiveTick(journal, api, config, resolveBinding, dependen
             continue;
           }
         }
-        const authFile = join(config.stateDirectory, `native-auth-${digest([connection.url, connection.password])}.json`);
-        if (!existsSync(authFile)) writeFileSync(authFile, JSON.stringify({ password: connection.password }), { mode: 0o600, flag: 'wx', flush: true });
-        const operation = records.prepare({ agentId: request.agentId, identity: { sessionId: currentSession.id, projectId: currentSession.projectID,
-          directory: op.directory, createdAt: currentSession.time.created }, url: connection.url, authFile,
-          expectedGeneration: request.expectedBindingRevision, key: attachmentKey });
+        const identity = { sessionId: currentSession.id, projectId: currentSession.projectID, directory: op.directory, createdAt: currentSession.time.created };
+        const authFile = writeNativeBindingAuth(config.stateDirectory, request.agentId, identity, connection);
+        const operation = records.prepare({ agentId: request.agentId, identity, url: connection.url, authFile,
+          expectedGeneration: request.expectedBindingRevision, key: attachmentKey, serviceRegistration: config.interactive?.serviceRegistration });
         if (operation.state === 'pending') {
           let agent;
           try { agent = await command('attach', 'interactive.attach', { id: request.id, attachment: operation.command.payload }); }
