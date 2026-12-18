@@ -101,6 +101,7 @@ test('normalises route parameters, query strings and SQLite literals without lea
     ['/v1/provision_requests/p1/authority', '/v1/provision_requests/:id/authority'],
     ['/v1/headless_setups/h1/authority', '/v1/headless_setups/:id/authority'], ['/v1/messages/m1', '/v1/messages/:id'],
     ['/v1/owner_messages/m1', '/v1/owner_messages/:id'], ['/v1/commands', '/v1/commands'], ['/v1/tasks', '/v1/tasks'],
+    ['/v1/name-pool?token=private', '/v1/name-pool'], ['/v1/name-pool/private', '<unknown route>'],
     ['/v1/secrets?project=private', '/v1/secrets'], ['/v1/secrets/resolve', '/v1/secrets/resolve'],
     ['/v1/secrets/audit?key=private', '/v1/secrets/audit'], ['/v1/secrets/private-key', '/v1/secrets/:id'],
     ['/v1/tasks/t1/malformed-secret', '<unknown route>'], ['/v1/secret-path', '<unknown route>'],
@@ -125,6 +126,7 @@ test('span names only retain known Relay route templates and operation namespace
     'POST /agent/sample-private-reset-code', '/reset-password/sample-private-reset-code', 'please summarise my private message',
     'external.operation', 'relay.reset/password', 'relay.SELECT']) assert.equal(safeName(name), 'relay.span.redacted', name);
   for (const [name, template] of [['GET /v1/tasks/task_123', 'GET /v1/tasks/:id'], ['POST /v1/commands', 'POST /v1/commands'],
+    ['GET /v1/name-pool', 'GET /v1/name-pool'],
     ['POST /agent/status', 'POST /agent/status'], ['GET /work/task-attachment-content', 'GET /work/task-attachment-content'],
     ['POST /agent/:action', 'POST /agent/:action'], ['POST /work/:action', 'POST /work/:action'],
     ['POST /worker/:action', 'POST /worker/:action'], ['sqlite.SELECT', 'sqlite.SELECT'], ['relay.operation', 'relay.operation']]) {

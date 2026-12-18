@@ -165,7 +165,7 @@ Cloudflare Access credentials and `vox.style.apiKey` require HTTPS or loopback U
 
 ### Personas, synthesis and fallbacks
 
-- **Character personas:** Built-in style prompts ship for `lisa`, `skinner`, `barney`, `smithers`, `otto`, `lenny`, `homer`, `frink`, `carl` and `bob`. Override any slug or add custom slugs under `vox.style.personas`; unmatched slugs use `vox.style.defaultPrompt` or the built-in British English default.
+- **Character personas:** Built-in style prompts ship for `lisa`, `skinner`, `barney`, `smithers`, `otto`, `lenny`, `homer`, `frink`, `carl`, `bob` and `bart`. Override any slug or add custom slugs under `vox.style.personas`; unmatched slugs use `vox.style.defaultPrompt` or the built-in British English default.
 - **Voice defaults:** TTS requests pass a speaker slug and omit `model` and `emotion` so `vox` resolves each speaker's engine, cloning clip, speed and emotion from `voices.yaml`.
 - **ZONOS3-Mini speech cleaning:** Before TTS, spoken text is deterministically stripped of `<think>` reasoning blocks, fenced code blocks, Markdown formatting, raw URLs, stage directions (`*sighs*`, `[burp]`, `(clears throat)`, `<laugh/>`), emoji and Unicode Private Use Area codepoints, then clipped cleanly to `maxTtsChars`.
 - **Fallback rules:**

@@ -3,7 +3,7 @@ import { Transform, finished } from 'node:stream';
 import { chmodSync, existsSync, unlinkSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute, join } from 'node:path';
-import { pickSimpsonsName } from './simpsons-names.mjs';
+import { pickSimpsonsName, reservedAgentCharacters } from './simpsons-names.mjs';
 import { headlessArtifactOperation, recordHeadlessObservation, probeHeadlessArtifacts } from './headless-artifacts.mjs';
 import { headlessProbeId, isHeadlessProbe } from './headless-setup-contract.mjs';
 import { digest, requireValue, RelayError, canonical } from './protocol.mjs';
@@ -33,6 +33,7 @@ const preparationRecovery = Object.freeze({
   native_model_unavailable: 'Select a model in the requesting chat, then retry with the same ID and key.',
 });
 const maxTrackedPeerMessageNotices = 256;
+const maxSpawnAgentPages = 20;
 const memoryReads = ['/agent/memory-search', '/agent/memory-list', '/agent/memory-boot-context'];
 const memoryWrites = ['/agent/memory-put', '/agent/memory-delete'];
 
@@ -592,10 +593,28 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         const ephemeral = Boolean(body.ephemeral);
         const worktree = Boolean(body.worktree);
         const inferName = !body.name && !body.agentId && body.directory;
-        let activeNames = [], model;
+        let activeNames = [], reserved = [], pool, model;
         if (!journal.receipt(key)) {
           if (inferName && ephemeral) {
-            try { activeNames = ((await api('GET', '/v1/agents?limit=500')).items ?? []).map(a => a.name); } catch {}
+            const agents = [];
+            const cursors = new Set();
+            const agentPath = '/v1/agents?limit=500';
+            try {
+              let pagePath = agentPath;
+              for (let page = 0; page < maxSpawnAgentPages; page++) {
+                const { items, nextCursor } = await api('GET', pagePath);
+                if (Array.isArray(items)) agents.push(...items.filter(agent => agent && typeof agent === 'object'));
+                if (typeof nextCursor !== 'string' || !nextCursor || cursors.has(nextCursor)) break;
+                cursors.add(nextCursor);
+                pagePath = `${agentPath}&cursor=${encodeURIComponent(nextCursor)}`;
+              }
+            } catch { /* Keep reservations from any pages already read. */ }
+            activeNames = agents.map(agent => agent.name);
+            reserved = reservedAgentCharacters(agents);
+            try {
+              const response = await api('GET', '/v1/name-pool');
+              if (Array.isArray(response?.pool)) pool = response.pool;
+            } catch { /* Older backends do not serve the pool. Keep the local reservations. */ }
           }
           model = await preparationModel(worker, getNativeModel);
         }
@@ -604,7 +623,8 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         // detects any explicit payload changes. No await between read and queue.
         const previous = journal.receipt(key)?.command.payload;
         const id = body.id ?? previous?.id ?? `prep-${randomUUID().slice(0, 12)}`;
-        const name = inferName ? previous?.name ?? (ephemeral ? pickSimpsonsName(basename(body.directory), activeNames) : basename(body.directory)) : body.name;
+        const name = inferName ? previous?.name ?? (ephemeral
+          ? pickSimpsonsName(basename(body.directory), activeNames, { pool, exclude: reserved }) : basename(body.directory)) : body.name;
         const directory = worktree && body.directory && name ? join(body.directory, '.worktrees', name) : body.directory;
         const worktreeSource = worktree && body.directory ? body.directory : undefined;
         const initialTask = body.instructions ? {

@@ -25,6 +25,7 @@ import { loadSecretsConfig } from './secrets-config.mjs';
 import { createSecretsProvider } from './secrets-provider.mjs';
 import { SecretsAudit } from './secrets-audit.mjs';
 import { handleSecretsRequest } from './secrets-api.mjs';
+import { resolveNamePool } from './simpsons-names.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseBackendRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan, withSpanSync } from './telemetry.mjs';
 
@@ -99,6 +100,12 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       else if (memoryRoute.test(url.pathname)) result = await handleMemoryRequest({ store, memoryStore, actor, url, method: req.method, readJson });
       else if (req.method === 'GET' && url.pathname === '/v1/identity') result = { type: actor.type, id: actor.id,
         credentialId: actor.credentialId, scope: actor.scope ?? null, instanceId: store.instance };
+      else if (req.method === 'GET' && url.pathname === '/v1/name-pool') {
+        requireValue(actor.type === 'node' || actor.type === 'user', 'forbidden', 'Node or user credential required', 403);
+        requireValue(url.searchParams.size === 0, 'invalid_query', 'Name pool takes no query parameters');
+        const { pool, configured, warning, excludedCount } = resolveNamePool(store, stateDir);
+        result = { pool, configured, warning, excludedCount };
+      }
       else if (streamNodeId !== undefined) {
         requireValue(!url.search, 'invalid_query', 'Node stream takes no query parameters');
         if (req.method === 'GET') {

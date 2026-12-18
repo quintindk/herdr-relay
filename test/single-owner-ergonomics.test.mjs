@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { nativeBackendClient } from '../src/backend-client.mjs';
+import { startBackend } from '../src/backend-service.mjs';
 import { BackendStore } from '../src/backend-store.mjs';
 import { bootstrapNode } from '../src/node-bootstrap.mjs';
 import { NodeJournal } from '../src/node-journal.mjs';
@@ -12,23 +14,166 @@ import { tickInteractive } from '../src/node-interactive.mjs';
 import { nodeEnrolmentUsage } from '../src/interactive-capacity.mjs';
 import { interactiveAuthority } from '../src/interactive-contract.mjs';
 import { archiveStaleAgents } from '../src/agent-lifecycle.mjs';
-import { SIMPSONS_POOL, pickSimpsonsName } from '../src/simpsons-names.mjs';
+import { SIMPSONS_POOL, loadNamePoolConfig, parseNamePoolConfig, pickSimpsonsName, reservedAgentCharacters } from '../src/simpsons-names.mjs';
 import { call } from '../src/client.mjs';
 
-test('Simpsons name pool has 37 unique characters including hibbert, excludes pinned names, avoids active names, and handles exhaustion', () => {
-  assert.equal(SIMPSONS_POOL.length, 37);
-  for (const reserved of ['homer', 'carl', 'willie', 'lenny', 'barney', 'otto', 'skinner', 'smithers', 'frink']) {
+test('Simpsons name pool has 36 unique characters including hibbert, excludes pinned names, avoids active names, and handles exhaustion', () => {
+  assert.equal(SIMPSONS_POOL.length, 36);
+  for (const reserved of ['homer', 'carl', 'willie', 'lenny', 'barney', 'otto', 'skinner', 'smithers', 'frink', 'bart']) {
     assert.equal(SIMPSONS_POOL.includes(reserved), false, `${reserved} is pinned`);
   }
   assert.equal(SIMPSONS_POOL.includes('hibbert'), true);
   assert.equal(new Set(SIMPSONS_POOL).size, SIMPSONS_POOL.length);
   const first = pickSimpsonsName('herdr-relay', [], { random: () => 0 });
-  assert.equal(first, 'herdr-relay-bart');
-  const second = pickSimpsonsName('herdr-relay', ['herdr-relay-bart'], { random: () => 0 });
-  assert.equal(second, 'herdr-relay-marge');
+  assert.equal(first, 'herdr-relay-marge');
+  const second = pickSimpsonsName('herdr-relay', ['herdr-relay-marge'], { random: () => 0 });
+  assert.equal(second, 'herdr-relay-moe');
   const allTaken = SIMPSONS_POOL.map(c => `repo-${c}`);
   const overflow = pickSimpsonsName('repo', allTaken, { random: () => 0 });
-  assert.equal(overflow, 'repo-bart-2');
+  assert.equal(overflow, 'repo-marge-2');
+});
+
+test('name pool configuration validates fields and normalises unique pool entries', () => {
+  assert.deepEqual(loadNamePoolConfig(null), { configured: false, configPath: null, pool: null, exclude: [], warning: null });
+  assert.deepEqual(parseNamePoolConfig({}), { pool: null, exclude: [] });
+  assert.deepEqual(parseNamePoolConfig({ pool: [' Bart ', 'marge-2'], exclude: [' MOE', 'moe'] }),
+    { pool: ['bart', 'marge-2'], exclude: ['moe', 'moe'] });
+  const max = Array.from({ length: 256 }, (_, i) => `slug-${i}`);
+  assert.deepEqual(parseNamePoolConfig({ pool: max, exclude: max }), { pool: max, exclude: max });
+  const invalid = [null, [], new Date(), { extra: [] }, { pool: [] }, { pool: null }, { exclude: 'moe' },
+    { pool: ['moe', ' Moe '] }, { pool: [1] }, { pool: [...max, 'one-more'] }, { exclude: [...max, 'one-more'] },
+    ...['', '-moe', 'repo_moe', 'm oe', 'a'.repeat(33)].map(slug => ({ exclude: [slug] }))];
+  for (const raw of invalid) assert.throws(() => parseNamePoolConfig(raw), { code: 'invalid_name_pool_config' });
+});
+
+test('custom names and exclusions apply to initial and numbered names, with a fallback for an empty pool', () => {
+  const options = { pool: ['marge', 'bart'], exclude: [' MarGE '], random: () => 0 };
+  assert.equal(pickSimpsonsName('Repo', [], options), 'repo-bart');
+  assert.equal(pickSimpsonsName('Repo', ['REPO-BART'], options), 'repo-bart-2');
+  assert.match(pickSimpsonsName('Repo', [], { pool: [] }), /^repo-\d+$/);
+  assert.match(pickSimpsonsName(null, [], { pool: ['bart'], exclude: ['BART'] }), /^worker-\d+$/);
+});
+
+test('custom pool entries are case-insensitive, non-empty and deduplicated', () => {
+  assert.equal(pickSimpsonsName('repo', [], { pool: ['Marge', 'Moe'], exclude: ['marge'] }), 'repo-moe');
+  assert.equal(pickSimpsonsName('repo', [], { pool: [' ', null, ' MARGE ', 'marge', 'Moe'], random: () => 0.5 }), 'repo-moe');
+});
+
+test('only pinned and standing agents reserve exact character slugs', () => {
+  assert.deepEqual(reservedAgentCharacters([
+    { name: ' MARGE ', pinned: true, ephemeral: true, matrixUsername: 'MOE' },
+    { name: 'LISA', ephemeral: false }, { name: 'BART' },
+    { name: 'repo-marge', ephemeral: true, matrixUsername: 'maggie' },
+    { name: 'herb', ephemeral: true }, { name: 'flanders', pinned: true, deletedAt: '2026-12-18' },
+    { name: 'Kent Brockman', pinned: true },
+  ]), new Set(['marge', 'moe', 'lisa', 'bart']));
+});
+
+async function namePoolBackend(t) {
+  const root = realpathSync(mkdtempSync('/tmp/opencode/name-pool-'));
+  let backend;
+  t.after(async () => { await backend?.close(); rmSync(root, { recursive: true, force: true }); });
+  backend = await startBackend({ database: join(root, 'backend.sqlite') });
+  const token = backend.store.bootstrap().token;
+  const owner = nativeBackendClient({ url: backend.origin, token });
+  const bundle = await owner('POST', '/v1/node-bootstrap', { key: 'name-pool-node', id: 'local', name: 'local', mode: 'roots', roots: [root] });
+  const node = owner.withToken(bundle.nodeToken);
+  const enrol = (id, name, extra = {}) => owner('POST', '/v1/commands', { key: `enrol-${id}`, action: 'agent.enrol', payload: {
+    id, nodeId: 'local', name, directory: join(root, id), ...extra,
+  } });
+  const configPath = join(root, 'name-pool.json');
+  return { root, owner, node, backend, enrol, configPath, configure: config => writeFileSync(configPath, JSON.stringify(config)) };
+}
+
+test('GET /v1/name-pool reads live config and reservations, without leaking the config path', async t => {
+  const { root, owner, node, enrol, configPath, configure } = await namePoolBackend(t);
+  const path = '/v1/name-pool';
+  const getPool = () => node('GET', path);
+  await assert.rejects(owner.withToken('invalid')('GET', path), { status: 401 });
+  await assert.rejects(node('GET', `${path}?limit=1`), { code: 'invalid_query', status: 400 });
+  await assert.rejects(owner('POST', path, {}), { status: 404 });
+  assert.deepEqual(await owner('GET', path), { pool: SIMPSONS_POOL, configured: false, warning: null, excludedCount: 0 });
+
+  await enrol('marge', 'Marge', { ephemeral: true });
+  await enrol('ephemeral', 'repo-marge', { ephemeral: true, remote: true, matrixUsername: 'troy' });
+  configure({ pool: ['bart', 'marge', 'moe', 'troy'] });
+  assert.deepEqual(await getPool(), { pool: ['bart', 'marge', 'moe', 'troy'], configured: true, warning: null, excludedCount: 0 });
+  configure({ pool: ['bart', 'marge', 'moe', 'troy'], exclude: ['bart'] });
+  assert.deepEqual(await getPool(), { pool: ['marge', 'moe', 'troy'], configured: true, warning: null, excludedCount: 1 });
+  await owner('POST', '/v1/commands', { key: 'promote-marge', action: 'agent.lifecycle', payload: { id: 'marge', pinned: true } });
+  assert.deepEqual((await getPool()).pool, ['moe', 'troy']);
+  await enrol('standing', 'Standing Agent', { remote: true, matrixUsername: 'moe' });
+  assert.deepEqual(await getPool(), { pool: ['troy'], configured: true, warning: null, excludedCount: 3 });
+
+  const invalid = { pool: SIMPSONS_POOL.filter(name => !['marge', 'moe'].includes(name)), configured: true,
+    warning: 'invalid_name_pool_config', excludedCount: 2 };
+  for (const content of ['', '{', '{"pool":[]}', '{}'.padEnd(64 * 1024 + 1, ' ')]) {
+    writeFileSync(configPath, content);
+    assert.deepEqual(await getPool(), invalid);
+  }
+  const otherFile = join(root, 'other.json');
+  writeFileSync(otherFile, '{"pool":["genuine-slug"]}');
+  rmSync(configPath);
+  symlinkSync(otherFile, configPath);
+  assert.deepEqual(await getPool(), invalid);
+  rmSync(configPath);
+  configure({ exclude: ['flanders'] });
+  assert.deepEqual(await getPool(), { pool: invalid.pool.filter(name => name !== 'flanders'), configured: true, warning: null, excludedCount: 3 });
+});
+
+test('interactive spawn honours live pool edits and reservations with both current and older backends', async t => {
+  const { root, owner, node, backend, enrol, configure } = await namePoolBackend(t);
+  await enrol('requester', 'Smithers');
+  await owner('POST', '/v1/commands', { key: 'attach', action: 'agent.attach', payload: {
+    id: 'requester', expectedBindingRevision: 0, conversationId: 'ses_requester', directory: join(root, 'requester'), bindingId: 'bind-requester',
+  } });
+  const journal = new NodeJournal(':memory:', { nodeId: 'local', instanceId: backend.store.instance });
+  const receivers = new NativeReceivers(journal);
+  receivers.put('receiver:requester', { state: 'active', bindingId: 'bind-requester', generation: 1 });
+  const socketPath = join(root, 'node.sock');
+  const worker = { agentId: 'requester', sessionId: 'ses_requester', bindingId: 'bind-requester', bindingRevision: 1, token: 'tok' };
+  let legacy = false, service;
+  const legacyPagePaths = [];
+  const legacyCursor = 'page+2/=';
+  t.after(async () => { await service?.close(); journal.close(); });
+  service = await startNodeService({ journal, socketPath, workers: [worker],
+    api: async (method, path, body) => {
+      if (legacy && path === '/v1/name-pool') return node(method, '/v1/unknown-route', body);
+      if (legacy && path.startsWith('/v1/agents?')) {
+        legacyPagePaths.push(path);
+        assert.ok(legacyPagePaths.length <= 2, 'a repeated cursor stops traversal');
+        const secondPage = new URLSearchParams(path.split('?')[1]).get('cursor') === legacyCursor;
+        const { items } = await node(method, '/v1/agents?limit=500');
+        return { items: items.filter(agent => (agent.id !== 'requester') === secondPage), nextCursor: legacyCursor };
+      }
+      return node(method, path, body);
+    },
+    getNativeModel: async () => ({ providerID: 'fixture', id: 'model-1' }) });
+  const spawn = repo => call({ socketPath, token: worker.token }, 'POST', '/agent/interactive-spawn', { directory: join(root, repo), ephemeral: true });
+  const name = async repo => {
+    const result = await spawn(repo);
+    assert.equal(result.state, 'recorded');
+    return result.receipt.name;
+  };
+  t.mock.method(Math, 'random', () => 0);
+
+  configure({ pool: ['moe', 'marge'], exclude: ['moe'] });
+  assert.equal(await name('first'), 'first-marge');
+  await enrol('marge', 'Marge', { pinned: true });
+  assert.match(await name('second'), /^second-\d+$/);
+  configure({ pool: ['marge', 'frink'] });
+  assert.equal(await name('third'), 'third-frink');
+  await enrol('standing', 'Standing Agent', { remote: true, matrixUsername: 'moe' });
+  configure({ pool: [] });
+  assert.equal(await name('invalid-config'), 'invalid-config-flanders');
+
+  await t.test('a 404 still uses pinned names, Matrix usernames and active names from page two', async () => {
+    await enrol('active', 'legacy-flanders', { ephemeral: true });
+    configure({ pool: ['frink'] });
+    legacy = true;
+    assert.equal(await name('legacy'), 'legacy-milhouse');
+    assert.deepEqual(legacyPagePaths, ['/v1/agents?limit=500', '/v1/agents?limit=500&cursor=page%2B2%2F%3D']);
+  });
 });
 
 test('single-call interactive-spawn auto-generates IDs, Simpsons name, git worktree, Herdr rename, and auto-dispatches on ready', async t => {

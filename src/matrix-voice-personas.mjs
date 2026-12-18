@@ -67,6 +67,13 @@ export const VOICE_PERSONAS = Object.freeze({
     'grandiose vocabulary, and disdain for intellectual mediocrity. ' +
     'Deliver even mundane status updates as if addressing an uncultured mob from a Shakespearean stage, ' +
     'punctuated by dramatic pauses, Latinate phrasing, and an occasional low, shuddering sigh.',
+
+  bart:
+    'Speak in the style and voice of Bart Simpson from The Simpsons. ' +
+    'Adopt a cheeky, irreverent, street-smart ten-year-old cadence full of mischievous energy, impatience with boring rules, and playful sarcasm. ' +
+    'Use punchy, colloquial phrasing peppered with classic slang ("man," "cool," "bogus," "no sweat"), ' +
+    'occasional taunts like "Eat my shorts" or "Ay, caramba!" when things get wild, ' +
+    'and the attitude of someone looking for the fastest, funniest shortcut before anyone catches on.',
 });
 
 export function resolveVoicePersona(username, styleConfig) {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.1 — 18 December 2026
+
+- Serve the ephemeral agent name pool from `GET /v1/name-pool`. The backend
+  reads the optional `${stateDir}/name-pool.json` (`{ pool?, exclude? }`) on
+  each request without a restart and excludes the names and Matrix usernames
+  of live pinned and standing agents across the fleet.
+- Query `/v1/name-pool` when spawning interactive agents on a node. With older
+  backends, read a bounded number of `/v1/agents` pages and apply exclusions
+  locally. Remove `bart` from the default `SIMPSONS_POOL`.
+- Add `bart` (Bart Simpson) as the eleventh built-in Matrix voice persona.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No schema migration is required.
+
 ## 1.4.0 — 18 December 2026
 
 - Centralise Bitwarden Secrets Manager (`bws`) on the Relay backend. Keep
