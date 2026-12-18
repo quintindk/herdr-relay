@@ -40,7 +40,7 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
       requireValue(config.identityVersion === 2, 'stable_node_required', 'Stable joined node required');
       requireValue(realpathSync(setup.directory) === setup.directory && statSync(setup.directory).isDirectory(), 'headless_directory_changed', 'Workspace must remain canonical');
       const connection = await native();
-      const { grant, check } = await assertHeadlessAccess(api, connection.client, setup.id, setup.directory);
+      const { grant, check, secretsPolicy = null } = await assertHeadlessAccess(api, connection.client, setup.id, setup.directory);
       if (setup.connectionRebind) inspectContract(journal, setup, grant);
       const contract = join(setup.directory, grant.contract);
       requireValue(existsSync(contract) && realpathSync(contract) === contract && statSync(contract).isFile(), 'job_contract_missing', 'Exact workspace job skill must exist without symlink redirection');
@@ -59,7 +59,8 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
         save({ blocker: null }); continue;
       }
       if (op.phase === 'requested') {
-        const permissions = headlessSessionPermissions(grant, (check.mcpToolIds ?? []).map(id => ({ id })));
+        // Provisioning runs before the first active job. Its probe must not expose secret tools.
+        const permissions = headlessSessionPermissions({ ...grant, readiness: true }, (check.mcpToolIds ?? []).map(id => ({ id })), { secretsPolicy });
         let session;
         try { session = await connection.client.session.get({ sessionID: setup.sessionId }); }
         catch (error) { if (error.status !== 404 && !['NotFoundError', 'SessionNotFoundError'].includes(error._tag ?? error.name)) throw error; }

@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path';
 import { attachmentRequest } from './attachment-transport.mjs';
 import { httpSpanName, injectHeaders, normaliseNodeRoute, withHttpClientSpan } from './telemetry.mjs';
 
-export function call(connection, method, path, body, { signal } = {}) {
+export function call(connection, method, path, body, { signal, timeoutMs = 15000 } = {}) {
   if (!connection || typeof connection.socketPath !== 'string' || !isAbsolute(connection.socketPath) ||
     typeof connection.token !== 'string' || !connection.token) throw new RelayError('invalid_worker_context',
     'An exact scoped worker socket context is required, not an owner/backend context', 403);
@@ -29,7 +29,7 @@ export function call(connection, method, path, body, { signal } = {}) {
           } catch (error) { reject(error); }
         });
       });
-      req.setTimeout(15000, () => req.destroy(new Error('Relay request timed out')));
+      req.setTimeout(timeoutMs, () => req.destroy(new Error('Relay request timed out')));
       req.on('error', reject);
       req.end(body === undefined ? undefined : JSON.stringify(body));
       }));

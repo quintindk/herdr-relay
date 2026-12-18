@@ -10,10 +10,16 @@ import { boardRowViewport } from './board-row-layout.mjs';
 import { boardListPage, boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 
 const h = React.createElement, clean = value => decisionText(value).trim();
-export const nativeBoardViews = ['tasks', 'agents', 'inbox', 'grants', 'schedules', 'memory'];
+export const nativeBoardViews = ['tasks', 'agents', 'inbox', 'grants', 'schedules', 'memory', 'secrets'];
 export const nativeBoardTabs = (board, offline, loaded) => [['tasks', 'Tasks'], ['agents', 'Agents'],
   ['inbox', `Inbox (${offline ? '?' : !loaded ? '…' : board.inbox?.length ?? 0})`],
-  ['grants', `Grants (${offline ? '?' : !loaded ? '…' : !board.grantsAvailable ? '?' : board.grants?.pending?.length ?? 0})`], ['schedules', 'Schedule'], ['memory', 'Memory']];
+  ['grants', `Grants (${offline ? '?' : !loaded ? '…' : !board.grantsAvailable ? '?' : board.grants?.pending?.length ?? 0})`], ['schedules', 'Schedule'], ['memory', 'Memory'], ['secrets', 'Secrets']];
+const compactTabs = { grants: 'Grnt', schedules: 'Sched', memory: 'Mem' };
+export const nativeBoardTabLine = (board, offline, loaded, active, width) => nativeBoardTabs(board, offline, loaded).map(([id, title]) => {
+  if (width < 60) title = title.split(' ')[0];
+  if (width < 36 && id !== active) title = compactTabs[id] ?? title;
+  return id === active ? `[${title}]` : title;
+}).join(width < 60 ? ' ' : '  ');
 
 function GrantDialog({ modal, setModal, submit, board, width, height }) {
   const item = modal.item, creating = modal.creating;
@@ -260,7 +266,7 @@ export function GrantsPanel({ board, offline, loaded, width, height, detailGrant
         reason: '', scroll: 0, key: `human-grant:${randomUUID()}`, entityId: `permission_${randomUUID()}` });
     }
   });
-  const header = ['RELAY / GRANTS', nativeBoardTabs(board, offline, loaded).map(([id, title]) => id === 'grants' ? `[${title}]` : title).join('  '),
+  const header = ['RELAY / GRANTS', nativeBoardTabLine(board, offline, loaded, 'grants', width),
     sections.map((name, i) => `${section === i ? '› ' : ''}${name[0].toUpperCase() + name.slice(1)} (${!loaded ? '…' : !board.grantsAvailable ? '?' : grants[name]?.length ?? 0})`).join('  '),
     offline ? 'OFFLINE · pending decisions are saved' : 'Permission requests and grants.'].flatMap(text => wrapBoardText(text, width));
   const footer = [searching ? `/${filter}▏` : notice || '←/→ or 1/2/3 sections · j/k move · Enter inspect · v revoke · p repair · n new permission',

@@ -41,3 +41,16 @@ Keep delegation, retries and scheduling within the fleet's limits.
   pointers, never credentials or tokens.
 - Owners can manage entries with `herdr-relay native memory ...`; see
   `herdr-relay native memory --help`.
+
+## Secrets
+
+- Discover approved keys and field names with `relay_secret_list`.
+- Prefer `relay_secret_exec` for scripts that read named environment variables,
+  or `relay_secret_browser_fill` for an allowed HTTPS tab in the local browser.
+- Use `relay_secret_get` only when plaintext is necessary. It requires an
+  approved reason code and puts the selected values in the conversation.
+- Store only `bws:<key>` pointers in operational memory. Do not copy secret
+  values into notes, tasks, messages or command arguments.
+- An active headless run can use secrets if its agent policy allows it.
+  `relay_secret_exec` also needs shell permission. Notices and readiness
+  probes cannot use secrets. For setup, see `docs/secrets-broker.md`.

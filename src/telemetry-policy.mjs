@@ -125,6 +125,10 @@ export const KNOWN_ERROR_CODES = new Set(`
   upgrade_plugin_state_migration_required upgrade_plugin_state_unavailable upgrade_recovery_required upgrade_rolled_back upgrade_state_invalid
   upgrade_state_missing upgrade_superseded work_abandoned work_ambiguous worker_failed workspace_relocation_required
 
+  invalid_secret_format invalid_secret_field invalid_secrets_config child_process_debug_forbidden secrets_unavailable secret_not_found secret_ambiguous secret_access_denied secrets_backend_forbidden
+  secret_cli_forbidden origin_mismatch invalid_cdp_endpoint cdp_unavailable headless_notice_forbidden headless_shell_denied secret_exec_busy
+  secret_exec_cleanup_failed secret_exec_containment_unavailable
+
   ABORT_ERR EACCES EADDRINUSE EADDRNOTAVAIL EAGAIN EAI_AGAIN EAI_FAIL EBADF EBUSY ECONNABORTED ECONNREFUSED ECONNRESET EEXIST
   EFBIG EHOSTUNREACH EINTR EINVAL EIO EISDIR ELOOP EMFILE ENAMETOOLONG ENETDOWN ENETUNREACH ENFILE ENOENT ENOMEM ENOSPC
   ENOTCONN ENOTDIR ENOTEMPTY ENOTFOUND EPERM EPIPE EROFS ESRCH ETIMEDOUT EXDEV ERR_CHILD_PROCESS_STDIO_MAXBUFFER ERR_HTTP_HEADERS_SENT
@@ -140,7 +144,7 @@ export const safeErrorCode = value => value == null || value === '' ? undefined 
 // and delegated handlers; never accept whole namespaces or caller-provided labels.
 export const KNOWN_COMMAND_ACTIONS = new Set(`
   agent.adopt agent.advertise agent.attach agent.delete agent.enrol agent.enrol_folder agent.headless_grant agent.headless_revoke
-  agent.register agent.relocate agent.remote agent.rename agent.schedule_cancel agent.schedule_install agent.schedule_pause
+  agent.lifecycle agent.register agent.relocate agent.remote agent.rename agent.schedule_cancel agent.schedule_install agent.schedule_pause
   agent.schedule_result_notifications agent.schedule_resume artifact.attach comment.create credential.revoke
   execution.admit execution.agent_review execution.cancel execution.check_children execution.check_time execution.collaboration_timeout
   execution.continue execution.delay execution.delegate execution.handback execution.monitor_end execution.monitor_result execution.monitor_review
@@ -166,7 +170,7 @@ export function safeName(value) {
     if ((OPERATION_NAME.test(value) || SQLITE_NAME.test(value)) && !UNSAFE_TEXT.test(value)) return value;
     const request = REQUEST_NAME.exec(value);
     if (request) {
-      const template = knownRequestRoute(request[2]);
+      const template = knownRequestRoute(request[2], request[1]);
       if (template) return `${request[1]} ${template}`;
     }
   }
@@ -186,10 +190,10 @@ export function httpSpanName(method, route, role) {
 
 const COLLECTION_ROUTES = new Set(('tasks task_attachments task_reference_grants review_grants grant_requests grant_decisions ' +
   'executions questions agents nodes comments schedules occurrences notifications monitor_results artifacts provision_grants ' +
-  'provision_requests headless_grants headless_setups memories messages owner_messages').split(' '));
+  'provision_requests headless_grants headless_setups memories messages owner_messages secrets').split(' '));
 const STATIC_ROUTES = new Set(['info', 'identity', 'snapshot', 'task-identity', 'activity', 'references', 'events', 'commands',
   'interactive-repair-preview', 'grants/ui-session', 'node-credentials', 'node-credentials/rotate', 'node-bootstrap',
-  'headless/read', 'run-result-messages/take', 'memories/search', 'memories/boot-context']);
+  'headless/read', 'run-result-messages/take', 'memories/search', 'memories/boot-context', 'secrets/resolve', 'secrets/audit']);
 
 // Exact node-service.mjs paths, not arbitrary actions after /agent or /work.
 const NODE_ROUTES = new Set([
@@ -199,17 +203,19 @@ const NODE_ROUTES = new Set([
     interactive-repair-preview interactive-repair-request interactive-status memory-boot-context memory-delete memory-list memory-put memory-search
     message messages message-send native-api notifications
     owner-message questions relations schedule-cancel schedule-install schedule-pause schedule-result-notifications schedule-resume
-    schedules status task task-identity tasks`.split(/\s+/).map(action => `/agent/${action}`),
+    schedules secret-browser-fill secret-exec secret-get secret-list status task task-identity tasks`.split(/\s+/).map(action => `/agent/${action}`),
   ...`ask blob children current delay delegate headless-access headless-artifacts headless-capabilities headless-observation
     headless-reference headless-scope headless-task native-api owner-message read review-child submit task-attachment-content
     wait-children`.split(/\s+/).map(action => `/work/${action}`),
   '/agent/:action', '/work/:action', '/worker/:action',
 ]);
 
-export function normaliseBackendRoute(_method, pathname) {
+export function normaliseBackendRoute(method, pathname) {
   const path = typeof pathname === 'string' ? pathname.split(/[?#]/, 1)[0] : '';
   if (!path.startsWith('/v1/')) return UNKNOWN_ROUTE;
   const suffix = path.slice(4);
+  if (method === 'DELETE' && /^secrets\/[^/]+$/.test(suffix)) return '/v1/secrets/:id';
+  if (method === 'PUT' && /^secrets\/policy\/[^/]+$/.test(suffix)) return '/v1/secrets/policy/:id';
   if (STATIC_ROUTES.has(suffix)) return `/v1/${suffix}`;
   const [collection, id, subroute, attachmentId, content, ...tail] = suffix.split('/');
   const base = `/v1/${collection}`;
@@ -231,9 +237,9 @@ export function normaliseNodeRoute(_method, pathname) {
   return NODE_ROUTES.has(path) ? path : UNKNOWN_ROUTE;
 }
 
-function knownRequestRoute(pathname) {
+function knownRequestRoute(pathname, method) {
   if (pathname.startsWith('/v1/')) {
-    const template = normaliseBackendRoute(undefined, pathname);
+    const template = normaliseBackendRoute(method, pathname);
     return template === UNKNOWN_ROUTE ? undefined : template;
   }
   const template = normaliseNodeRoute(undefined, pathname);

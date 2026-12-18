@@ -69,6 +69,8 @@ h2 { margin: .15rem 0 .65rem; }
 .attention-card strong { color: var(--fg); }
 .attention-card > span:first-child { color: inherit; }
 .other-row { display: flex; gap: .55rem; width: 100%; justify-content: space-between; align-items: center; border: 0; border-bottom: 1px solid var(--edge); border-left: 2px solid transparent; white-space: normal; overflow-wrap: anywhere; }
+.secret-pills { display: inline-flex; gap: .25rem; flex-wrap: wrap; }
+.other-row .secret-pills { justify-content: flex-end; flex-shrink: 0; max-width: 45%; }
 .record { background: var(--raised); border: 1px solid var(--edge); border-radius: 6px; padding: .55rem .68rem; margin: .42rem 0; }
 .record.execution { border-color: #145267; background: #0d1d26; }
 .inspector section { margin: .85rem 0; }

@@ -15,7 +15,7 @@ import { reconcileInteractiveWork, previewInteractiveRecovery, applyInteractiveR
 import { inspectContract, previewContractUpdate } from './node-headless-contract.mjs';
 import { contractRequestFields } from './headless-contract.mjs';
 import { validateHeadlessTaskPayload } from './headless-task-schema.mjs';
-import { abandonedWork } from './node-journal.mjs';
+import { abandonedWork, hasActiveNoticeForBinding } from './node-journal.mjs';
 import { runResultNotifications } from './run-result-notifications.mjs';
 import { validateOwnerMessage } from './owner-messages.mjs';
 import { MAX_ATTACHMENT_BYTES, validateAttachmentSize, validateSha256 } from './task-attachments.mjs';
@@ -24,6 +24,7 @@ import { releaseVersion } from './release-info.mjs';
 import { isHeadlessWorker } from './agent-lifecycle.mjs';
 import { listHeadlessGrants, readHeadlessSetupStatus } from './headless-setup-status.mjs';
 import { scheduledWaitAvailable } from './collaboration.mjs';
+import { handleNodeSecret, secretExecSlots, secretRoutes } from './node-secrets.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseNodeRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan } from './telemetry.mjs';
 
@@ -62,7 +63,10 @@ async function preparationModel(worker, getNativeModel) {
 // Worker credentials are exact agent scopes. They confer neither owner backend
 // access nor authority over a different node's execution.
 export async function startNodeService({ journal, socketPath, workers, api, tasks, resolveBinding, resolveActiveBinding, getNativeModel, getHeadlessConnections, getHeadlessAccess, getBackendFeatures,
-  maxPeerMessagesPerNotice = 10, maintenance = () => false }) {
+  maxPeerMessagesPerNotice = 10, maintenance = () => false, browserFill, browserTarget, maxConcurrentExecs = 4, containment }) {
+  const reserveExec = secretExecSlots(maxConcurrentExecs);
+  // Test seam only. The node CLI never supplies this factory from configuration.
+  requireValue(containment === undefined || typeof containment === 'function', 'invalid_config', 'Invalid secret execution containment factory');
   const collect = telemetryEnabled();
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-node', serviceVersion: releaseVersion });
   tasks ??= api ? { ...nativeTasksProvider(api), type: 'native' } : null;
@@ -82,6 +86,8 @@ export async function startNodeService({ journal, socketPath, workers, api, task
     return matrixAvailable;
   };
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
+    const secretRequest = secretRoutes.has(url?.pathname);
+    if (secretRequest) res.setHeader('Cache-Control', 'no-store');
     let requestBytes = 0, responseBytes = 0, errorCode, failed = false;
     const endJson = value => {
       const payload = JSON.stringify(value);
@@ -221,6 +227,61 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         }
         return assertBindingNotRetired(worker.bindingId);
       };
+      const currentHeadlessReceiver = () => {
+        journal.assertReceiver(worker); // Includes the local deletion tombstone.
+        const active = resolveActiveBinding?.(worker.agentId);
+        requireValue(active?.id && active.agentId === worker.agentId && isHeadlessWorker(active) &&
+          active.headlessSetupId === worker.headlessSetupId && worker.sessionId &&
+          (active.identity?.sessionId ?? active.conversationId) === worker.sessionId,
+        'stale_binding', 'Current headless receiver required', 409);
+        assertBindingNotRetired(active.id);
+        return active;
+      };
+      if (secretRequest) {
+        requireValue(!url.search, 'invalid_query', 'Pass secret request options in the request body');
+        const headless = isHeadlessWorker(worker);
+        const receiver = () => {
+          try {
+            if (headless) return currentHeadlessReceiver();
+            const id = currentInteractiveReceiver();
+            const active = resolveActiveBinding?.(worker.agentId);
+            requireValue(!resolveActiveBinding || active?.id === id && !isHeadlessWorker(active) && worker.sessionId &&
+              (active.identity?.sessionId ?? active.conversationId) === worker.sessionId,
+            'stale_binding', 'Current interactive receiver required', 409);
+            return active ?? { id };
+          } catch (error) {
+            if (!['standing_enrolment_required', 'agent_deleted', 'receiver_replaced'].includes(error.code)) throw error;
+            throw new RelayError('stale_binding', 'Receiving conversation changed', 409);
+          }
+        };
+        const binding = receiver();
+        const run = () => {
+          const work = journal.openWorkForAgent(worker.agentId).filter(w => w.bindingId === binding.id && w.nativeConversationId === worker.sessionId);
+          requireValue(!work.some(w => isHeadlessProbe(w.id, worker.headlessSetupId)),
+            'headless_probe_forbidden', 'Readiness cannot access secrets', 403);
+          const active = work.filter(w => w.execution.state === 'accepted' && !w.execution.cancellationRequested && !w.staged && w.invocation &&
+            ['intent', 'observing', 'uncertain'].includes(w.state));
+          requireValue(active.length === 1 && !hasActiveNoticeForBinding(journal, binding.id),
+            'headless_notice_forbidden', 'Headless notices cannot access secrets', 403);
+          return active[0];
+        };
+        const pinned = headless ? run() : undefined;
+        const assertReceiver = () => {
+          requireValue(receiver().id === binding.id, 'stale_binding', 'Receiving conversation changed', 409);
+          if (!pinned) return;
+          const current = run();
+          requireValue(current.id === pinned.id && current.execution.runId === pinned.execution.runId,
+            'headless_notice_forbidden', 'Headless execution changed before secrets delivery', 403);
+        };
+        requireValue(api, 'backend_unavailable', 'Native backend required', 503);
+        const result = await handleNodeSecret({ path, body, agentId: worker.agentId, api, assertReceiver,
+          activeRun: pinned && { ...pinned, sessionId: worker.sessionId, setupId: worker.headlessSetupId },
+          directory: binding.directory ?? binding.identity?.directory ?? worker.directory, browserFill, browserTarget,
+          reserveExec, containment, requestSignal: clientLifetime().signal });
+        assertReceiver();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        endJson(result); return;
+      }
       if (memoryReads.includes(path) || memoryWrites.includes(path)) {
         const { agentId } = worker;
         requireValue(typeof agentId === 'string' && agentId.length, 'forbidden', 'Enrolled worker required', 403);
@@ -231,13 +292,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         }
         const assertMemoryReceiver = () => {
           if (!headless) return currentInteractiveReceiver();
-          journal.assertReceiver(worker); // Includes the local deletion tombstone.
-          const active = resolveActiveBinding?.(agentId);
-          requireValue(active?.id && active.agentId === agentId && isHeadlessWorker(active) &&
-            active.headlessSetupId === worker.headlessSetupId && worker.sessionId &&
-            (active.identity?.sessionId ?? active.conversationId) === worker.sessionId,
-          'stale_binding', 'Current headless receiver required', 409);
-          return assertBindingNotRetired(active.id);
+          return currentHeadlessReceiver().id;
         };
         const activeId = assertMemoryReceiver();
         requireValue(api, 'backend_unavailable', 'Native backend required', 503);
@@ -1027,7 +1082,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
       } else throw new RelayError('not_found', 'Unknown worker route', 404);
       res.writeHead(200, { 'Content-Type': 'application/json' }); endJson(result);
     } catch (error) {
-      errorCode = error.code ?? (failed ? 'stream_interrupted' : 'node_error');
+      errorCode = (secretRequest && !(error instanceof RelayError) ? undefined : error.code) ?? (failed ? 'stream_interrupted' : 'node_error');
       if (failed) span.recordException(error);
       if (res.destroyed || res.headersSent) { if (!res.destroyed) res.destroy(); return; }
       if (req.method === 'PUT' && !req.complete) res.setHeader('Connection', 'close');

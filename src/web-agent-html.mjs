@@ -2,7 +2,8 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { RelayError, requireValue, validKey } from './protocol.mjs';
 import { canPreviewAttachment, decodeWebSegment } from './web-api.mjs';
 import { encodeEntitySegment } from './web/entity-path.js';
-import { agentName, canMessage, canToggleMatrix, canonicalMarkdown, closed, matrixStatus, parentTaskOptions, ref, sast, statuses } from './web/ui-format.js';
+import { agentName, auditDecisions, auditModes, canMessage, canToggleMatrix, canonicalMarkdown, closed, matrixStatus, parentTaskOptions,
+  parseSecretsPolicyInputs, ref, sast, secretsPolicyFields, secretsPolicyInputs, secretsUnavailable, secretValuesNotice, statuses } from './web/ui-format.js';
 
 export const agentCsp = "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -41,7 +42,7 @@ function table(head, rows, className) {
 }
 const dl = pairs => `<dl>${pairs.map(([name, value]) => `<dt>${esc(name)}</dt><dd>${esc(value ?? '—')}</dd>`).join('')}</dl>`;
 const prose = text => `<pre class="prose-block">\n${esc(text)}</pre>`;
-const nav = [['/agent', 'Home'], ['/agent/tasks', 'Tasks'], ['/agent/tasks/new', 'New task'], ['/agent/agents', 'Agents'], ['/agent/messages', 'Messages'], ['/agent/inbox', 'Inbox'], ['/agent/memory', 'Memory'], ['/', 'Human SPA /']];
+const nav = [['/agent', 'Home'], ['/agent/tasks', 'Tasks'], ['/agent/tasks/new', 'New task'], ['/agent/agents', 'Agents'], ['/agent/messages', 'Messages'], ['/agent/inbox', 'Inbox'], ['/agent/memory', 'Memory'], ['/agent/secrets', 'Secrets'], ['/', 'Human SPA /']];
 const memoryKinds = ['fact', 'preference', 'decision', 'person', 'thread'];
 const receiptKey = randomBytes(32);
 const receiptProof = (path, values) => createHmac('sha256', receiptKey).update(JSON.stringify([path, values])).digest('hex');
@@ -77,6 +78,48 @@ const taskRows = (items, board) => items.map(task => {
 });
 const taskTable = (items, board, className) => table(['Ref', 'Task ID', 'Parent', 'Title', 'Assignee', 'Status / Attention', 'Updated (SAST)'], taskRows(items, board), className);
 const revision = value => hidden('expectedRevision', value);
+const names = values => values?.join(', ') || '—';
+
+function secretsPolicyForm(agent) {
+  const policy = agent.secretsPolicy, action = `${agentPath(agent.id)}/secrets-policy`;
+  return `<section><h2>Secrets policy</h2>${policy ? dl(secretsPolicyFields.map(([name, label]) => [label, names(policy[name])])) : '<p>Deny all</p>'}
+    <details><summary>Edit secrets policy</summary>${form('POST', action, key() + revision(agent.revision) + hidden('operation', 'save') +
+      secretsPolicyInputs(policy).map(field => field.textarea ? textarea(field.name, field.name, field.label, field.value, 'maxlength="8256"') :
+        input(field.name, field.label, field.value, 'maxlength="8256"')).join('') + button('Save policy'))}
+    ${form('POST', action, key() + revision(agent.revision) + hidden('operation', 'clear') + button('Deny all (clear)'))}</details></section>`;
+}
+
+async function secretsView(api, req, board, params) {
+  const title = 'Secrets', canonicalPath = '/agent/secrets';
+  if (!board.features?.secretsBroker) return { title, endpoint: '/api/board', state: { available: false }, content: `<p>${esc(secretsUnavailable)}</p>` };
+  // Empty form controls mean "all". Preserve duplicates so the API rejects them.
+  const query = new URLSearchParams([...params].filter(([name, value]) => value || params.getAll(name).length > 1 ||
+    !['decision', 'mode', 'key', 'agentId'].includes(name)));
+  const auditPath = withSearch('secrets/audit', query);
+  const audit = await api.read(req, apiUrl(auditPath));
+  let metadata;
+  try { metadata = await api.read(req, apiUrl('secrets')); }
+  catch (error) { if (error.code !== 'secrets_unavailable') throw error; }
+  const agents = new Map(board.agents.map(agent => [agent.id, agentName(agent)]));
+  const filter = form('GET', canonicalPath,
+    select('decision', 'decision', 'Decision', [['', 'All'], ...auditDecisions], query.get('decision') ?? '') +
+    select('mode', 'mode', 'Mode', [['', 'All'], ...auditModes], query.get('mode') ?? '') +
+    input('key', 'Secret key', query.get('key'), 'maxlength="128"') + input('agentId', 'Agent ID', query.get('agentId'), 'maxlength="256"') + button('Apply filters'), true);
+  const next = new URLSearchParams(query);
+  if (audit.nextCursor) next.set('cursor', audit.nextCursor);
+  const selectedAgent = board.agents.find(agent => agent.id === query.get('agentId'));
+  return { title, canonicalPath, endpoint: `/api/${auditPath}`, state: { metadata: metadata?.items ?? [], audit }, content:
+    `<p>${esc(secretValuesNotice)}</p><h2>Configured secrets</h2>${metadata ? table(['Key', 'Project', 'Field names', 'Allowed origins', 'TOTP fields', 'Has note', 'Format status'],
+      metadata.items.map(item => [esc(item.key), esc(item.projectName ?? '—'), esc(names(item.fields)), esc(names(item.allowedOrigins)), esc(names(item.totpFields)),
+        item.hasNote ? 'Yes' : 'No', item.invalidFormat ? '<strong>Invalid format</strong>' : 'Valid'])) : '<p role="status">Secret metadata is temporarily unavailable.</p>'}
+    <h2>Audit log</h2>${filter}<p>${link(canonicalPath, 'Reset filters')}</p>${table(['ID', 'Timestamp (SAST)', 'Actor', 'Agent', 'Node', 'Secret key', 'Project', 'Mode', 'Fields', 'Origin', 'Reason', 'Decision'],
+      audit.items.map(item => [esc(item.id), esc(sast(item.at)), esc(`${item.actorType}: ${item.actorId}`), item.agentId ?
+        agents.has(item.agentId) ? link(agentPath(item.agentId), agents.get(item.agentId)) : esc(item.agentId) : 'Owner CLI',
+      ...[item.nodeId, item.key, item.project, item.mode, names(item.fields), item.origin, item.reason, item.decision].map(value => esc(value ?? '—'))]))}
+    ${audit.nextCursor ? `<p>${link(withSearch(canonicalPath, next), 'Next page')}</p>` : ''}
+    ${selectedAgent ? secretsPolicyForm(selectedAgent) :
+      `<p>${link('/agent/agents', 'Choose an agent to edit its secrets policy')}</p>`}` };
+}
 
 function taskDetail(detail, board, values, operation) {
   const { task, comments, attachments, subtasks, executions } = detail;
@@ -191,7 +234,7 @@ async function view(api, req, pathname, params, values = {}, operation, failedId
     const retry = operation === 'remote' && failedId === id && values.enabled === String(!agent.remote) && validKey(values.key) ? values : {};
     return { ...base, title: agentName(agent), endpoint: `/api/${path}`, state, content: `${link('/agent/agents', 'Back to agents')}${
       dl([['Agent ID', agent.id], ['Node', agent.nodeName], ['Workspace', agent.directory], ['Mode', agent.mode], ['Availability', agent.availabilityLabel]])}${
-      matrix ? `<p>${esc(matrix)}</p>` : ''}${matrixForm(agent, matrixGateway, retry)}<p>${link(agentMessages(id), 'Messages')}</p>` };
+      matrix ? `<p>${esc(matrix)}</p>` : ''}${matrixForm(agent, matrixGateway, retry)}<p>${link(agentMessages(id), 'Messages')}</p>${secretsPolicyForm(agent)}` };
   }
   if ((section === 'messages' && !id && !sub || section === 'agents' && id && sub === 'messages') && !extra.length) {
     const specific = section === 'agents', order = params.get('order') === 'asc' ? 'asc' : 'desc';
@@ -217,6 +260,7 @@ async function view(api, req, pathname, params, values = {}, operation, failedId
     const state = await read('inbox');
     return { ...base, title: 'Actionable Inbox', endpoint: '/api/inbox', state, content: inbox(state.items, board, values, failedId) };
   }
+  if (pathname === '/agent/secrets') return { ...base, ...await secretsView(api, req, board, params) };
   if (pathname === '/agent/memory') {
     if (!board.features?.operationalMemory) return { ...base, title: 'Memory', endpoint: '/api/board', state: { available: false }, content: '<p>Memory is unavailable on this backend.</p>' };
     const query = allowedSearch(params, ['q', 'scope', 'kind', 'status', 'pinnedOnly', 'limit', 'cursor']);
@@ -287,7 +331,7 @@ export async function handleAgentHtml(req, res, url, api) {
     if (req.method === 'GET') return page(req, res, url, 200, await view(api, req, url.pathname, url.searchParams));
     requireValue(req.method === 'POST', 'method_not_allowed', 'Use GET or POST', 405);
     const task = /^\/agent\/tasks\/([^/]+)\/(assign|handback|status|comments)$/.exec(url.pathname);
-    const agent = /^\/agent\/agents\/([^/]+)\/(messages|remote)$/.exec(url.pathname);
+    const agent = /^\/agent\/agents\/([^/]+)\/(messages|remote|secrets-policy)$/.exec(url.pathname);
     const item = /^\/agent\/inbox\/([^/]+)\/(read|decide)$/.exec(url.pathname);
     const memory = /^\/agent\/memory\/([^/]+)\/(approve|pin|delete)$/.exec(url.pathname);
     let endpoint, body, result, receiptEntity;
@@ -315,10 +359,17 @@ export async function handleAgentHtml(req, res, url, api) {
       }
       if (operation === 'comments') body = { key: requireKey(values), body: values.body };
     } else if (agent) {
-      operation = agent[2] === 'remote' ? 'remote' : 'message'; entityId = decodeWebSegment(agent[1]);
-      returnTo = operation === 'remote' ? agentPath(entityId) : agentMessages(entityId); endpoint = `agents/${encodeEntitySegment(entityId)}/${agent[2]}`;
+      operation = agent[2] === 'messages' ? 'message' : agent[2]; entityId = decodeWebSegment(agent[1]);
+      returnTo = operation === 'message' ? agentMessages(entityId) : agentPath(entityId); endpoint = `agents/${encodeEntitySegment(entityId)}/${agent[2]}`;
       values = await readForm(req);
-      if (operation === 'remote') {
+      if (operation === 'secrets-policy') {
+        // The shared Web API handles revision fencing and policy auditing for both consoles.
+        const { expectedRevision } = exactRevision(values);
+        requireValue(expectedRevision !== undefined && ['save', 'clear'].includes(values.operation) &&
+          Object.keys(values).every(field => ['key', 'operation', 'expectedRevision', ...secretsPolicyFields.map(([name]) => name)].includes(field)),
+        'invalid_form', 'Invalid secrets policy form');
+        body = { key: requireKey(values), expectedRevision, secretsPolicy: values.operation === 'clear' ? null : parseSecretsPolicyInputs(values) };
+      } else if (operation === 'remote') {
         requireValue(Object.keys(values).every(field => ['key', 'enabled'].includes(field)) && ['true', 'false'].includes(values.enabled),
           'invalid_form', 'Matrix access requires a boolean enabled value');
         body = { key: requireKey(values), enabled: values.enabled === 'true' };
@@ -367,6 +418,18 @@ export async function handleAgentHtml(req, res, url, api) {
     const message = readableError(error);
     const target = new URL(returnTo, 'http://relay');
     let data = { title: 'Request failed', endpoint: '/api/board', state: { code: error instanceof RelayError ? error.code : 'internal_error', message }, content: '' };
+    if (operation === 'secrets-policy' || url.pathname === '/agent/secrets') {
+      const safeTarget = operation === 'secrets-policy' && entityId ? new URL(agentPath(entityId), 'http://relay') : new URL('/agent/secrets', 'http://relay');
+      const safeMessage = error.code === 'stale_revision' ? 'The agent changed. Review the current policy and try again.' :
+        error.code === 'maintenance' ? 'Backend maintenance is active. Writes are unavailable.' : status < 500 ?
+          (operation === 'secrets-policy' ? 'The secrets policy could not be saved. Check the revision and policy fields.' : 'Invalid secrets filters.') : 'Secrets view is unavailable.';
+      data.state.message = safeMessage;
+      if (operation === 'secrets-policy' && entityId) {
+        try { data = await view(api, req, safeTarget.pathname, safeTarget.searchParams); }
+        catch { /* Do not reflect the rejected form or a missing agent. */ }
+      }
+      return page(req, res, safeTarget, status, { ...data, error: { status, message: safeMessage } });
+    }
     if (operation.startsWith('memory-')) {
       return page(req, res, target, status, { ...data, endpoint: '/api/memories', error: { status, message } });
     }

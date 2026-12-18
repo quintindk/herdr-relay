@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { parseArgs, promisify } from 'node:util';
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { requireValue } from '../../src/protocol.mjs';
+import { RelayError, requireValue } from '../../src/protocol.mjs';
 import { nativeAdministrationGroups, nativeCliCollections, nativeCliInvocation, executionCliInvocation, readOnlyCliInvocation } from '../../src/native-cli-surface.mjs';
 import { workerConnection, workerContextPath } from './worker-context.mjs';
 import { supportingInput, humanInput, humanSource } from './native-input.mjs';
@@ -62,9 +62,84 @@ export async function runRelayCli(input, dependencies) {
   } }, fail => runCli(input, dependencies, fail));
 }
 
+// These commands need the terminal operator, not a chat-borrowed operator credential.
+function forbidSecretCli(args) {
+  requireValue(!(args[0] === 'secrets' || args[0] === 'native' && args[1] === 'secret'),
+    'secret_cli_forbidden', 'Run secrets commands directly in an owner terminal', 403);
+}
+
+const commandLimit = 128 * 1024;
+const invalidEnvelope = () => new RelayError('invalid_request', 'Native command requires one readable JSON command object', 400);
+
+function readCommandFile(path) {
+  // Use one bounded read of a regular file. Do not block on a FIFO or let the
+  // CLI open a different file after this one has been inspected.
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw invalidEnvelope();
+    const bytes = Buffer.alloc(commandLimit + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+    if (length > commandLimit) throw invalidEnvelope();
+    return bytes.toString('utf8', 0, length);
+  } finally { closeSync(fd); }
+}
+
+function inspectCommand(args, payload, directory) {
+  if (args[0] !== 'native') return null;
+  let parsed;
+  try {
+    // These are the only options that can reach the native command dispatcher.
+    // Parse positionals as the terminal CLI does, including a `--` terminator.
+    parsed = parseArgs({ args: args.slice(1), allowPositionals: true, tokens: true,
+      options: { context: { type: 'string' }, file: { type: 'string' }, help: { type: 'boolean' } } });
+  } catch {
+    if (args[1] === 'command') throw invalidEnvelope();
+    return null;
+  }
+  if (parsed.positionals[0] !== 'command') return null;
+  const files = parsed.tokens.filter(token => token.kind === 'option' && token.name === 'file');
+  // Without a file there is no envelope to inspect and no command can be sent.
+  if (!files.length && parsed.positionals.length === 1 && payload === undefined) return null;
+  const inspect = text => {
+    let envelope;
+    try {
+      if (typeof text !== 'string' || Buffer.byteLength(text) > commandLimit) throw invalidEnvelope();
+      envelope = JSON.parse(text);
+    } catch { throw invalidEnvelope(); }
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) throw invalidEnvelope();
+    requireValue(!(envelope.action === 'agent.lifecycle' && envelope.payload && typeof envelope.payload === 'object' &&
+      Object.hasOwn(envelope.payload, 'secretsPolicy')), 'secret_cli_forbidden', 'Secret policy administration is terminal-only', 403);
+    return text;
+  };
+  let inline;
+  if (payload !== undefined) {
+    try { inline = JSON.stringify(payload); } catch { throw invalidEnvelope(); }
+    inspect(inline);
+  }
+  if (files.length !== 1 || parsed.positionals.length !== 1 || !files[0].value) throw invalidEnvelope();
+  const file = files[0];
+  let text;
+  if (file.value === '{payload}') {
+    if (inline === undefined) throw invalidEnvelope();
+    text = inline;
+  } else {
+    if (inline !== undefined) throw invalidEnvelope();
+    try { text = readCommandFile(resolve(directory ?? process.cwd(), file.value)); }
+    catch { throw invalidEnvelope(); }
+    inspect(text);
+  }
+  return { text, index: file.index + (file.inlineValue ? 1 : 2), inlineOption: file.inlineValue };
+}
+
 async function runCli({ args, directory, sessionId, operatorContextFile, workerContextFile, nodeConfigFile, stateDirectory, executionSource, agentReadSource, payload, timeout = 120000, signal }, { run = execute } = {}, fail) {
   requireValue(Array.isArray(args) && args.length > 0 && args.every(arg => typeof arg === 'string' && !arg.includes('\0')),
     'invalid_request', 'CLI arguments must be an array of strings, not a shell command');
+  forbidSecretCli(args);
   requireValue(nativeCliInvocation(args),
     'legacy_cli_not_supported', 'Use the native CLI: task and execution commands start with native');
   const terminator = args.indexOf('--'), optionEnd = terminator < 0 ? args.length : terminator;
@@ -75,19 +150,21 @@ async function runCli({ args, directory, sessionId, operatorContextFile, workerC
   requireValue(!executionSource || executionCliInvocation(args), 'execution_cli_scope',
     'Assigned CLI work supports reads and updates to its task', 403);
   requireValue(!agentReadSource || readOnlyCliInvocation(args), 'agent_cli_read_only', 'This turn has read-only CLI access', 403);
+  const command = inspectCommand(args, payload, directory);
   const scoped = Boolean(executionSource || agentReadSource);
   let scratch;
   const substitutions = { '{operator}': scoped ? undefined : operatorContextFile, '{worker}': workerContextFile,
     '{node-config}': scoped ? undefined : nodeConfigFile, '{payload}': undefined, '{session}': sessionId };
-  if (payload !== undefined) {
-    requireValue(args.includes('{payload}'), 'invalid_request', 'Use {payload} as the argument for --file');
-    scratch = mkdtempSync('/tmp/opencode/relay-cli-');
-    substitutions['{payload}'] = join(scratch, 'payload.json');
-    writeFileSync(substitutions['{payload}'], JSON.stringify(payload), { mode: 0o600, flag: 'wx' });
-  }
   let argv;
   try {
-    argv = args.map(arg => {
+    if (command || payload !== undefined) {
+      requireValue(command || args.includes('{payload}'), 'invalid_request', 'Use {payload} as the argument for --file');
+      scratch = mkdtempSync('/tmp/opencode/relay-cli-');
+      substitutions['{payload}'] = join(scratch, 'payload.json');
+      writeFileSync(substitutions['{payload}'], command?.text ?? JSON.stringify(payload), { mode: 0o600, flag: 'wx' });
+    }
+    argv = args.map((arg, index) => {
+      if (command?.index === index) return command.inlineOption ? `--file=${substitutions['{payload}']}` : substitutions['{payload}'];
       if (!Object.hasOwn(substitutions, arg)) return arg;
       requireValue(substitutions[arg], 'cli_context_unavailable', agentReadSource && arg === '{operator}'
         ? 'Omit --context or use {worker} for this read'
@@ -220,6 +297,7 @@ export function registerCliBridge(editor, ctx, dependencies = {}) {
   editor.add({ name: 'relay_cli', description: 'Run the native Relay CLI with an argv array. Task verbs start with native. Placeholders {operator}, {worker}, {node-config}, {payload}, and {session} resolve automatically.', options: { codemode: false },
     input: { type: 'object', properties: { args: { type: 'array', minItems: 1, items: { type: 'string' } }, payload: { type: 'object', additionalProperties: true }, timeout: { type: 'integer', minimum: 0 } }, required: ['args'], additionalProperties: false },
     async execute(input, context) {
+      forbidSecretCli(input.args);
       const readOnly = readOnlyCliInvocation(input.args);
       const connection = dependencies.connection ?? workerConnection;
       if (isHeadlessWorker(connection(ctx.options, context.sessionID))) requireValue(readOnly ||

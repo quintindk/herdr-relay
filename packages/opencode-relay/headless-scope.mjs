@@ -30,7 +30,8 @@ export async function headlessToolScope(ctx, context, { connection = workerConne
 }
 
 export async function syncHeadlessPermissions(ctx, context, scope, catalog) {
-  await ctx.session.update({ sessionID: context.sessionID, permissions: headlessSessionPermissions(scope, scope.permissions.mcp ? catalog.tools : []) });
+  await ctx.session.update({ sessionID: context.sessionID, permissions: headlessSessionPermissions(scope, scope.permissions.mcp ? catalog.tools : [],
+    { secretsPolicy: scope.secretsPolicy ?? null }) });
 }
 
 export function assertHeadlessEffect(scope, capability) {

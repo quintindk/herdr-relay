@@ -165,7 +165,12 @@ export function deleteStaleAgents(store, actor, { deleteAfterDays = DEFAULT_AGE_
   });
 }
 
+export function rejectLifecycleSecretsPolicy(payload) {
+  requireValue(!Object.hasOwn(payload, 'secretsPolicy'), 'forbidden', 'Use dedicated secret policy administration route instead of agent.lifecycle', 403);
+}
+
 export function applyAgentLifecycle(store, actor, p, { changed }) {
+  if (p) rejectLifecycleSecretsPolicy(p);
   store.ownerOnly(actor);
   requireValue(p && typeof p === 'object' && !Array.isArray(p) &&
     Object.keys(p).every(k => ['id', 'expectedRevision', 'pinned', 'ephemeral', 'archive', 'reactivate', 'memoryInject', 'memoryDomains'].includes(k)) &&

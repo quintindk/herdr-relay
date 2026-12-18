@@ -1,14 +1,16 @@
-import { agentName, canMessage, canToggleMatrix, canonicalMarkdown, closed, matrixStatus, parentTaskOptions, ref, sast, statuses } from './ui-format.js';
+import { agentName, auditDecisions, auditModes, canMessage, canToggleMatrix, canonicalMarkdown, closed, matrixStatus, parentTaskOptions,
+  parseSecretsPolicyInputs, ref, sast, secretsPolicyFields, secretsPolicyInputs, secretsUnavailable, secretValuesNotice, statuses } from './ui-format.js';
 import { encodeEntitySegment } from './entity-path.js';
 import { loadMemoryRange, memorySelection } from './memory-view.js';
 
 const $ = id => document.getElementById(id);
 const enc = encodeURIComponent;
 const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Johannesburg', timeStyle: 'medium', hourCycle: 'h23' });
-const tabs = ['Tasks', 'Agents', 'Inbox', 'Grants', 'Schedule', 'Memory'];
+const tabs = ['Tasks', 'Agents', 'Inbox', 'Grants', 'Schedule', 'Memory', 'Secrets'];
 const state = { tab: 'Tasks', selected: {}, filter: 'Open', grantSection: 'pending', includeDone: false, folded: new Set(),
   board: null, visible: [], panel: null, connection: 'CONNECTING', drafts: new Map(),
-  memory: { status: 'active', scope: '', kind: '', items: [], nextCursor: null, selectedItem: null, pending: false, error: null } };
+  memory: { status: 'active', scope: '', kind: '', items: [], nextCursor: null, selectedItem: null, pending: false, error: null },
+  secrets: { view: 'audit', mode: '', decision: '', items: [], nextCursor: null, pending: false, loaded: false, error: null } };
 const creationPanels = ['taskCreate', 'grantCreate', 'scheduleCreate', 'memoryCreate'];
 const memoryKinds = ['fact', 'preference', 'decision', 'person', 'thread'];
 const filters = { Open: task => !closed(task) || state.includeDone, Active: task => task.status === 'in_progress',
@@ -17,7 +19,8 @@ const attentionNames = { question: 'Question', review: 'Review', owner_message: 
 const rowTitle = item => item.title || item.entityId || item.id;
 const pretty = value => String(value ?? '—').replaceAll('_', ' ');
 const conditions = { in_progress: 't-active', blocked: 't-blocked', in_review: 't-review', done: 't-done', active: 't-done',
-  question: 't-blocked', review: 't-review', owner_message: 't-active', available: 't-done', busy: 't-active', offline: 't-blocked', proposed: 't-review' };
+  question: 't-blocked', review: 't-review', owner_message: 't-active', available: 't-done', busy: 't-active', offline: 't-blocked', proposed: 't-review',
+  allowed: 't-done', denied: 't-blocked', error: 't-blocked' };
 const selected = () => state.selected[state.tab];
 const getAgent = id => state.board.agents.find(agent => agent.id === id);
 const shortWorkspace = directory => directory?.split('/').filter(Boolean).at(-1) || 'No workspace';
@@ -78,7 +81,7 @@ function form(fields, label, submit, extras = [], draftScope = label, showResult
     const submitted = controls.map(({ key }) => [key, state.drafts.get(key)]);
     feedback('');
     try {
-      const data = await submit(Object.fromEntries(new FormData(el)));
+      const data = await submit(Object.fromEntries(new FormData(el, event.submitter)));
       for (const [key, draft] of submitted) if (state.drafts.get(key) === draft) state.drafts.delete(key);
       if (scope[0] === state.tab && scope[1] === selected() && scope[2] === state.panel) {
         if (showResult) { if (el.isConnected) showResult(data); return; }
@@ -152,6 +155,10 @@ function select(tab, id, focus = false) {
     invalidateMemory();
     Object.assign(state.memory, { items: [], nextCursor: null, selectedItem: null, error: null, pending: tab === 'Memory' && state.board.features?.operationalMemory });
   }
+  if (changedTab && (tab === 'Secrets' || state.tab === 'Secrets')) {
+    $('search').value = '';
+    clearSecrets(tab === 'Secrets');
+  }
   if (id && (changedTab || !state.visible.includes(id))) {
     const { tasks, inbox } = state.board;
     const task = tab === 'Tasks' && tasks.find(item => item.id === id);
@@ -177,6 +184,7 @@ function select(tab, id, focus = false) {
   else { highlight(); paintFleet(); }
   inspect();
   if (changedTab && tab === 'Memory') void refreshMemoryView();
+  if (changedTab && tab === 'Secrets') void refreshSecretsView();
   if (focus) $('inspector').focus();
 }
 function setPanel(name) {
@@ -279,16 +287,27 @@ function paintRows({ keepSelection = false, fallback } = {}) {
     });
     if (state.memory.nextCursor) rows.push(button('Load more memories', () => refreshMemoryView(state.memory.nextCursor), { className: 'memory-more' }));
   }
-  if (state.tab !== 'Memory' && !keepSelection && !state.visible.includes(selected())) state.selected[state.tab] = state.visible.includes(fallback) ? fallback : state.visible[0];
-  const empty = state.tab !== 'Memory' ? 'No matching records.' : !board.features?.operationalMemory ? 'Memory is unavailable on this backend.' :
-    state.memory.pending ? 'Loading memories…' : 'No matching memories.';
-  const loadError = state.tab === 'Memory' && state.memory.error;
+  if (state.tab === 'Secrets') {
+    const { items, view, nextCursor } = state.secrets;
+    rows = (view === 'metadata' ? items.filter(item => match(item.key, item.projectName)) : items).map(item => view === 'audit' ?
+      row(item, item.key, [auditAgent(item), item.origin, item.reason, sast(item.at)].filter(Boolean).join(' · '),
+        e('span', { className: 'secret-pills' }, pill(item.decision, item.decision), pill(item.mode))) :
+      row(item, item.key, [item.projectName, `${item.fields.length} ${item.fields.length === 1 ? 'field' : 'fields'}`].filter(Boolean).join(' · '),
+        e('span', { className: 'secret-pills' }, item.totpFields.length > 0 && pill('TOTP'), item.invalidFormat && pill('Invalid format', 'error'))));
+    if (nextCursor) rows.push(button('Load more audit records', () => refreshSecretsView(nextCursor), { className: 'memory-more' }));
+    if (!state.visible.includes(selected())) state.selected.Secrets = null;
+  }
+  if (!['Memory', 'Secrets'].includes(state.tab) && !keepSelection && !state.visible.includes(selected())) state.selected[state.tab] = state.visible.includes(fallback) ? fallback : state.visible[0];
+  const empty = state.tab === 'Memory' ? !board.features?.operationalMemory ? 'Memory is unavailable on this backend.' :
+    state.memory.pending ? 'Loading memories…' : 'No matching memories.' : state.tab === 'Secrets' ? !board.features?.secretsBroker ? secretsUnavailable :
+    state.secrets.pending ? 'Loading secrets…' : 'No matching records.' : 'No matching records.';
+  const loadError = state.tab === 'Memory' ? state.memory.error : state.tab === 'Secrets' && state.secrets.error;
   $('rows').replaceChildren(...rows, ...(state.visible.length ? [] : [loadError ? e('p', { className: 'empty', role: 'alert' }, loadError) : p(empty, 'empty')]));
   highlight();
 }
 function paint(options) {
   const values = counts();
-  $('views').replaceChildren(...tabs.map((tab, i) => button([tab, (tab !== 'Memory' || values[i] > 0) && pill(values[i], ['Inbox', 'Memory'].includes(tab) && values[i] ? 'blocked' : undefined)],
+  $('views').replaceChildren(...tabs.map((tab, i) => button([tab, tab !== 'Secrets' && (tab !== 'Memory' || values[i] > 0) && pill(values[i], ['Inbox', 'Memory'].includes(tab) && values[i] ? 'blocked' : undefined)],
     () => select(tab), { 'aria-current': state.tab === tab ? 'page' : undefined })));
   const control = (text, action, active) => button(text, action, { 'aria-pressed': active === undefined ? undefined : String(active) });
   let filterControls = [];
@@ -313,9 +332,27 @@ function paint(options) {
       filter('scope', 'Scope', [['', 'All'], 'owner', 'agent:*', 'domain:*', 'task:*']),
       filter('kind', 'Kind', [['', 'All'], ...memoryKinds]), button('+ Memory', () => setPanel('memoryCreate'), { id: 'memory-create', disabled: !memoryActionsAvailable() })];
   }
-  const search = $('search');
-  search.placeholder = state.tab === 'Memory' ? '/ Search memory…' : '/ Search tasks, agents, inbox…';
-  search.setAttribute('aria-label', state.tab === 'Memory' ? 'Search memory' : 'Search tasks, agents and inbox');
+  if (state.tab === 'Secrets' && state.board.features?.secretsBroker) {
+    const { view } = state.secrets;
+    filterControls = [['audit', 'Audit log'], ['metadata', 'Configured secrets']].map(([value, name]) =>
+      control(name, () => {
+        if (state.secrets.view === value) return;
+        state.secrets.view = value;
+        $('search').value = '';
+        clearSecrets(true);
+        paint(); inspect(); void refreshSecretsView();
+      }, view === value));
+    if (view === 'audit') for (const [name, label, values] of [['decision', 'Decision', auditDecisions], ['mode', 'Mode', auditModes.map(mode => [mode, mode])]]) {
+      const picker = field(name, label, { values: [['', 'All'], ...values], value: state.secrets[name] });
+      picker.addEventListener('change', event => { state.secrets[name] = event.target.value; queueSecrets(); });
+      filterControls.push(picker);
+    }
+  }
+  const search = $('search'), searchLabel = state.tab === 'Memory' ? 'Search memory' : state.tab !== 'Secrets' ? 'Search tasks, agents and inbox' :
+    state.secrets.view === 'audit' ? 'Exact key, agent name or agent:ID' : 'Search keys and projects';
+  search.placeholder = state.tab === 'Secrets' ? `/ ${searchLabel}…` : state.tab === 'Memory' ? '/ Search memory…' : '/ Search tasks, agents, inbox…';
+  search.setAttribute('aria-label', searchLabel);
+  search.disabled = state.tab === 'Secrets' && !state.board.features?.secretsBroker;
   $('filters').replaceChildren(...filterControls);
   $('user').hidden = !state.board.authenticatedUser;
   $('user').textContent = state.board.authenticatedUser || '';
@@ -449,12 +486,27 @@ function agentInspector({ agent, tasks, deletePreview, matrixGateway }, messages
     ['Revision', agent.revision], ['Binding', agent.bindingId], ['Conversation', agent.conversationId]]), matrix && p(`Matrix: ${matrix}`)),
   state.panel === 'rename' && form([field('name', 'New name', { value: agent.rawName, required: true, max: 256 })], 'Confirm rename', data => request(`${agentUrl(id)}/rename`, { name: data.name, expectedNameRevision: agent.nameRevision ?? 0 })),
   state.panel === 'agentDelete' && deletePreview.eligible && form([field('reason', 'Deletion reason', { required: true, max: 2000 })], 'Confirm delete', data => request(`${agentUrl(id)}/delete`, { ...data, expectedRevision: deletePreview.expectedRevision })),
+  secretsPolicyEditor(agent),
   section('Active tasks', tasks.length ? tasks.map(task => record(button(`${ref(task)} ${task.title}`, () => select('Tasks', task.id)))) : p('No active tasks.')),
   section('Messages', canMessage(agent) ? compose(agent) : p('Direct owner messaging requires a bound receiving chat.'),
     messages.slice(0, 20).map(message => record(e('strong', {}, message.subject || pretty(message.direction)), ' ', pill(message.state),
       p(`${message.id} · ${sast(message.createdAt)}`, 'small mono'), p(message.body), message.source === 'owner_message' && message.state === 'unread' &&
       button('Mark read', () => runRead({ id: `owner-message:${message.id}`, revision: message.revision })))),
     e('a', { href: `/agent/agents/${encodeEntitySegment(id)}/messages` }, 'Full agent message history'))];
+}
+function secretsPolicyEditor(agent) {
+  const policy = agent.secretsPolicy;
+  let pending;
+  const editor = () => form(secretsPolicyInputs(policy).map(({ name, label, value, textarea }) => field(name, label, { value, textarea, max: 8256 })),
+    'Save policy', data => {
+      const secretsPolicy = data.operation === 'clear' ? null : parseSecretsPolicyInputs(data);
+      const fingerprint = JSON.stringify(secretsPolicy);
+      if (pending?.fingerprint !== fingerprint) pending = { fingerprint, key: crypto.randomUUID() };
+      return request(`${agentUrl(agent.id)}/secrets-policy`, { expectedRevision: agent.revision, secretsPolicy, key: pending.key });
+    }, [e('button', { type: 'submit', name: 'operation', value: 'clear' }, 'Deny all (clear)'), button('Cancel', () => setPanel('secretsPolicy'))]);
+  return section('Secrets policy', policy ? meta(secretsPolicyFields.map(([name, label]) =>
+    [label, policy[name]?.length ? e('span', { className: 'secret-pills' }, policy[name].map(value => pill(value))) : '—'])) : p('Deny all'),
+  state.panel === 'secretsPolicy' ? editor() : button('Edit secrets policy', () => setPanel('secretsPolicy')));
 }
 async function runRead(item) {
   try { const data = await request(`${inboxUrl(item.id)}/read`, { expectedRevision: item.revision }); feedback(data.message); await reload(true); }
@@ -646,6 +698,81 @@ async function fetchMemories(cursor) {
 async function refreshMemoryView(cursor) {
   if (await fetchMemories(cursor)) { paintRows(); await inspect(); }
 }
+
+let secretsTimer, secretsRequest, metadataRevision = 0, loadedMetadataRevision = -1;
+const auditAgent = item => item.agentId ? agentName(getAgent(item.agentId) ?? { name: item.agentId }) : 'Owner CLI';
+const secretNames = names => names.join(', ') || '—';
+function invalidateSecrets() {
+  clearTimeout(secretsTimer);
+  secretsTimer = undefined;
+  secretsRequest?.abort();
+  secretsRequest = undefined;
+}
+function clearSecrets(pending = false) {
+  invalidateSecrets();
+  state.selected.Secrets = null;
+  Object.assign(state.secrets, { items: [], nextCursor: null, pending: pending && state.board.features?.secretsBroker, loaded: false, error: null });
+}
+function queueSecrets() {
+  if (state.secrets.view === 'metadata') { paintRows(); inspect(); return; }
+  clearSecrets(true);
+  paintRows(); inspect();
+  secretsTimer = setTimeout(() => { secretsTimer = undefined; void refreshSecretsView(); }, 150);
+}
+async function fetchSecrets(cursor, refreshMetadata = false) {
+  if (state.tab !== 'Secrets') return false;
+  if (!state.board.features?.secretsBroker) { clearSecrets(); return true; }
+  const { mode, decision, view, items, loaded } = state.secrets;
+  const revision = metadataRevision;
+  if (view === 'metadata' && loaded && loadedMetadataRevision === revision && !refreshMetadata) return true;
+  invalidateSecrets();
+  const controller = secretsRequest = new AbortController();
+  const signal = controller.signal;
+  let result;
+  try {
+    if (view === 'metadata') result = { ...await request('/api/secrets', undefined, signal), nextCursor: null, error: null };
+    else {
+      const params = new URLSearchParams();
+      if (mode) params.set('mode', mode);
+      if (decision) params.set('decision', decision);
+      const q = $('search').value.trim();
+      if (q.startsWith('agent:')) params.set('agentId', q.slice(6).trim());
+      else if (q) {
+        const agent = state.board.agents.find(agent => agent.id === q || agentName(agent)?.toLowerCase() === q.toLowerCase());
+        params.set(agent ? 'agentId' : 'key', agent?.id ?? q);
+      }
+      result = await loadMemoryRange((pageCursor, limit) => {
+        const page = new URLSearchParams(params);
+        page.set('limit', limit);
+        if (pageCursor) page.set('cursor', pageCursor);
+        return request(`/api/secrets/audit?${page}`, undefined, signal);
+      }, { items, cursor, selectedId: state.selected.Secrets, signal, scanForSelection: true, label: 'Audit' });
+    }
+  } catch (error) { result = { items: [], nextCursor: null, error: error.message || 'Could not load secret metadata.' }; }
+  if (signal.aborted) return false;
+  secretsRequest = undefined;
+  const id = state.selected.Secrets;
+  if (view === 'metadata') {
+    loadedMetadataRevision = revision;
+    const previous = items.find(item => item.id === id);
+    state.selected.Secrets = previous && result.items.some(item => item.id === id && item.key === previous.key) ? id : null;
+  } else state.selected.Secrets = memorySelection(result.items, id);
+  Object.assign(state.secrets, { ...result, pending: false, loaded: true });
+  return true;
+}
+async function refreshSecretsView(cursor) {
+  if (await fetchSecrets(cursor)) { paintRows(); await inspect(); }
+}
+function secretsInspector(item) {
+  if (!item) return [p('Select a record to inspect it.', 'empty')];
+  return state.secrets.view === 'metadata' ? [e('h1', {}, item.key), p(secretValuesNotice),
+    meta([['Key', item.key], ['Project', item.projectName], ['Field names', secretNames(item.fields)], ['Allowed origins', secretNames(item.allowedOrigins)],
+      ['TOTP fields', secretNames(item.totpFields)], ['Has note', item.hasNote ? 'Yes' : 'No'], ['Format status', item.invalidFormat ? 'Invalid format' : 'Valid']])] :
+    [e('h1', {}, item.key), pill(item.decision, item.decision),
+      meta([['ID', item.id], ['Timestamp (SAST)', sast(item.at)], ['Actor', `${item.actorType}: ${item.actorId}`], ['Agent', auditAgent(item)],
+        ['Node', item.nodeId], ['Secret key', item.key], ['Project', item.project], ['Mode', item.mode], ['Fields', secretNames(item.fields)],
+        ['Origin', item.origin], ['Reason', item.reason], ['Decision', item.decision]])];
+}
 function memoryEditor(item) {
   const counter = e('span', { className: 'small mono', 'aria-live': 'polite' });
   const editor = form([
@@ -725,6 +852,7 @@ async function inspect() {
     } else if (state.tab === 'Inbox') result = inboxInspector(state.board.inbox.find(item => item.id === id));
     else if (state.tab === 'Grants') result = grantInspector(state.board.grants[state.grantSection].find(item => item.id === id));
     else if (state.tab === 'Memory') result = memoryInspector(state.memory.items.find(item => item.id === id) ?? state.memory.selectedItem);
+    else if (state.tab === 'Secrets') result = secretsInspector(state.secrets.items.find(item => item.id === id));
     else {
       const item = await request(scheduleUrl(id));
       if (epoch !== inspection) return;
@@ -737,7 +865,7 @@ async function inspect() {
   } catch (error) { if (epoch === inspection) dock.replaceChildren(p(error.message, 'empty')); }
 }
 let refreshSeq = 0, forcedRefresh = 0, refreshAfterForce = false;
-async function reload(force = false) {
+async function reload(force = false, refreshMetadata = false) {
   if (!force && forcedRefresh) { refreshAfterForce = true; return; }
   const seq = ++refreshSeq;
   if (force) forcedRefresh = seq;
@@ -746,6 +874,7 @@ async function reload(force = false) {
     if (seq !== refreshSeq) return;
     state.board = board;
     if (state.tab === 'Memory') await fetchMemories();
+    if (state.tab === 'Secrets') await fetchSecrets(undefined, refreshMetadata);
     if (seq !== refreshSeq) return;
     const dock = $('inspector');
     const editing = state.panel || dock.querySelector('form[data-dirty], form[aria-busy="true"], [data-repair-preview]') ||
@@ -782,7 +911,13 @@ let refreshTimer;
 const onChange = () => { refreshTimer ??= setTimeout(() => { refreshTimer = undefined; reload(); }, 120); };
 events.addEventListener('open', () => { state.connection = 'LIVE'; connection(); onChange(); });
 events.addEventListener('error', () => { state.connection = navigator.onLine && events.readyState !== EventSource.CLOSED ? 'RECONNECTING' : 'OFFLINE'; connection(); });
-events.addEventListener('change', onChange);
+events.addEventListener('change', event => {
+  // Keep the invalidation across coalesced or deferred reloads, including when
+  // another audit change arrives while metadata is already being fetched.
+  try { if (JSON.parse(event.data)?.type === 'secret.audit') metadataRevision++; }
+  catch { /* Still refresh the board if the event payload is malformed. */ }
+  onChange();
+});
 events.addEventListener('presence', onChange);
 window.addEventListener('offline', () => { state.connection = 'OFFLINE'; connection(); });
 window.addEventListener('online', () => { if (state.connection !== 'LIVE') { state.connection = 'RECONNECTING'; connection(); } });
@@ -794,6 +929,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) onCh
 $('new-task').addEventListener('click', () => { if (state.board) setPanel('taskCreate'); });
 $('search').addEventListener('input', () => { if (state.board) {
   if (state.tab === 'Memory') queueMemory();
+  else if (state.tab === 'Secrets') queueSecrets();
   else { state.panel = null; paintRows(); inspect(); }
 } });
 document.addEventListener('keydown', event => {
@@ -802,7 +938,7 @@ document.addEventListener('keydown', event => {
   if (!state.board || event.metaKey || event.ctrlKey || event.altKey) return;
   if (key === 'escape') {
     if (state.panel) { state.panel = null; inspect(); $('inspector').focus(); }
-    else if ($('search').value) { $('search').value = ''; if (state.tab === 'Memory') queueMemory(); else { paintRows(); inspect(); } }
+    else if ($('search').value) { $('search').value = ''; if (state.tab === 'Memory') queueMemory(); else if (state.tab === 'Secrets') queueSecrets(); else { paintRows(); inspect(); } }
     $('search').blur();
     return;
   }
@@ -816,8 +952,8 @@ document.addEventListener('keydown', event => {
   } else if (key === 'enter' && (event.target === document.body || event.target.closest('#rows'))) { event.preventDefault(); $('inspector').focus(); }
   else if (key === ' ' && tab === 'Tasks' && id && (event.target === document.body || event.target.closest('#rows'))) { event.preventDefault(); fold(id); }
   else if (key === '/') { event.preventDefault(); $('search').focus(); }
-  else if (/^[1-6]$/.test(key)) select(tabs[Number(key) - 1]);
-  else if (key === 'r') reload();
+  else if (/^[1-7]$/.test(key)) select(tabs[Number(key) - 1]);
+  else if (key === 'r') reload(false, true);
   else if (tab === 'Tasks' && key === 'h') toggleDone();
   else if (tab === 'Tasks' && key === 'a' && id) setPanel('assign');
   else if (tab === 'Tasks' && key === 's' && id) setPanel('status');
