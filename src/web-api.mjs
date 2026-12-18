@@ -16,6 +16,9 @@ import { previewCron } from './cron-schedule.mjs';
 import { interactiveRepairPreview } from './interactive-repair.mjs';
 import { decodeEntitySegment } from './web/entity-path.js';
 import { handleMemoryRequest, memoryRoute } from './memory-api.mjs';
+import { secretProjectName } from './secrets-policy.mjs';
+import { handleSecretsRequest, setAuditedAgentSecretsPolicy } from './secrets-api.mjs';
+import { secretMetadata, secretAuditMetadata } from './secrets-metadata.mjs';
 
 const collections = new Set(['task', 'task_attachment', 'comment', 'agent', 'node', 'schedule', 'question', 'execution', 'occurrence',
   'notification', 'owner_message', 'monitor_result', 'headless_setup', 'provision_grant', 'headless_grant', 'task_reference_grant',
@@ -26,6 +29,11 @@ const active = execution => !['completed', 'cancelled', 'failed', 'rejected'].in
 const finished = task => ['done', 'cancelled'].includes(task.status);
 const truthy = value => ['1', 'true'].includes(value);
 const pick = (body, fields) => Object.fromEntries(fields.filter(field => Object.hasOwn(body, field)).map(field => [field, body[field]]));
+function secretsQuery(params, fields) {
+  requireValue([...params.keys()].every(name => fields.includes(name) && params.getAll(name).length === 1),
+    'invalid_query', 'Unsupported or repeated secrets query parameter');
+  return Object.fromEntries(params);
+}
 function mutationIdentity(prefix, scope, key) {
   if (key === undefined) return { id: `${prefix}_${randomUUID()}`, key: randomUUID() };
   requireValue(validKey(key), 'invalid_key', 'Use a bounded non-empty idempotency key');
@@ -69,10 +77,10 @@ async function readJson(req) {
 // These calls never leave the process. In particular the Grants transport uses
 // the store's root-owner authority directly. There is no browser or synthetic
 // parent credential to mint a grant_approval token against.
-export function createBoardTransport(store, { matrixGateway = false, memoryStore } = {}) {
+export function createBoardTransport(store, { matrixGateway = false, memoryStore, secretsProvider, secretsAudit } = {}) {
   const owner = { type: 'user', id: store.owner };
   const info = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner, version: releaseVersion,
-    features: { ...features, matrixGateway: Boolean(matrixGateway), operationalMemory: Boolean(memoryStore) } };
+    features: { ...features, matrixGateway: Boolean(matrixGateway), operationalMemory: Boolean(memoryStore), secretsBroker: Boolean(secretsProvider) } };
   const api = async (method, path, body) => {
     // Native board calls are trusted, in-process native paths, not web URLs.
     // Split without WHATWG normalisation and use the native URI encoding here.
@@ -82,6 +90,10 @@ export function createBoardTransport(store, { matrixGateway = false, memoryStore
       const url = new URL(path, 'http://relay');
       requireValue(url.pathname === pathname, 'invalid_request', 'Invalid memory path');
       return handleMemoryRequest({ store, memoryStore, actor: owner, url, method, readJson: async () => body });
+    }
+    if (method === 'GET' && ['/v1/secrets', '/v1/secrets/audit'].includes(pathname)) {
+      const url = new URL(path, 'http://relay');
+      return handleSecretsRequest({ store, secretsBroker: secretsProvider, secretsAudit, actor: owner, url, method });
     }
     if (method === 'POST' && path === '/v1/commands') return store.command(owner, body);
     if (method === 'POST' && path === '/v1/interactive-repair-preview') return interactiveRepairPreview(store, owner, body);
@@ -191,8 +203,8 @@ async function downloadAttachment(store, res, attachment, inline) {
   await pipeAttachmentDownload(Readable.from(chunks), res);
 }
 
-export function createWebApi({ store, maintenanceFile, matrixGateway, memoryStore }) {
-  const { board, owner } = createBoardTransport(store, { matrixGateway, memoryStore });
+export function createWebApi({ store, maintenanceFile, matrixGateway, memoryStore, secretsProvider, secretsAudit }) {
+  const { board, owner } = createBoardTransport(store, { matrixGateway, memoryStore, secretsProvider, secretsAudit });
   const readBoard = () => board.read();
   function memoryFilters(params) {
     const scope = params.get('scope') || undefined, kind = params.get('kind') || undefined, pin = params.get('pinnedOnly');
@@ -332,6 +344,23 @@ export function createWebApi({ store, maintenanceFile, matrixGateway, memoryStor
           ...(authenticatedUser ? { authenticatedUser } : {}) };
       } else if (collection === 'memories' && memoryStore) {
         result = readMemories(params, id);
+      } else if (collection === 'secrets' && (!id || id === 'audit')) {
+        store.ownerOnly(owner);
+        requireValue(secretsProvider && (id !== 'audit' || secretsAudit), 'secrets_unavailable', 'Secrets broker is not enabled', 503);
+        if (id === 'audit') {
+          const { limit, ...filters } = secretsQuery(params, ['agentId', 'key', 'mode', 'decision', 'limit', 'cursor']);
+          requireValue(limit === undefined || /^\d+$/.test(limit), 'invalid_query', 'Invalid audit limit');
+          const page = secretsAudit.list({ ...filters, limit: limit === undefined ? undefined : Number(limit) });
+          result = { items: page.items.map(secretAuditMetadata), nextCursor: page.nextCursor };
+        } else {
+          const { project } = secretsQuery(params, ['project']);
+          requireValue(project === undefined || secretProjectName(project), 'invalid_query', 'Invalid secret project filter');
+          let items;
+          try { items = await secretsProvider.listMetadata(); }
+          catch { throw new RelayError('secrets_unavailable', 'Secret metadata is temporarily unavailable', 503); }
+          result = { items: items.filter(item => project === undefined || item.projectId === project || item.projectName === project)
+            .map(secretMetadata) };
+        }
       } else if (collection === 'tasks') {
         result = id ? await taskDetail(getTask(id)) : listTasks((await boardRead()).tasks, params);
       } else if (collection === 'agents') {
@@ -339,7 +368,7 @@ export function createWebApi({ store, maintenanceFile, matrixGateway, memoryStor
         if (id) {
           const agent = data.agents.find(agent => agent.id === id);
           requireValue(agent, 'not_found', 'Unknown agent', 404);
-          result = { agent, matrixGateway: data.matrixGateway, tasks: data.tasks.filter(task => task.assigneeAgentId === id),
+          result = { agent: { ...agent, secretsPolicy: agent.secretsPolicy ?? null }, matrixGateway: data.matrixGateway, tasks: data.tasks.filter(task => task.assigneeAgentId === id),
             schedules: data.routines.filter(schedule => schedule.targetAgentId === id), deletePreview: await board.prepareAgentDelete({ agentId: id }) };
         } else result = { matrixGateway: data.matrixGateway, items: data.agents.filter(agent => ['nodeId', 'mode', 'availability'].every(field => !params.get(field) ||
           agent[field] === params.get(field) || field === 'availability' && agent.reportedAvailability === params.get(field))) };
@@ -359,7 +388,16 @@ export function createWebApi({ store, maintenanceFile, matrixGateway, memoryStor
     } else if (method === 'POST' && !attachmentId && !content) {
       const key = randomUUID();
       requireValue(!webMaintenance(maintenanceFile), 'maintenance', 'Backend maintenance is active', 503);
-      if (collection === 'memories' && memoryStore) {
+      if (collection === 'agents' && id && operation === 'secrets-policy') {
+        requireValue(Object.keys(body).every(field => ['key', 'expectedRevision', 'secretsPolicy'].includes(field)) && Object.hasOwn(body, 'secretsPolicy'),
+          'invalid_request', 'Supply a secrets policy or null');
+        const { expectedRevision, secretsPolicy } = body;
+        const identity = mutationIdentity('agent', ['agent.secretsPolicy', id], body.key);
+        const payload = { id, expectedRevision, secretsPolicy };
+        const agent = store.mutate(owner, identity.key, 'web.agent.secrets_policy', payload,
+          () => setAuditedAgentSecretsPolicy(store, secretsAudit, owner, payload), { emitEvent: false });
+        result = { id: agent.id, revision: agent.revision, secretsPolicy: agent.secretsPolicy, message: secretsPolicy === null ? 'Secret access denied.' : 'Secrets policy saved.' };
+      } else if (collection === 'memories' && memoryStore) {
         if (!id && !operation) {
           requireValue(Object.keys(body).every(field => ['scope', 'key', 'kind', 'status', 'content', 'tags', 'pinned', 'expiresAt'].includes(field)),
             'invalid_request', 'Unsupported memory field');

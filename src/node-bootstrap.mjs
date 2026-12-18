@@ -17,7 +17,7 @@ function targetPolicy(store, nodeId, fallback) {
   catch { return fallback; }
 }
 
-export function authoriseOperator(store, actor, action, payload) {
+export function authoriseOperator(store, actor, action, payload, { requireDestinationPolicy = false } = {}) {
   if (!actor.scope) return;
   const scope = actor.scope;
   if (scope.kind === 'grant_approval') {
@@ -47,7 +47,7 @@ export function authoriseOperator(store, actor, action, payload) {
     if (action === 'agent.remote') requireValue(typeof payload.id === 'string' && payload.id.length <= 256 && payload.id.length > 0,
       'invalid_request', 'Exact bounded agent ID required');
     const agent = store.get('agent', payload.id, true, true);
-    const policy = action === 'agent.delete' ? nodeGrantPolicy(store, agent.nodeId) : targetPolicy(store, agent.nodeId, scope);
+    const policy = action === 'agent.delete' || requireDestinationPolicy ? nodeGrantPolicy(store, agent.nodeId) : targetPolicy(store, agent.nodeId, scope);
     requireValue(policy.mode === 'localUser' || canonicalDirectory(agent.directory) && withinRoots(agent.directory, policy.roots),
       'operator_scope_mismatch', 'Agent is outside the destination node trusted roots', 403);
   }

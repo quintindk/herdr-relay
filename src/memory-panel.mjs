@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
-import { nativeBoardTabs } from './grants-panel.mjs';
+import { nativeBoardTabLine } from './grants-panel.mjs';
 import { boardListPage, boardPageDelta, clampBoardOffset } from './board-keys.mjs';
 import { boardRowViewport } from './board-row-layout.mjs';
 import { appendBoardInput, BoardText, modalSize } from './board-text.mjs';
@@ -97,7 +97,7 @@ export function MemoryPanel({ board, offline, loaded, width, height, listMemorie
   const dialogKeys = dialog?.confirm ? 'Enter delete · Esc cancel' : 'a approve · p pin · x delete · PgUp/Dn · Esc close';
   const keysRows = dialog ? wrapBoardText(dialogKeys, cols).length : 0;
   const detailRows = Math.max(1, (frame?.height ?? 6) - 3 - keysRows - (notice ? 1 : 0));
-  const header = ['RELAY / MEMORY', nativeBoardTabs(board, offline, loaded).map(([id, title]) => id === 'memory' ? `[${title}]` : title).join('  '),
+  const header = ['RELAY / MEMORY', nativeBoardTabLine(board, offline, loaded, 'memory', width),
     `${statuses.map((label, i) => i === section ? `[${label}]` : label).join('  ')} · ${scope}`,
     page?.nextCursor ? `Showing ${items.length} of ${page.total}${canLoadMore ? ' · m more' : items.length >= rowCap ? ' · row limit reached; narrow the filters' : ''}` : null,
     offline ? 'OFFLINE · showing last known state' : null,

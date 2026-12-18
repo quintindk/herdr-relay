@@ -17,3 +17,19 @@ export const canonicalMarkdown = ({ task, comments }) => [
   '## Description', '', task.description ?? '', '', '## Comments', '',
   ...comments.flatMap(comment => [`### ${comment.sender?.name ?? 'Unknown'} · ${sast(comment.createdAt)}`, '', comment.body, '']),
 ].join('\n');
+export const auditModes = ['read', 'inject_exec', 'inject_fill', 'put', 'delete', 'list', 'policy'];
+export const auditDecisions = [['allowed', 'Allowed'], ['denied', 'Denied'], ['error', 'Error']];
+export const secretsUnavailable = 'Secrets broker is not enabled. Configure secrets.json on the backend to enable it.';
+export const secretValuesNotice = 'Secret values are never served to the Web Console.';
+export const secretsPolicyFields = [['projects', 'Projects'], ['inject', 'Inject patterns'], ['read', 'Read patterns'], ['deny', 'Deny patterns']];
+export const secretsPolicyInputs = policy => secretsPolicyFields.map(([name, label]) => {
+  const textarea = name === 'projects';
+  return { name, label: `${label} (${textarea ? 'one per line' : 'comma-separated'})`, textarea,
+    value: policy?.[name]?.join(textarea ? '\n' : ', ') ?? '' };
+});
+export const parseSecretsPolicyInputs = values => Object.fromEntries(secretsPolicyFields.flatMap(([name]) => {
+  const text = values[name] ?? '';
+  const entries = name === 'projects' ? text.split('\n').map(line => line.replace(/\r$/, '')).filter(line => line.trim().length > 0) :
+    text.split(',').map(entry => entry.trim()).filter(Boolean);
+  return entries.length ? [[name, entries]] : [];
+}));

@@ -82,7 +82,10 @@ test('keyed tools generate UUIDs and preserve caller keys; only provisioned chat
     tool: { transform: async fn => { fn({ add: tool => tools.set(tool.name, tool) }); return { dispose() {} }; } },
     rpc: { register: async () => ({ dispose() {} }) } });
   t.after(close);
-  for (const tool of tools.values()) assert.ok(!tool.input.required?.includes('key'), tool.name);
+  for (const tool of tools.values()) {
+    // These are Bitwarden lookup keys, not optional Relay idempotency keys.
+    assert.equal(tool.input.required?.includes('key') ?? false, ['relay_secret_browser_fill', 'relay_secret_get'].includes(tool.name), tool.name);
+  }
   const context = { sessionID: 'session', messageID: 'assistant' }, invoke = (name, input) => tools.get(name).execute(input, context);
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   await invoke('relay_owner_message', { body: 'Ready' });

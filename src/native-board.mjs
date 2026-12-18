@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { secretMetadata, secretAuditMetadata } from './secrets-metadata.mjs';
 import { recordOperationMetric, withSpan } from './telemetry.mjs';
 import { digest, requireValue, validKey } from './protocol.mjs';
 import { validateMatrixUsername } from './matrix-identity.mjs';
@@ -139,8 +140,9 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
   const readBoard = async signal => {
     const { tasks, agents, nodes, schedules, inbox, attention, info, grants, nodePolicies, headless_setups } = await load(signal);
     return { companies: [{ id: 'native', name: 'Relay' }], projects: [], nodes, routines: schedules.map(s => routine(s, agents, headless_setups)),
-      info: { features: { matrixGateway: Boolean(info.features?.matrixGateway), operationalMemory: Boolean(info.features?.operationalMemory) } },
+      info: { features: { matrixGateway: Boolean(info.features?.matrixGateway), operationalMemory: Boolean(info.features?.operationalMemory), secretsBroker: Boolean(info.features?.secretsBroker) } },
       memoryAvailable: Boolean(info.features?.operationalMemory),
+      secretsAvailable: Boolean(info.features?.secretsBroker),
       inbox, grants, grantsAvailable: !!info.features?.grantsManagement, collaborationAvailable: !!info.features?.boundedCollaboration,
       interactiveRecoveryAvailable: !!info.features?.interactiveRecovery, agentRenamingAvailable: !!info.features?.agentRename,
       agentDeletionAvailable: !!info.features?.agentDeletion, scheduleManagementAvailable: !!info.features?.humanScheduleManagement, nodePolicies,
@@ -152,6 +154,15 @@ export function nativeBoard(api, { decisionJournal, localNodeId, localInstanceId
   };
   const board = {
     ...nativeBoardLifecycle(api, { decisionJournal, all }),
+    async listSecrets({ project } = {}) {
+      const { items } = await api('GET', project === undefined ? '/v1/secrets' : `/v1/secrets?${new URLSearchParams({ project })}`);
+      return { items: items.map(secretMetadata) };
+    },
+    async listSecretAudit({ agentId, key, mode, decision, limit, cursor } = {}) {
+      const params = new URLSearchParams(Object.entries({ agentId, key, mode, decision, limit, cursor }).filter(([, value]) => value !== undefined));
+      const page = await api('GET', `/v1/secrets/audit${params.size ? `?${params}` : ''}`);
+      return { items: page.items.map(secretAuditMetadata), nextCursor: typeof page.nextCursor === 'string' ? page.nextCursor : null };
+    },
     listMemories({ scope, scopes, kind, status, pinnedOnly, cursor, limit } = {}) {
       const params = new URLSearchParams(Object.entries({ scope, scopes, kind, status, pinnedOnly, cursor, limit }).filter(([, value]) => value !== undefined));
       return api('GET', `/v1/memories?${params}`);

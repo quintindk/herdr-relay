@@ -24,6 +24,7 @@ import { executionCliInvocation, readOnlyCliInvocation, nativeCliCollections } f
 import { attachTaskFile, listTaskAttachments, downloadTaskAttachment, detachTaskAttachment } from './task-attachments-cli.mjs';
 import { withinRoots } from './interactive-contract.mjs';
 import { memoryHelp, nativeMemoryCli } from './native-memory-cli.mjs';
+import { nativeSecretCli, secretHelp } from './native-secret-cli.mjs';
 
 function executionFileScope(context, contextPath) {
   const active = process.env.RELAY_CLI_WORKSPACE_DIR ? resolve(process.env.RELAY_CLI_WORKSPACE_DIR) : undefined;
@@ -83,6 +84,7 @@ export const nativeHelp = `herdr-relay native (Tasks and Collaboration)
     Run results go to the Inbox and the online requester.
   work read|submit|ask|... --context WORKER_JSON --execution ID --run ID [--key KEY] [--file PAYLOAD_JSON]
 ${memoryHelp}
+${secretHelp}
   board [--context OWNER_JSON] [--json]  [Tasks, Agents, Inbox, Grants, Schedules]
   command --file COMMAND_JSON  [advanced native {key,action,payload}]
 Set --context or RELAY_NATIVE_CONTEXT for backend commands.
@@ -99,6 +101,7 @@ Run-now for an existing native cron is not implemented. Use an explicit executio
 Pause must be acknowledged by the owner node. Already admitted work is not interrupted.`;
 
 export async function main(args) {
+  if (args[0] === 'secret') return nativeSecretCli(args.slice(1));
   requireValue(process.env.RELAY_CLI_READ_ONLY !== '1' || readOnlyCliInvocation(['native', ...args]),
     'agent_cli_read_only', 'Enrolled read-only CLI scope cannot perform mutations or lifecycle administration', 403);
   requireValue(!process.env.RELAY_CLI_EXECUTION_ID || executionCliInvocation(['native', ...args]),
@@ -308,6 +311,7 @@ export async function main(args) {
         const { watchTaskBoardInk } = await import('./task-board-ink.mjs');
         await watchTaskBoardInk(board.read, { inspectTask: board.inspectTask, detailTask: board.detailTask, detailRoutine: board.detailRoutine,
           listMemories: board.listMemories, searchMemories: board.searchMemories, approveMemory: board.approveMemory, pinMemory: board.pinMemory, deleteMemory: board.deleteMemory,
+          listSecrets: board.listSecrets, listSecretAudit: board.listSecretAudit,
           detailAgent: board.detailAgent, statusTask: board.statusTask, reviewTask: board.reviewTask, detailInbox: board.detailInbox,
            decideInbox: board.decideInbox, markInboxRead: board.markInboxRead, pendingDecisions: board.pendingDecisions, dispatchTask: board.dispatchTask,
            prepareHandback: board.prepareHandback, handbackTask: board.handbackTask,

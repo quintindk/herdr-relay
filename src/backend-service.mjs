@@ -21,6 +21,10 @@ import { NodeStreamHub, NODE_STREAM_BODY_LIMIT, validateNodeStreamBatch } from '
 import { startWebConsole } from './web-server.mjs';
 import { isClosedMemoryTask, MemoryStore } from './memory-store.mjs';
 import { handleMemoryRequest, memoryRoute } from './memory-api.mjs';
+import { loadSecretsConfig } from './secrets-config.mjs';
+import { createSecretsProvider } from './secrets-provider.mjs';
+import { SecretsAudit } from './secrets-audit.mjs';
+import { handleSecretsRequest } from './secrets-api.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseBackendRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan, withSpanSync } from './telemetry.mjs';
 
@@ -30,11 +34,13 @@ const equal = (a, b) => {
 };
 
 export async function startBackend({ database, userId = 'owner', port = 0, webPort = null, webAllowedHosts, ingressKeys = [], maintenanceFile, blobDirectory,
-  ageOutIntervalMs = 5 * 60 * 1000, matrixConfig, memoryDatabase, memorySweepIntervalMs = 5 * 60_000 }) {
+  ageOutIntervalMs = 5 * 60 * 1000, matrixConfig, memoryDatabase, memorySweepIntervalMs = 5 * 60_000, secretsProvider, secretsAudit }) {
   const stateDir = database === ':memory:' ? null : dirname(resolve(database));
   const defaultMatrix = stateDir ? join(stateDir, 'matrix.json') : null;
   const matrixInput = matrixConfig ?? (defaultMatrix && existsSync(defaultMatrix) ? defaultMatrix : null);
   const matrix = matrixInput !== null && matrixInput !== false ? (await import('./matrix-config.mjs')).loadMatrixConfig(matrixInput) : null;
+  const secretsConfig = !secretsProvider && stateDir ? loadSecretsConfig(stateDir) : null;
+  const secretsBroker = secretsProvider ?? (secretsConfig?.enabled ? createSecretsProvider(secretsConfig) : null);
   const collect = telemetryEnabled();
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   const store = new BackendStore(database, { userId, blobDirectory });
@@ -88,7 +94,8 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       let result;
       if (req.method === 'GET' && url.pathname === '/v1/info') result = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner,
         version: releaseVersion, compatibility, maintenance,
-        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true, nodeEventStream: true, operationalMemory: true, matrixGateway: Boolean(matrixGateway) } };
+        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true, nodeEventStream: true, operationalMemory: true, secretsBroker: Boolean(secretsBroker), matrixGateway: Boolean(matrixGateway) } };
+      else if (url.pathname.startsWith('/v1/secrets')) result = await handleSecretsRequest({ store, secretsBroker, secretsAudit, actor, url, method: req.method, readJson });
       else if (memoryRoute.test(url.pathname)) result = await handleMemoryRequest({ store, memoryStore, actor, url, method: req.method, readJson });
       else if (req.method === 'GET' && url.pathname === '/v1/identity') result = { type: actor.type, id: actor.id,
         credentialId: actor.credentialId, scope: actor.scope ?? null, instanceId: store.instance };
@@ -124,7 +131,13 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
           (!url.searchParams.has('driverProtocol') || url.searchParams.get('driverProtocol') === '1'), 'invalid_query', 'Supported provisioning driver protocol required');
         result = interactiveAuthority(store, actor, decodeURIComponent(url.pathname.split('/')[3]), { driverProtocol: Number(url.searchParams.get('driverProtocol') ?? 0) });
       }
-      else if (req.method === 'GET' && /^\/v1\/headless_setups\/[^/]+\/authority$/.test(url.pathname)) result = headlessAuthority(store, actor, decodeURIComponent(url.pathname.split('/')[3]));
+      else if (req.method === 'GET' && /^\/v1\/headless_setups\/[^/]+\/authority$/.test(url.pathname)) {
+        result = headlessAuthority(store, actor, decodeURIComponent(url.pathname.split('/')[3]));
+        if (actor.type === 'node' && result.setup.nodeId === actor.id) {
+          const agent = store.get('agent', result.setup.agentId, false);
+          result.secretsPolicy = agent?.headlessSetupId === result.setup.id && agent.nodeId === actor.id ? agent.secretsPolicy ?? null : null;
+        }
+      }
       else if (req.method === 'GET' && url.pathname === '/v1/snapshot') result = store.snapshot(actor);
       else if (req.method === 'GET' && url.pathname === '/v1/task-identity') {
         requireValue([...url.searchParams.keys()].every(key => ['value', 'reference', 'scope'].includes(key)) &&
@@ -226,9 +239,10 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
           const { operation, ...payload } = body;
           if (operation === 'permissions') {
             requireValue(Object.keys(payload).every(key => ['executionId', 'runId'].includes(key)), 'invalid_headless_request', 'No connector scope overrides permitted');
-            const { setup, grant, execution } = headlessRunAuthority(store, actor, payload);
+            const { setup, grant, execution, agent } = headlessRunAuthority(store, actor, payload);
             result = { id: setup.id, sessionId: setup.sessionId, model: grant.model, permissions: grant.permissions, directory: grant.directory,
-              contract: grant.contract, capabilities: grant.capabilities ?? null, readiness: execution.id === headlessProbeId(setup) };
+              contract: grant.contract, capabilities: grant.capabilities ?? null, readiness: execution.id === headlessProbeId(setup),
+              secretsPolicy: agent.secretsPolicy ?? null };
           } else if (operation === 'references') result = headlessReferenceLookup(store, actor, payload);
           else {
             requireValue(Object.keys(payload).every(k => ['executionId', 'runId'].includes(k)), 'invalid_headless_request', 'Scope lookup takes no overrides');
@@ -289,13 +303,14 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
   });
   const closeStores = () => {
     unsubscribeMemory?.();
-    try { memoryStore?.close(); } finally { store.close(); }
+    try { secretsAudit?.close(); } finally { try { memoryStore?.close(); } finally { store.close(); } }
   };
   const pruneMemory = action => {
     try { action(); }
     catch { logTelemetry('error', 'backend.memory_prune_failed'); }
   };
   try {
+    if (secretsBroker) secretsAudit ??= new SecretsAudit({ stateDir });
     memoryStore = new MemoryStore({ stateDir, database: memoryDatabase });
     unsubscribeMemory = store.addEventListener(event => {
       if (event.type.startsWith('task.') && isClosedMemoryTask(event.data)) pruneMemory(() => memoryStore.pruneTask(event.data.id));
@@ -310,7 +325,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
     });
     if (webPort != null && webPort !== false) webConsole = await startWebConsole({ port: webPort, webAllowedHosts, store, streamHub, maintenanceFile,
-      memoryStore, matrixGateway: Boolean(matrixGateway) });
+      memoryStore, secretsProvider: secretsBroker, secretsAudit, matrixGateway: Boolean(matrixGateway) });
   } catch (error) {
     streamHub.close();
     try { await Promise.allSettled([matrixGateway?.close(), webConsole?.close(), server.listening && closeApi()]); }
@@ -331,7 +346,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
     pruneMemory(() => memoryStore.pruneClosedTasks(store.all('task').filter(isClosedMemoryTask).map(task => task.id)));
   }, memorySweepIntervalMs).unref() : null;
   let closing;
-  return { store, memoryStore, streamHub, matrixGateway, webConsole, webOrigin: webConsole?.origin ?? null,
+  return { store, memoryStore, secretsBroker, secretsAudit, streamHub, matrixGateway, webConsole, webOrigin: webConsole?.origin ?? null,
     origin: `http://127.0.0.1:${server.address().port}`, close: () => closing ??= (async () => {
     clearInterval(ageOutTimer);
     clearInterval(memorySweepTimer);

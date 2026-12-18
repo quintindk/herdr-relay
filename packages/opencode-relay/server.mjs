@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { HeadlessAccess, checkHeadlessAccess, inspectHeadlessConnections, nativeMcpTools } from './headless-access.mjs';
 import { registerMcpTools } from './headless-mcp.mjs';
 import { headlessToolScope, syncHeadlessPermissions } from './headless-scope.mjs';
-import { headlessNoticeTools } from '../../src/headless-permissions.mjs';
+import { headlessNoticeTools, headlessSecretTools } from '../../src/headless-permissions.mjs';
 import { portableHeadlessHistory } from './headless-history.mjs';
 import { registerHeadlessPermissionTools } from './headless-shell.mjs';
 import { waitHeadlessSetup } from '../../src/headless-setup-wait.mjs';
@@ -18,6 +18,8 @@ import { runResultNotificationsSchema } from '../../src/run-result-notifications
 import { interactiveScopeSchema } from '../../src/interactive-scope-schema.mjs';
 import { initTelemetry, normaliseNodeRoute, SPAN_KIND, telemetryEnabled, withSpan } from '../../src/telemetry.mjs';
 import { withPluginOperation } from './operation-telemetry.mjs';
+import { SECRET_REASON_CODES } from '../../src/secrets-audit.mjs';
+import { secretFieldPattern, secretKeyPattern } from '../../src/secrets-policy.mjs';
 
 const keyed = input => ({ ...input, key: input.key ?? randomUUID() });
 
@@ -76,6 +78,30 @@ function registerMemoryTools(editor, agent) {
         'invalid_request', 'Choose memory ID or scope and key');
       return agent(context, 'memory-delete', input);
     } });
+}
+
+function registerSecretTools(editor, agent) {
+  const project = { type: 'string', minLength: 1, maxLength: 128, pattern: '\\S' };
+  const field = { type: 'string', pattern: secretFieldPattern.source };
+  const key = { type: 'string', pattern: secretKeyPattern.source, not: { enum: ['.', '..'] } };
+  const reason = { type: 'string', enum: SECRET_REASON_CODES.filter(code => code !== 'unauthorised_actor') };
+  const flag = { type: 'boolean' };
+  const text = maxLength => ({ type: 'string', minLength: 1, maxLength, pattern: '\\S' });
+  const secret = { key, project, fields: { type: 'array', minItems: 1, maxItems: 64, items: field }, totp: flag };
+  for (const [operation, route, description, properties, required] of [
+    ['list', 'list', 'List secret metadata available to this agent.', { project }, []],
+    ['exec', 'exec', 'Run a command with secret fields in its environment and redact its output.', {
+      secrets: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'object', properties: secret, required: ['key'], additionalProperties: false } },
+      command: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string', minLength: 1, pattern: '^[^\\u0000]+$' } },
+      workdir: text(4096), timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000 }, reason,
+    }, ['secrets', 'command']],
+    ['browser_fill', 'browser-fill', 'Fill a secret field in an allowed HTTPS tab using local browser debugging.', {
+      key, project, field, selector: text(512), cdpUrl: text(2048), tabUrlContains: text(2048), clear: flag, submit: flag, totp: flag, reason,
+    }, ['key', 'field', 'selector']],
+    ['get', 'get', 'Read approved secret values into this conversation. Prefer blind exec or browser fill.', { ...secret, reason }, ['key', 'reason']],
+  ]) editor.add({ name: `relay_secret_${operation}`, description, options: { codemode: false },
+    input: { type: 'object', properties, required, additionalProperties: false },
+    execute: (input, context) => agent(context, `secret-${route}`, input, { timeoutMs: 300_000, signal: context?.signal }) });
 }
 
 const rpcSpan = (service, method) => ({ kind: SPAN_KIND.SERVER, attributes: { 'rpc.service': service, 'rpc.method': method } });
@@ -192,15 +218,16 @@ const plugin = {
         ]) editor.add({ name, description, options: { codemode: false }, input: { type: 'object', properties: {
           key: { type: 'string', minLength: 1 }, payload: { type: 'object', properties, required, additionalProperties: false },
         }, required: ['payload'], additionalProperties: false }, execute: (input, context) => worker(context, action, keyed(input)) });
-        const agent = (context, action, input) => withSpan('relay.tool.agent', {
+        const agent = (context, action, input, options) => withSpan('relay.tool.agent', {
           attributes: { 'relay.operation.name': telemetryEnabled() ? agentActionLabel(action) : undefined },
         }, async span => {
           const connection = workerConnection(ctx.options, context.sessionID);
           if (connection.sessionId !== context.sessionID) throw new Error('Agent tool belongs to another exact conversation');
           if (span.isRecording()) span.setAttribute('session.id', connection.sessionId);
-          return { content: JSON.stringify(await call(connection, 'POST', `/agent/${action}`, input)) };
+          return { content: JSON.stringify(await call(connection, 'POST', `/agent/${action}`, input, options)) };
         });
         registerMemoryTools(editor, agent);
+        registerSecretTools(editor, agent);
         editor.add({ name: 'relay_interactive_reconcile', description: 'Preview or apply interactive-input recovery for an execution.',
           options: { codemode: false }, input: { type: 'object', properties: { operation: { enum: ['preview', 'apply'] }, executionId: { type: 'string' },
             key: { type: 'string', maxLength: 100 }, previewHash: { type: 'string' } }, required: ['operation', 'executionId'], additionalProperties: false },
@@ -376,6 +403,8 @@ const plugin = {
           // Connector effects must go through the scoped bridge.
           for (const tool of catalog.tools) delete event.tools[tool.id];
           delete event.tools.shell;
+          const visibleSecrets = headlessSecretTools(scope);
+          for (const id of Object.keys(event.tools)) if (id.startsWith('relay_secret_') && !visibleSecrets.includes(id)) delete event.tools[id];
         }
         if (!scope.readiness) await injectOperationalMemory(connection, event);
         return;

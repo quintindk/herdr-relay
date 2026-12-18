@@ -229,7 +229,7 @@ test('Memory SPA is served under strict CSP and SSR supports create, filters, ap
   const spa = await f.get('/'), assets = await (await f.get('/assets/app.js')).text();
   assert.match(spa.headers.get('content-security-policy'), /script-src 'self'/);
   assert.doesNotMatch(spa.headers.get('content-security-policy'), /unsafe-inline/);
-  assert.match(await spa.text(), /1–6/);
+  assert.match(await spa.text(), /<kbd>1–7<\/kbd> views/);
   assert.match(assets, /'Schedule', 'Memory'/); assert.match(assets, /\/api\/memories/); assert.doesNotMatch(assets, /innerHTML/);
   const content = '<img src=x onerror=alert(1)> nebula';
   let reply = await f.form('/agent/memory', { scope: 'owner', kind: 'fact', content, status: 'proposed' });

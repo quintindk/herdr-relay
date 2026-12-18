@@ -24,13 +24,21 @@ export function withHeadlessWorkerTools(permissions) {
   return [...permissions, ...workerTools.filter(action => !explicit.has(action)).map(action => ({ action, resource: '*', effect: 'allow' }))];
 }
 
-export function headlessSessionPermissions(grant, mcpTools = []) {
+export function headlessSecretTools(grant, secretsPolicy = grant.secretsPolicy ?? null) {
+  if (grant.noticeOnly || grant.readiness) return [];
+  const hasInject = Boolean(secretsPolicy?.inject?.length), hasRead = Boolean(secretsPolicy?.read?.length);
+  return [...(hasInject || hasRead ? ['relay_secret_list'] : []), ...(hasRead ? ['relay_secret_get'] : []),
+    ...(hasInject ? ['relay_secret_browser_fill', ...(grant.permissions.shell === true ? ['relay_secret_exec'] : [])] : [])];
+}
+
+export function headlessSessionPermissions(grant, mcpTools = [], { secretsPolicy = grant.secretsPolicy ?? null } = {}) {
   if (grant.noticeOnly) return [{ action: '*', resource: '*', effect: 'deny' },
     ...headlessNoticeTools.map(action => ({ action, resource: '*', effect: 'allow' }))];
   const permissions = [{ action: '*', resource: '*', effect: 'deny' }, { action: 'read', resource: `${grant.directory}/${grant.contract}`, effect: 'allow' },
     ...(grant.contractFiles ?? []).map(f => ({ action: 'read', resource: `${grant.directory}/${f.path}`, effect: 'allow' }))];
-  const actions = ['relay_headless_permissions', 'relay_headless_scope', 'relay_mcp_tools', ...(grant.permissions.mcp ? ['relay_mcp_call', ...mcpTools.map(tool => tool.id)] : []),
-    ...(grant.permissions.shell ? ['relay_shell_call', 'shell'] : [])];
+  const actions = ['relay_headless_permissions', 'relay_headless_scope', 'relay_mcp_tools', ...headlessSecretTools(grant, secretsPolicy),
+    ...(grant.permissions.mcp ? ['relay_mcp_call', ...mcpTools.map(tool => tool.id).filter(id => !id.startsWith('relay_secret_'))] : []),
+    ...(grant.permissions.shell === true ? ['relay_shell_call', 'shell'] : [])];
   if (grant.capabilities) actions.push('relay_headless_capabilities',
     ...(grant.capabilities.taskActions.length ? ['relay_headless_task', 'relay_headless_reference_lookup'] : []),
     ...(grant.capabilities.artifacts ? ['relay_headless_artifacts'] : []));

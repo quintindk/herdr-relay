@@ -101,9 +101,15 @@ test('normalises route parameters, query strings and SQLite literals without lea
     ['/v1/provision_requests/p1/authority', '/v1/provision_requests/:id/authority'],
     ['/v1/headless_setups/h1/authority', '/v1/headless_setups/:id/authority'], ['/v1/messages/m1', '/v1/messages/:id'],
     ['/v1/owner_messages/m1', '/v1/owner_messages/:id'], ['/v1/commands', '/v1/commands'], ['/v1/tasks', '/v1/tasks'],
+    ['/v1/secrets?project=private', '/v1/secrets'], ['/v1/secrets/resolve', '/v1/secrets/resolve'],
+    ['/v1/secrets/audit?key=private', '/v1/secrets/audit'], ['/v1/secrets/private-key', '/v1/secrets/:id'],
     ['/v1/tasks/t1/malformed-secret', '<unknown route>'], ['/v1/secret-path', '<unknown route>'],
   ]);
   for (const [input, route] of cases) assert.equal(normaliseBackendRoute('GET', input), route, input);
+  assert.equal(normaliseBackendRoute('DELETE', '/v1/secrets/resolve'), '/v1/secrets/:id');
+  assert.equal(normaliseBackendRoute('PUT', '/v1/secrets/policy/private-agent'), '/v1/secrets/policy/:id');
+  assert.equal(safeName('PUT /v1/secrets/policy/private-agent'), 'PUT /v1/secrets/policy/:id');
+  assert.equal(safeName('DELETE /v1/secrets/audit'), 'DELETE /v1/secrets/:id');
   assert.equal(normaliseSql(` SELECT /* hidden */ some_name, 'hidden''value', x'bc23', 0xF000, 4e-7, 1_000, :longSecret, ?42, "private"\n-- hide\nFROM things`),
     `SELECT some_name, '?', '?', ?, ?, ?, ?, ?, "?" FROM things`);
   assert.equal(normaliseSql("SELECT 'unclosed and secret"), "SELECT '?'");

@@ -40,8 +40,9 @@ test('Memory is the sixth tab; filters, live search and confirmed actions work',
     await press(app, '\t'); assert.ok(frame(app).includes(`RELAY / ${label}`), frame(app));
   }
   assert.doesNotMatch(frame(app), /DOMAIN-PROPOSED/);
+  await press(app, '\t'); assert.match(frame(app), /RELAY \/ SECRETS/);
   await press(app, '\t'); assert.match(frame(app), /RELAY \/ TASKS/);
-  await press(app, '\x1b[Z'); assert.match(frame(app), /RELAY \/ MEMORY/);
+  await press(app, '\x1b[Z', '\x1b[Z'); assert.match(frame(app), /RELAY \/ MEMORY/);
   await press(app, '3'); assert.match(frame(app), /\[Pinned\]/); assert.match(frame(app), /TASK-ACTIVE/); assert.doesNotMatch(frame(app), /OWNER-ACTIVE/);
   await press(app, '\x1b[C', 'f'); assert.match(frame(app), /\[All\]/); assert.match(frame(app), /OWNER-ACTIVE/); assert.doesNotMatch(frame(app), /TASK-ACTIVE/);
   await press(app, 'f'); assert.match(frame(app), /AGENT-ACTIVE/);
@@ -59,7 +60,7 @@ test('Narrow Memory view pages within tall rows, keeps selection on refresh and 
   let memories = [row('TALL', { content: Array.from({ length: 28 }, (_, i) => `Line ${i}`).join('\n') }),
     ...Array.from({ length: 12 }, (_, i) => row(`ROW-${i}`, { scope: 'domain:infra', kind: 'decision' }))];
   const app = await mount(t, () => memories, { width: 34, height: 17 });
-  await press(app, '\x1b[Z');
+  await press(app, '\x1b[Z', '\x1b[Z');
   assert.match(frame(app), /RELAY \/ MEMORY/); assert.match(frame(app), /TALL/);
   await press(app, down, halfDown); assert.doesNotMatch(frame(app), /TALL/); assert.match(frame(app), /Line (1[0-9]|[6-9])/);
   await press(app, halfUp, up); assert.match(frame(app), /TALL/);
@@ -94,21 +95,21 @@ test('Board fetches Memory only on its tab, and list and search failures stay th
   for (let i = 0; i < 50 && !frame(app).includes('Task still visible'); i++) await tick();
   assert.match(frame(app), /Task still visible/);
   assert.deepEqual(reads, []);
-  await press(app, '\x1b[Z');
+  await press(app, '\x1b[Z', '\x1b[Z');
   assert.match(frame(app), /RELAY \/ MEMORY/);
   assert.match(frame(app), /Memory could not load: Memory endpoint unavailable/);
   assert.doesNotMatch(frame(app), /OFFLINE|No matching memories/);
-  await press(app, '\t');
+  await press(app, '\t', '\t');
   assert.match(frame(app), /Task still visible/);
   assert.doesNotMatch(frame(app), /Memory endpoint unavailable|OFFLINE/);
   assert.deepEqual(reads, ['/v1/memories?status=active&limit=100']);
   memoryFails = false;
-  await press(app, '\x1b[Z');
+  await press(app, '\x1b[Z', '\x1b[Z');
   assert.match(frame(app), /MEMORY-RECOVERED/);
   assert.deepEqual(reads, Array(2).fill('/v1/memories?status=active&limit=100'));
   await press(app, '/', 'needle', enter);
   await shows(app, /Memory could not load: Memory search unavailable/);
-  await press(app, '\t');
+  await press(app, '\t', '\t');
   assert.match(frame(app), /Task still visible/);
   assert.doesNotMatch(frame(app), /Memory search unavailable|OFFLINE/);
 });

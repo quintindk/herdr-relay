@@ -22,12 +22,12 @@ function protectRequest(req, allowedHosts) {
   requireValue(Boolean(actual) && actual === expected, 'cross_origin_forbidden', 'Cross-origin web console requests are not allowed', 403);
 }
 
-export async function startWebConsole({ port = 0, webAllowedHosts, store, streamHub, maintenanceFile, matrixGateway, memoryStore, rateLimitMax = 120,
+export async function startWebConsole({ port = 0, webAllowedHosts, store, streamHub, maintenanceFile, matrixGateway, memoryStore, secretsProvider, secretsAudit, rateLimitMax = 120,
   rateLimitWindowMs = 60000, keepaliveMs = 20000 } = {}) {
   requireValue([rateLimitMax, rateLimitWindowMs, keepaliveMs].every(value => Number.isSafeInteger(value) && value > 0),
     'invalid_config', 'Web console limits must be positive integers');
   const allowedHosts = new Set(allowedWebHosts(webAllowedHosts));
-  const api = createWebApi({ store, maintenanceFile, matrixGateway, memoryStore });
+  const api = createWebApi({ store, maintenanceFile, matrixGateway, memoryStore, secretsProvider, secretsAudit });
   const clients = new Set(), pending = new Map(), mutations = [];
   let broadcastTimer;
   const broadcast = payload => {
@@ -98,7 +98,7 @@ export async function startWebConsole({ port = 0, webAllowedHosts, store, stream
       if (res.destroyed || res.headersSent) return;
       const known = error instanceof RelayError, status = known ? error.status : 500;
       writeWebJson(res, status, { code: known ? error.code : 'internal_error',
-        message: known && status < 500 || error.code === 'maintenance' ? error.message : 'Web console request failed' },
+        message: known && (status < 500 || ['maintenance', 'secrets_unavailable'].includes(error.code)) ? error.message : 'Web console request failed' },
       { ...(!req.complete ? { Connection: 'close' } : {}), ...(status === 429 ? { 'Retry-After': String(Math.ceil(rateLimitWindowMs / 1000)) } : {}) });
     }
   });
@@ -110,6 +110,7 @@ export async function startWebConsole({ port = 0, webAllowedHosts, store, stream
   });
   const unsubscribe = store.addEventListener(onEvent);
   const unsubscribeMemory = memoryStore?.addEventListener(event => onEvent({ ...event, type: 'memory.changed' }));
+  const unsubscribeSecrets = secretsAudit?.addEventListener(({ at }) => onEvent({ type: 'secret.audit', entityId: 'secrets-audit', at }));
   const unsubscribePresence = store.addPresenceListener(onPresence);
   const keepalive = setInterval(() => broadcast(': keepalive\n\n'), keepaliveMs).unref();
   let closing;
@@ -119,6 +120,7 @@ export async function startWebConsole({ port = 0, webAllowedHosts, store, stream
     clearImmediate(broadcastTimer);
     unsubscribe();
     unsubscribeMemory?.();
+    unsubscribeSecrets?.();
     unsubscribePresence();
     pending.clear();
     for (const client of clients) client.end();

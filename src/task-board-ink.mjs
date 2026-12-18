@@ -4,8 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { buildBoardRows, buildAgentRows, wrapBoardText } from './task-board-view.mjs';
 import { BoardDecisionModal, decisionText } from './task-board-decision.mjs';
 import { copyTextToClipboard } from './clipboard.mjs';
-import { GrantsPanel, nativeBoardTabs, nativeBoardViews } from './grants-panel.mjs';
+import { GrantsPanel, nativeBoardTabLine, nativeBoardViews } from './grants-panel.mjs';
 import { MemoryPanel } from './memory-panel.mjs';
+import { SecretsPanel } from './secrets-panel.mjs';
 import { NativeDispatchModal } from './task-board-dispatch.mjs';
 import { RunResultNotificationsPanel } from './run-result-notifications-panel.mjs';
 import { BoardText, modalSize, appendBoardInput } from './board-text.mjs';
@@ -170,6 +171,11 @@ function AgentDetailModal({ detail, close, rename, remove, matrixGateway, width,
     `Mode: ${agent.mode || 'Unknown'}`, `Availability: ${agent.availabilityLabel || 'Unknown or stale'}`,
     ...(matrixGateway || agent.remote ? [`Matrix: ${agent.remote && agent.matrixUsername ? `@${agent.matrixUsername}` : 'off'}`] : []),
     `Node: ${agent.nodeName || 'Unknown node'}${agent.locality === 'local' ? ' (local node)' : agent.locality === 'remote' ? ' (remote node)' : ''}`, `Workspace: ${agent.directory || 'Not advertised'}`,
+    ...(technical ? [`Agent identity: ${agent.id}`, `Node identity: ${agent.nodeId}`, `Conversation identity: ${agent.conversationId || 'None advertised'}`,
+      `Binding revision: ${agent.bindingRevision ?? 'Unknown'}`, `Last reported availability: ${agent.reportedAvailability || 'unknown'}`,
+      ...(typeof agent.inHerdr === 'boolean' ? [`In Herdr: ${agent.inHerdr ? 'yes' : 'no'}`] : [])] : []),
+    `Secrets policy: ${agent.secretsPolicy ? ['projects', 'inject', 'read', 'deny'].map(name =>
+      `${name}: ${agent.secretsPolicy[name]?.map(decisionText).join(', ') || '—'}`).join(' · ') : 'Deny all'}`,
     `Machine: ${agent.machineName || 'Not advertised'}${agent.machinePlatform ? ` (${agent.machinePlatform})` : ''}`,
     `Agent last seen: ${lastSeenLabel(agent.lastSeenAt)}`, `Node last seen: ${lastSeenLabel(agent.nodeLastSeenAt)}`,
     ...(agent.lastActivityAt ? [`Last activity: ${lastSeenLabel(agent.lastActivityAt)}`] : []),
@@ -180,9 +186,6 @@ function AgentDetailModal({ detail, close, rename, remove, matrixGateway, width,
     '', 'Directory availability is advisory. It does not grant dispatch authority.', '',
     `Outstanding tasks (${detail.data.tasks.length})`,
     ...(detail.data.tasks.length ? detail.data.tasks.flatMap(t => [t.title, `  ${t.attentionLabel || 'State unavailable'}`]) : ['No outstanding tasks reported.']),
-    ...(technical ? ['', `Agent identity: ${agent.id}`, `Node identity: ${agent.nodeId}`, `Conversation identity: ${agent.conversationId || 'None advertised'}`,
-      `Binding revision: ${agent.bindingRevision ?? 'Unknown'}`, `Last reported availability: ${agent.reportedAvailability || 'unknown'}`,
-      ...(typeof agent.inHerdr === 'boolean' ? [`In Herdr: ${agent.inHerdr ? 'yes' : 'no'}`] : [])] : []),
   ] : [detail.error ? `Agent detail unavailable: ${detail.error}` : 'Loading agent…']).flatMap(line => wrapBoardText(line, w - 6));
   const maxScroll = Math.max(0, lines.length - viewport), start = Math.min(scroll, maxScroll);
   useInput((input, key) => {
@@ -365,7 +368,7 @@ function DetailModal({ detail, close, openOccurrence, openAction, review, openRu
 }
 
 export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, detailRoutine, reviewTask, detailInbox, decideInbox, markInboxRead, pendingDecisions, copyToClipboard = copyTextToClipboard,
-  listMemories, searchMemories, approveMemory, pinMemory, deleteMemory, initialView = 'tasks',
+  listMemories, searchMemories, approveMemory, pinMemory, deleteMemory, listSecrets, listSecretAudit, initialView = 'tasks',
   prepareAgentDelete, deleteAgent, setAgentRemote, prepareScheduleCreation, prepareScheduleCreate, createSchedule, prepareScheduleChange, changeSchedule,
   detailGrant, decideGrant, createGrant, prepareInteractiveRepair, requestInteractiveRepair, pendingGrantDecisions, updateRunResultNotifications, prepareAgentRename, renameAgent, dispatchTask, prepareHandback, handbackTask, assignTask, statusTask, deleteTask, onQuit, interval = 5000, width: fixedWidth, height: fixedHeight }) {
   const window = useWindowSize(); const { exit } = useApp();
@@ -691,7 +694,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     } catch (error) { setReviewModal({ ...current, busy: false, error: clean(error.message || error.code || 'review failed') }); }
   };
   useInput((input, key) => {
-    if (includeMemory || native && view === 'grants') return;
+    if (includeMemory || view === 'secrets' || native && view === 'grants') return;
     if (modal || assignment || reviewModal || detail || decisionModal || settingsModal || renameModal || lifecycleModal || newScheduleModal) return;
     if (searching) {
       if (key.escape) { setSearching(false); setFilter(''); }
@@ -848,6 +851,9 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
     ? `${labels[task.status] ?? task.status} · ${decisionText(task.attentionLabel)}` : `[${labels[task.status] ?? task.status}]`;
   const rowBlocks = layoutBoardRows(rows, { columns: width, native, rowText, statusLabel });
   if (quitting) return null;
+  if (view === 'secrets') return h(SecretsPanel, { board, offline, loaded, width, height, listSecrets, listSecretAudit, interval,
+    onView: delta => { setView(value => nativeBoardViews[(nativeBoardViews.indexOf(value) + delta + nativeBoardViews.length) % nativeBoardViews.length]); setSelected(0); setSelectedNativeId(null); },
+    onQuit: () => { setQuitting(true); (onQuit ?? exit)(); } });
   if (includeMemory) return h(MemoryPanel, { board, offline, loaded, width, height, listMemories, searchMemories, approveMemory, pinMemory, deleteMemory,
     refresh: listMemories ? undefined : (id, patch) => {
       if (id) setBoard(value => ({ ...value, memories: (value.memories ?? []).flatMap(item => item.id !== id ? [item] : patch ? [{ ...item, ...patch }] : []) }));
@@ -873,7 +879,7 @@ export function TaskBoardInkApp({ read, inspectTask, detailTask, detailAgent, de
   const heading = native ? `RELAY / ${view === 'schedules' ? 'SCHEDULE' : view.toUpperCase()}` : 'RELAY / TASKS';
   const live = `${offline ? 'OFFLINE' : loaded ? '● LIVE' : 'LOADING'}${board.fetchedAt ? ` · last updated ${new Date(board.fetchedAt).toLocaleTimeString('en-GB', { timeZone: 'Africa/Johannesburg', hour12: false })} SAST` : ''}`;
   const header = [heading + ' · ' + (native ? offline ? 'Inbox unavailable: showing cached state' : `${board.agents.length} agents · ${board.inbox.length} need attention` : `${board.companies.length} companies · ${board.agents.length} agents`),
-    ...(native ? [nativeBoardTabs(board, offline, loaded).map(([id, title]) => id === view ? `[${title}]` : title).join('  ')] : []),
+    ...(native ? [nativeBoardTabLine(board, offline, loaded, view, width)] : []),
     native ? `${view === 'agents' && board.localNode ? `LOCAL ${board.localNode.name} · ${localAgentCount} ${localAgentCount === 1 ? 'agent' : 'agents'} · ` : ''}${nativeCounts} · ${live}`
       : `OPEN ${summary.open}  ACTIVE ${summary.active}  BLOCKED ${summary.blocked}  REVIEW ${summary.review}  ${live}`]
     .flatMap(text => wrapBoardText(text, width));

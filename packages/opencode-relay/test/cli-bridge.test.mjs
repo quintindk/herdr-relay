@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { registerCliBridge, runRelayCli, cliBridgeOutput } from '../cli-bridge.mjs';
 import { startBackend } from '../../../src/backend-service.mjs';
@@ -32,6 +32,59 @@ test('interactive CLI bridge needs a human request, not an active Relay executio
   const exact = fixture(); exact.ctx.options = { workerContextFile: '/node/worker.json' };
   await exact.invoke({ args: ['native', 'task', 'list'] });
   assert.equal(exact.calls[0].operatorContextFile, '/node/operator.json');
+});
+
+test('relay_cli rejects secret commands before permission prompts or child execution', async () => {
+  const f = fixture();
+  f.onPermission = () => assert.fail('Secret commands must not reach a permission prompt');
+  const dependencies = { run: () => assert.fail('Secret commands must not start a child process') };
+  for (const args of [['native', 'secret', 'list'], ['secrets', 'status']]) {
+    const error = { code: 'secret_cli_forbidden', status: 403 };
+    await assert.rejects(f.invoke({ args }), error);
+    await assert.rejects(runRelayCli({ args }, dependencies), error);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('relay_cli inspects inline and file command envelopes and executes only inspected bytes', async t => {
+  const directory = mkdtempSync('/tmp/opencode/relay-bridge-secret-test-');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const operatorContextFile = join(directory, 'operator.json');
+  const forbidden = { code: 'secret_cli_forbidden', status: 403, message: 'Secret policy administration is terminal-only' };
+  const dependencies = { run: () => assert.fail('Refused command must not start a child process') };
+  const command = payload => ({ key: 'test-policy', action: 'agent.lifecycle', payload: { id: 'agent', ...payload } });
+  const setting = command({ secretsPolicy: { inject: ['*'] } }), clearing = command({ secretsPolicy: null });
+  const bridge = (args, payload, deps = dependencies) => runRelayCli({ args, directory, operatorContextFile, payload }, deps);
+  const file = join(directory, 'command.json');
+  for (const payload of [setting, clearing]) {
+    await assert.rejects(bridge(['native', 'command', '--file', '{payload}', '--context', '{operator}'], payload), forbidden);
+    await assert.rejects(bridge(['native', '--file={payload}', '--', 'command'], payload), forbidden);
+    writeFileSync(file, JSON.stringify(payload));
+    for (const args of [['native', 'command', '--file', 'command.json'], ['native', 'command', `--file=${file}`],
+      ['native', '--file', file, 'command'], ['native', '--file', file, '--', 'command']]) {
+      await assert.rejects(bridge(args), forbidden);
+    }
+  }
+  await assert.rejects(bridge(['native', 'command', '--file', 'missing.json']), { code: 'invalid_request', status: 400 });
+  await assert.rejects(bridge(['native', 'command', '--', '--file', file]), { code: 'invalid_request', status: 400 });
+  writeFileSync(file, 'invalid JSON');
+  await assert.rejects(bridge(['native', 'command', `--file=${file}`]), { code: 'invalid_request', status: 400 });
+
+  const ordinary = command({ pinned: true });
+  for (const input of [{ arg: '{payload}', payload: ordinary }, { arg: 'command.json' }]) {
+    writeFileSync(file, JSON.stringify(ordinary));
+    let checkedFile;
+    const run = async (_command, argv) => {
+      checkedFile = argv[argv.indexOf('--file') + 1];
+      assert.notEqual(checkedFile, file);
+      writeFileSync(file, JSON.stringify(setting));
+      assert.deepEqual(JSON.parse(readFileSync(checkedFile, 'utf8')), ordinary);
+      return { stdout: '{}' };
+    };
+    const result = await bridge(['native', 'command', '--file', input.arg], input.payload, { run });
+    assert.equal(result.exitCode, 0);
+    assert.equal(existsSync(checkedFile), false);
+  }
 });
 
 test('a current human may explicitly select worker context for an ordinary read without execution provenance', async () => {
@@ -426,6 +479,10 @@ test('woken coordinator runs actual CLI task mutations with the scoped operator,
   const inlineComment = await invoke({ args: ['native', 'command', '--context', '{operator}', '--file', '{payload}'],
     payload: { key: 'inline-note', action: 'comment.create', payload: { id: 'inline-note', taskId: 'task', body: 'Inline follow-up' } } });
   assert.equal(inlineComment.exitCode, 0, inlineComment.stderr);
+  const pinned = await run({ args: ['native', 'command', '--file', '{payload}', '--context', '{operator}'],
+    payload: { key: 'pin-source', action: 'agent.lifecycle', payload: { id: 'source', pinned: true } } });
+  assert.equal(pinned.exitCode, 0, pinned.stderr);
+  assert.equal(backend.store.get('agent', 'source').pinned, true);
   await assert.rejects(invoke({ args: ['native', 'command', '--file', '{payload}', '--file', 'other.json'],
     payload: { key: 'inline-note', action: 'comment.create' } }), { code: 'human_source_required', status: 403 });
   const request = await invoke({ args: ['native', 'execution', 'request', '--key', 'send-to-peer', '--file', '{payload}'],

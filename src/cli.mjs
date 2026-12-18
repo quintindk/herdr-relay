@@ -13,7 +13,7 @@ import { extractEnvContext, initTelemetry, recordOperationMetric, shutdownTeleme
 
 const cliLoadStart = performance.now();
 // Arguments after an unrecognised command may be arbitrary input, not operation labels.
-const roots = new Set([...nativeAdministrationGroups, 'native', 'tui', 'matrix', 'upgrade', 'release', 'help', '--help', '-h', '--version']);
+const roots = new Set([...nativeAdministrationGroups, 'native', 'tui', 'matrix', 'secrets', 'upgrade', 'release', 'help', '--help', '-h', '--version']);
 const actions = new Set([...nativeAdministrationGroups, ...Object.keys(nativeCliCollections), 'inbox', 'board', 'work', 'command',
   'status', 'install', 'run', 'init', 'backup', 'compact', 'inventory', 'bootstrap', 'join', 'ensure', 'recover',
   'configure-interactive', 'upgrade', 'shortcut', 'uninstall', 'plan', 'apply', 'rollback']);
@@ -21,6 +21,8 @@ const actions = new Set([...nativeAdministrationGroups, ...Object.keys(nativeCli
 const matrixHelp = `  matrix init --homeserver-url URL --server-name SERVER --owner-mxid MXID [--state-dir DIR]
     [--appservice-bind HOST] [--appservice-port PORT] [--appservice-url URL] [--force]
   matrix status [--state-dir DIR | --matrix-config FILE]  [local configuration only, never prints tokens]`;
+
+const secretsHelp = '  secrets status [--state-dir DIR]  [local configuration only, never reads token contents]';
 
 export const help = `herdr-relay ${releaseVersion}
 Native tasks, agent collaboration and node services for Herdr and OpenCode.
@@ -31,6 +33,7 @@ ${nativeHelp}
 ${adminHelp}
 
 ${matrixHelp}
+${secretsHelp}
   tui [--context OPERATOR_JSON] [--json]  [Tasks, Agents, Inbox, Grants and Schedule]
 Use native task/agent/execution commands with the native prefix.
 Service maintenance preserves existing identities, credentials, journals and work.`;
@@ -47,11 +50,25 @@ async function runCommand(args) {
   if (args.length === 1 && args[0] === '--version') { console.log(releaseVersion); return; }
   if (!args.length || args.length === 1 && ['--help', '-h', 'help'].includes(args[0])) { console.log(help); return; }
   if (await maintenanceCli(args)) return;
+  if (args[0] === 'secrets') return secretsCommand(args.slice(1));
   if (args[0] === 'matrix') return matrixCommand(args.slice(1));
   if (args[0] === 'native') return native(args.slice(1));
   if (args[0] === 'tui') return native(['board', ...args.slice(1)]);
   if (nativeAdministrationGroups.includes(args[0])) return native(args);
   requireValue(false, 'unsupported_command', 'Unsupported command. Use herdr-relay --help for the native CLI. No operation was attempted.');
+}
+
+async function secretsCommand([action, ...args]) {
+  requireValue(process.env.RELAY_CLI_READ_ONLY !== '1' && !process.env.RELAY_CLI_EXECUTION_ID,
+    'secret_cli_forbidden', 'Secrets configuration requires a local operator', 403);
+  if (!action || action === '--help' || args.includes('--help')) { console.log(secretsHelp); return; }
+  requireValue(action === 'status', 'invalid_request', 'Use secrets status');
+  let values;
+  try { ({ values } = parseArgs({ args, options: { 'state-dir': { type: 'string' } } })); }
+  catch { throw new RelayError('invalid_request', 'Invalid secrets status arguments'); }
+  const stateDir = resolve(values['state-dir'] ?? defaultBackendState());
+  const { loadSecretsConfig, redactSecretsConfig } = await import('./secrets-config.mjs');
+  console.log(JSON.stringify(redactSecretsConfig(loadSecretsConfig(stateDir), join(stateDir, 'secrets.json')), null, 2));
 }
 
 async function matrixCommand(args) {

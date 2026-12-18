@@ -18,7 +18,8 @@ import { runResultNotifications, runResultReport, scheduleRequester, OnlineRunRe
 import { backendSchema, taskIdentitySchema, assertTaskIdentityIntegrity, claimTaskReference, indexTaskAliases, authoriseTaskReference, namespaceGrantId, referencePrefix } from './task-identity.mjs';
 import { agentName } from './agent-name.mjs';
 import { collaborationRequest, childTerminal, scheduledWaitAvailable, childWaitExpired, DEFAULT_CHILD_WAIT_TIMEOUT_SECONDS } from './collaboration.mjs';
-import { applyAgentLifecycle, deleteStaleAgents, isHeadlessWorker, requireDeletableAgent, revokeAutomaticGrants, teardownHeadlessWorker } from './agent-lifecycle.mjs';
+import { applyAgentLifecycle, deleteStaleAgents, isHeadlessWorker, rejectLifecycleSecretsPolicy, requireDeletableAgent, revokeAutomaticGrants, teardownHeadlessWorker } from './agent-lifecycle.mjs';
+import { normaliseSecretsPolicy } from './secrets-policy.mjs';
 import { applyOwnerMessage } from './owner-messages.mjs';
 import { applyTaskAttachment, authoriseBlobUpload, FilesystemBlobStore, MemoryBlobStore } from './task-attachments.mjs';
 import { assertNotCompacting } from './compact-lock.mjs';
@@ -416,12 +417,29 @@ export class BackendStore {
     return withSpanSync('backend.command', { 'relay.command_action': action }, () => this.#executeCommand(actor, { key, action, payload }));
   }
 
+  setAgentSecretsPolicy(actor, { id, expectedRevision, secretsPolicy }) {
+    return this.transaction(() => {
+      this.ownerOnly(actor);
+      requireValue(!actor.scope || actor.scope.kind === 'node_operator', 'forbidden', 'Owner or node operator credential required', 403);
+      requireValue(validId(id) && Number.isSafeInteger(expectedRevision) && expectedRevision >= 0 && secretsPolicy !== undefined,
+        'invalid_request', 'An agent ID, expected revision and secrets policy are required');
+      authoriseOperator(this, actor, 'agent.lifecycle', { id }, { requireDestinationPolicy: true });
+      const agent = this.get('agent', id);
+      this.revision(agent, expectedRevision);
+      const updated = this.changed('agent', agent, { secretsPolicy: normaliseSecretsPolicy(secretsPolicy) });
+      this.event('agent.lifecycle', updated, actor);
+      return updated;
+    });
+  }
+
   #executeCommand(actor, { key, action, payload }) {
     if (action === 'grant.decide') action = 'grant.request_decide';
     const presence = ['node.heartbeat', 'agent.advertise'].includes(action);
     if (!presence && !this.inTransaction) return this.transaction(() => this.#executeCommand(actor, { key, action, payload }));
     string(action, 'action', 100);
     requireValue(payload && typeof payload === 'object' && !Array.isArray(payload), 'invalid_request', 'Payload required');
+    // Reject even if a historical receipt exists or operator authorisation fails first.
+    if (action === 'agent.lifecycle') rejectLifecycleSecretsPolicy(payload);
     authoriseOperator(this, actor, action, payload);
     if (presence) {
       requireValue(validId(key), 'invalid_key', 'Bounded idempotency key required');
