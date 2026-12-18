@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.4.0 — 18 December 2026
+
+- Centralise Bitwarden Secrets Manager (`bws`) on the Relay backend. Keep
+  configuration in `secrets.json` with mode `0600`; remote nodes need neither
+  the binary nor Bitwarden tokens. Generate RFC 6238 time-based one-time
+  passwords (TOTP) with `node:crypto` and no added dependencies. Derive HTTPS
+  `allowedOrigins` from `*_URL`, `*_ALLOWED_ORIGINS` and `originAliases`.
+  Reject malformed JSON containers, isolate secret identities and validate
+  changes before writing. Fail closed if `NODE_DEBUG` enables `child_process`.
+- Deny access by default through per-agent `secretsPolicy` (`projects`,
+  `inject`, `read`, `deny`). Record only metadata in `secrets-audit.sqlite`
+  with mode `0600`, allowlisted reason codes and canonical `https://host[:port]`
+  origins. Serve `/v1/secrets*` with `Cache-Control: no-store`. Check for a
+  standing enrolment or a verified ready headless setup, and verify headless
+  runs, grants and shell permissions against backend state. Make policy changes
+  transactional through `PUT /v1/secrets/policy/:agentId`. Block policy
+  mutations through generic `agent.lifecycle` across rolling upgrades and
+  rollbacks.
+- Let owners and operators run `herdr-relay native secret
+  list|put|delete|exec|audit|policy` from any joined machine and use
+  `herdr-relay secrets status` to inspect local broker configuration. Keep
+  write values out of shell history with `--prompt`, `--stdin`, `--from-env`
+  or `--file`. Merge by default (`--merge`), replace with `--replace` and
+  require `--yes` for deletion. Block secret commands in `relay_cli` with
+  `403 secret_cli_forbidden`.
+- Deliver secrets on the node without returning values to the agent. For
+  `relay_secret_exec`, probe Linux `systemd --user` cgroup v2 containment,
+  launch with `--expand-environment=no` and an isolated `helperEnv`, and
+  deliver fields through private file descriptor 3. Reject reserved
+  environment names, reap detached descendants before reusing a slot and scrub
+  multiple representations of values from standard output and error. For
+  `relay_secret_browser_fill`, use Node 24 and loopback Chrome DevTools Protocol
+  (CDP) without added dependencies. Allow exact HTTPS hosts and strict
+  subdomains, pin the fill to the audited origin and fill atomically in one
+  `Runtime.callFunctionOn` turn.
+- Add four read-only OpenCode Model Context Protocol (MCP) tools for Bitwarden:
+  `relay_secret_list`, `relay_secret_exec`, `relay_secret_browser_fill` and
+  `relay_secret_get`. Forward cancellation signals, fence calls to the active
+  receiver, restrict readiness probes and idle notices, and gate headless
+  permissions by policy. See `docs/secrets-broker.md` and
+  `skills/herdr-relay/SKILL.md`.
+- Add `Secrets` as the seventh tab in the Web Console, including the
+  server-rendered `/agent/secrets` route, and the Relay Board terminal interface
+  (`src/secrets-panel.mjs`). Show configured secret metadata without values and
+  paginate audit logs filtered on the backend. Coalesce `secret.audit`
+  server-sent events into refreshes. Preserve projects verbatim in
+  one-project-per-line `secretsPolicy` editors and summarise policy in
+  `AgentDetail`.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No new npm dependencies or schema migration are required.
+
 ## 1.3.2 — 16 December 2026
 
 - Hash `schedule.ask` command keys as `schedule-question:<sha256>` so long

@@ -1,6 +1,6 @@
 {
   "name": "herdr-relay",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "private": true,
   "license": "MIT",
   "description": "Durable native tasks, agent collaboration and node services for Herdr and OpenCode",
