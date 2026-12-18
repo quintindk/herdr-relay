@@ -191,7 +191,7 @@ export function httpSpanName(method, route, role) {
 const COLLECTION_ROUTES = new Set(('tasks task_attachments task_reference_grants review_grants grant_requests grant_decisions ' +
   'executions questions agents nodes comments schedules occurrences notifications monitor_results artifacts provision_grants ' +
   'provision_requests headless_grants headless_setups memories messages owner_messages secrets').split(' '));
-const STATIC_ROUTES = new Set(['info', 'identity', 'snapshot', 'task-identity', 'activity', 'references', 'events', 'commands',
+const STATIC_ROUTES = new Set(['info', 'identity', 'name-pool', 'snapshot', 'task-identity', 'activity', 'references', 'events', 'commands',
   'interactive-repair-preview', 'grants/ui-session', 'node-credentials', 'node-credentials/rotate', 'node-bootstrap',
   'headless/read', 'run-result-messages/take', 'memories/search', 'memories/boot-context', 'secrets/resolve', 'secrets/audit']);
 
