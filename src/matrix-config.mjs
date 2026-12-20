@@ -113,6 +113,17 @@ function parseVoxConfig(vox) {
   };
 }
 
+function parseMediaConfig(media = {}) {
+  check(plainObject(media), 'media');
+  const { enabled = true, maxInboundBytes = 25 * 1024 * 1024, maxOutboundBytes = 25 * 1024 * 1024,
+    stagingTtlMs = 15 * 60 * 1000 } = media;
+  check(typeof enabled === 'boolean', 'media.enabled');
+  return { enabled,
+    maxInboundBytes: safeInt(maxInboundBytes, 1024, 100 * 1024 * 1024, 'media.maxInboundBytes'),
+    maxOutboundBytes: safeInt(maxOutboundBytes, 1024, 100 * 1024 * 1024, 'media.maxOutboundBytes'),
+    stagingTtlMs: safeInt(stagingTtlMs, 10_000, 3_600_000, 'media.stagingTtlMs') };
+}
+
 export function loadMatrixConfig(pathOrObject) {
   let input = pathOrObject;
   if (typeof input === 'string') {
@@ -148,7 +159,18 @@ export function loadMatrixConfig(pathOrObject) {
   return { enabled: true, homeserverUrl: httpUrl(input.homeserverUrl, 'homeserverUrl'), serverName, ownerMxid,
     appserviceBind, appservicePort, appserviceUrl: httpUrl(input.appserviceUrl ?? `http://${urlHost}:${appservicePort}`, 'appserviceUrl'),
     asToken, hsToken, senderLocalpart, inboxLocalpart, maxHops, emitCommentary, emitUsage, emitTurnStop, threadPerSession,
-    ...(vox !== undefined ? { vox } : {}) };
+    media: parseMediaConfig(input.media), ...(vox !== undefined ? { vox } : {}) };
+}
+
+export function redactMatrixConfig(config) {
+  if (!config.enabled) return { enabled: false };
+  const { serverName, ownerMxid, homeserverUrl, appserviceUrl, appserviceBind, appservicePort, media } = config;
+  return { enabled: true, serverName, ownerMxid, homeserverUrl, appserviceUrl, appserviceBind, appservicePort, media,
+    ...(config.vox?.enabled ? { vox: { enabled: true, baseUrl: config.vox.baseUrl, sttModel: config.vox.sttModel,
+      sttLanguage: config.vox.sttLanguage, ttsFormat: config.vox.ttsFormat, echoTranscript: config.vox.echoTranscript,
+      inboxVoice: config.vox.inboxVoice, cloudflareAccess: Boolean(config.vox.cloudflareAccess),
+      style: { baseUrl: config.vox.style.baseUrl, model: config.vox.style.model, reasoningEffort: config.vox.style.reasoningEffort,
+        cloudflareAccess: Boolean(config.vox.style.cloudflareAccess) } } } : {}) };
 }
 
 export function renderRegistrationYaml(input) {

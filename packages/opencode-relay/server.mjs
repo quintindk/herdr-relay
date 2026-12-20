@@ -228,6 +228,16 @@ const plugin = {
         });
         registerMemoryTools(editor, agent);
         registerSecretTools(editor, agent);
+        const mediaText = (maxLength, properties = {}) => ({ type: 'string', maxLength,
+          not: { pattern: '\\u0000' }, ...properties });
+        editor.add({ name: 'relay_matrix_send_media', description: 'Send an image, video, or file from your workspace or /tmp/opencode to your Matrix chat.',
+          options: { codemode: false }, input: { type: 'object', additionalProperties: false, required: ['path'], properties: {
+            path: mediaText(4096, { minLength: 1 }), caption: mediaText(4000), filename: mediaText(256),
+            roomId: mediaText(256, { pattern: '^!' }), threadRootId: mediaText(256, { pattern: '^\\$' }),
+            durationMs: { type: 'integer', minimum: 1, maximum: 86_400_000 },
+          } }, execute: (input, context) => agent(context, 'matrix-send-media', { ...input,
+            assistantMessageId: typeof context?.messageID === 'string' && context.messageID ? context.messageID : undefined,
+          }, { timeoutMs: 120_000, signal: context?.signal }) });
         editor.add({ name: 'relay_interactive_reconcile', description: 'Preview or apply interactive-input recovery for an execution.',
           options: { codemode: false }, input: { type: 'object', properties: { operation: { enum: ['preview', 'apply'] }, executionId: { type: 'string' },
             key: { type: 'string', maxLength: 100 }, previewHash: { type: 'string' } }, required: ['operation', 'executionId'], additionalProperties: false },

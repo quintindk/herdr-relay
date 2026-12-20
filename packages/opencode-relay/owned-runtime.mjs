@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { OpenCode } from '@opencode/client';
 import { processGroupMembers } from '../../src/process-identity.mjs';
 import { requireValue, canonical } from '../../src/protocol.mjs';
-import { checkV2Version } from './native.mjs';
+import { checkV2Version, openCodeMediaFetcher } from './native.mjs';
 import { releaseInfo } from '../../src/release-info.mjs';
 import { createOpencodeFetch } from '../../src/telemetry.mjs';
 
@@ -145,7 +145,8 @@ export async function launchOwnedV2({ directory, executable, workspace, config, 
 }
 
 const ownedClient = (baseUrl, password) => OpenCode.make({ baseUrl,
-  headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` }, fetch: createOpencodeFetch() });
+  headers: { authorization: ownedAuthorisation(password) }, fetch: createOpencodeFetch() });
+const ownedAuthorisation = password => `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
 
 function ownedV2Handle(descriptorPath, descriptor) {
   const directory = join(descriptorPath, '..');
@@ -156,7 +157,7 @@ function ownedV2Handle(descriptorPath, descriptor) {
     requireValue(current.nonce === descriptor.nonce && current.pid === descriptor.pid && current.start === descriptor.start &&
       startIdentity(current.pid) === current.start, 'runtime_identity_mismatch', 'Owned runtime process identity changed');
   };
-  return { descriptor, client, verify,
+  return { descriptor, client, verify, fetchMedia: openCodeMediaFetcher(descriptor.origin, ownedAuthorisation(password)),
     async interrupt(sessionId) {
       verify();
       const session = await client.session.get({ sessionID: sessionId });

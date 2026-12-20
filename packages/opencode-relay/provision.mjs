@@ -38,7 +38,7 @@ export async function provisionOwnedV2({ stateDirectory, bindingId, agentId, exe
   if (receipt.identity) requireValue(canonical(receipt.identity) === canonical(identity), 'native_identity_mismatch', 'Managed session identity changed');
   receipt = { ...receipt, state: 'ready', identity };
   writeFileSync(receiptPath, JSON.stringify(receipt), { mode: 0o600 });
-  const native = new NativeOpenCodeV2(runtime.client, identity);
+  const native = new NativeOpenCodeV2(runtime.client, identity, { fetchMedia: runtime.fetchMedia });
   return { id: bindingId, identity, runtime, native, observe: observeV2,
     interrupt: () => runtime.interrupt(identity.sessionId) };
 }

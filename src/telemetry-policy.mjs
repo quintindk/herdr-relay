@@ -90,6 +90,8 @@ export const KNOWN_ERROR_CODES = new Set(`
   invalid_worker_context invalid_worker_transport invalid_workspace_label invalid_worktree job_contract_changed job_contract_missing
   legacy_cli_not_supported maintenance maintenance_active mcp_namespace_conflict mcp_permission_alias_forbidden message_delivery_ineligible
   memory_content_too_long memory_secret_rejected
+  media_too_large media_staging_full media_staging_failed matrix_room_forbidden matrix_media_disabled matrix_not_configured matrix_media_failed
+  matrix_media_phase_required matrix_media_ticket_invalid
   message_fanout_limit message_publication_pending message_queue_full message_reply_not_authorised missing_access_credentials model_connection_changed
   model_connection_unavailable model_integration_mismatch model_unavailable monitor_expired monitor_not_expired
   native_create_uncertain native_decision_inspection_unavailable native_delivery_uncertain native_delivery_unproven native_disconnected
@@ -200,7 +202,7 @@ const NODE_ROUTES = new Set([
   ...`agents answer comments forward headless-access headless-connections headless-contract-preview headless-contract-request
     headless-grant headless-grants headless-revoke headless-setup headless-status interactive-cancel interactive-context
     interactive-dispatch interactive-driver interactive-grants interactive-prepare interactive-reconcile-apply interactive-reconcile-preview
-    interactive-repair-preview interactive-repair-request interactive-status memory-boot-context memory-delete memory-list memory-put memory-search
+    interactive-repair-preview interactive-repair-request interactive-status matrix-send-media memory-boot-context memory-delete memory-list memory-put memory-search
     message messages message-send native-api notifications
     owner-message questions relations schedule-cancel schedule-install schedule-pause schedule-result-notifications schedule-resume
     schedules secret-browser-fill secret-exec secret-get secret-list status task task-identity tasks`.split(/\s+/).map(action => `/agent/${action}`),
@@ -214,6 +216,8 @@ export function normaliseBackendRoute(method, pathname) {
   const path = typeof pathname === 'string' ? pathname.split(/[?#]/, 1)[0] : '';
   if (!path.startsWith('/v1/')) return UNKNOWN_ROUTE;
   const suffix = path.slice(4);
+  if (suffix === 'matrix/media/send') return '/v1/matrix/media/send';
+  if (/^matrix\/media\/[^/]+$/.test(suffix)) return '/v1/matrix/media/:id';
   if (method === 'DELETE' && /^secrets\/[^/]+$/.test(suffix)) return '/v1/secrets/:id';
   if (method === 'PUT' && /^secrets\/policy\/[^/]+$/.test(suffix)) return '/v1/secrets/policy/:id';
   if (STATIC_ROUTES.has(suffix)) return `/v1/${suffix}`;

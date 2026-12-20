@@ -1,12 +1,15 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MatrixClient } from './matrix-client.mjs';
+import { MatrixClient, parseMxcUrl } from './matrix-client.mjs';
 import { MatrixState } from './matrix-state.mjs';
 import { loadMatrixConfig } from './matrix-config.mjs';
 import { MatrixAgentBridge } from './matrix-bridge.mjs';
 import { MatrixV2Adapter } from './matrix-v2-adapter.mjs';
-import { DEFAULT_MAX_CONTENT_BYTES, buildEditContent, buildInboxContent, buildMessageContent, buildVoiceNoteContent, clipText } from './matrix-protocol.mjs';
+import { DEFAULT_MAX_CONTENT_BYTES, buildEditContent, buildInboxContent, buildMediaMessageContent, buildMessageContent, buildVoiceNoteContent, clipText } from './matrix-protocol.mjs';
+import { MatrixMediaStore, detectMediaMime, extractMediaCaption, isMatrixMediaMsgtype, matrixMsgtypeForMime, mediaKindFor,
+  boundedDimension, isParsedImageMime, parseImageDimensions, sanitizeMediaFilename } from './matrix-media.mjs';
+import { RelayError, requireValue } from './protocol.mjs';
 import { MatrixVoice, audioFilenameFor } from './matrix-voice.mjs';
 import { VOICE_PERSONAS } from './matrix-voice-personas.mjs';
 import { ROUTE_ACTIVATED, ROUTE_CANCELLED } from './node-stream.mjs';
@@ -25,6 +28,8 @@ function boundedEventKey(prefix, eventId) {
   return key.length <= 256 && !/\s/.test(key) ? key : `${prefix}:${hash(eventId).toString('hex')}`;
 }
 const active = agent => agent?.remote === true && !agent.deletedAt && !agent.archivedAt;
+const mediaTicketTtlMs = 120_000;
+const mediaTicketLimit = 256;
 const threadRelation = root => root && { rel_type: 'm.thread', event_id: root, is_falling_back: true,
   'm.in_reply_to': { event_id: root } };
 const inboxQuestionRoots = relation => [relation?.rel_type === 'm.thread' && relation.event_id, relation?.['m.in_reply_to']?.event_id].filter(text);
@@ -93,13 +98,16 @@ function enqueue(queues, key, work) {
   return result;
 }
 
-export async function startMatrixGateway({ config: input, store, streamHub, stateFile, client: providedClient, voice: providedVoice }) {
+export async function startMatrixGateway({ config: input, store, streamHub, stateFile, mediaDirectory, mediaStagingMaxTotalBytes,
+  client: providedClient, voice: providedVoice }) {
   const config = loadMatrixConfig(input);
   if (!config.enabled) return null;
   const controller = new AbortController();
   const client = providedClient ?? new MatrixClient(config, { signal: controller.signal });
   const voice = providedVoice ?? (config.vox?.enabled ? new MatrixVoice(config.vox, { signal: controller.signal }) : null);
   const state = new MatrixState(stateFile);
+  const mediaStore = config.media.enabled ? new MatrixMediaStore({ directory: mediaDirectory, ttlMs: config.media.stagingTtlMs,
+    maxTotalBytes: mediaStagingMaxTotalBytes }) : null;
   const { ownerMxid, serverName } = config;
   const mxid = username => `@${username}:${serverName}`;
   const inboxMxid = mxid(config.inboxLocalpart);
@@ -119,6 +127,9 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   const inboxQueue = Symbol('inbox');
   let closed = false, closing, inboxPending, retryInbox = false;
   let pendingEvents = 0, pendingBytes = 0, pendingBatches = 0, pendingNotices = 0, pendingVoice = 0, pendingInboxMutes = 0;
+  let pendingMediaDownloads = 0;
+  let pendingAgentUploads = 0;
+  const pendingUploads = new Map();
 
   const current = id => store.get('agent', id, false);
   const usable = agent => active(agent) && text(agent.matrixUsername) &&
@@ -498,7 +509,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     for (const [chatId, chat] of dispatchedChats) if (chat.agentId === id) dispatchedChats.delete(chatId);
   }
 
-  function dispatch(agent, { roomId, body, sender, thread, context, generation, peerHop = false, voiceReply = false, voiceGeneration }) {
+  function dispatch(agent, { roomId, body, sender, thread, context, generation, attachments, peerHop = false, voiceReply = false, voiceGeneration }) {
     if (closed || !usable(agent) || !streamHub.isNodeConnected(agent.nodeId)) return false;
     if (!ensureBridge(agent)) return false;
     const id = randomUUID();
@@ -517,7 +528,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     try {
       ({ delivered } = streamHub.sendToNode(agent.nodeId, { type: 'agent.chat', id, agentId: agent.id,
         roomId, sender, body: body.slice(0, 10000), ...(sender === ownerMxid && !peerHop ? { ownerOriginated: true } : { peerHop: true }),
-        ...(thread ? { threadRootId: thread } : {}), ...(context ? { context } : {}) }));
+        ...(thread ? { threadRootId: thread } : {}), ...(context ? { context } : {}), ...(attachments ? { attachments } : {}) }));
     } finally { if (!delivered) dispatchedChats.delete(id); }
     return delivered;
   }
@@ -615,7 +626,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     }
   }
 
-  const recent = async (sender, roomId) => (await client.getRecentMessages(sender, roomId, 20))
+  const recent = async (sender, roomId, signal) => (await client.getRecentMessages(sender, roomId, 20, { signal }))
     .map(item => ({ eventId: item.eventId, sender: item.sender, body: item.body.slice(0, 1200) }));
 
   async function completeHop({ roomId, routeMetadata: generation, agentId, threadRoot: thread, finalText }) {
@@ -870,7 +881,165 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     }
   }
 
-  async function handleEvent(event, preempted) {
+  async function handleMediaMessage(event, relation, fenceEntry) {
+    if (!mediaStore) return;
+    const { sender, content, room_id: roomId } = event;
+    const thread = relation?.rel_type === 'm.thread' && text(relation.event_id) ? relation.event_id : undefined;
+    if (roomId === state.data.inboxRoomId) {
+      await send(inboxMxid, roomId, 'Media attachments in #inbox are not supported; message an agent directly or mention one in a shared room.',
+        { thread, notice: true });
+      return;
+    }
+    const { filename: originalName, caption, formattedBody } = extractMediaCaption(content);
+    const id = directAgent(roomId);
+    const members = id ? [current(id)].filter(usable) : roomAgents(roomId);
+    if (!id && members.length < 2) return;
+    const mentions = id ? null : roomMentions(caption && messageBody(event).trim(), formattedBody, serverName, members);
+    const targets = id ? members : mentions.explicit ? mentions.agents : members.filter(agent => agent.matrixUsername === 'smithers');
+    if (!targets.length) return;
+    const generation = id ? undefined : { hops: 0, reported: false };
+    if (generation) roomGenerations.set(roomId, generation);
+    const downloader = targets[0], downloaderMxid = mxid(downloader.matrixUsername);
+    const notify = body => send(downloaderMxid, roomId, body, { thread, notice: true });
+    const offline = () => send(downloaderMxid, roomId, `${downloader.name} is currently offline (node disconnected).`, { thread });
+    const tooLarge = () => notify(`Matrix attachment exceeds the ${config.media.maxInboundBytes}-byte limit.`);
+    const fence = fenceEntry.token;
+    const epoch = id && routeEpochs.get(id);
+    const job = new AbortController();
+    const signal = AbortSignal.any([controller.signal, job.signal]);
+    const live = () => !closed && !signal.aborted && fenceEntry.token === fence &&
+      (id ? routeEpochs.get(id) === epoch && directAgent(roomId) === id && current(id)?.matrixUsername === downloader.matrixUsername :
+        roomGenerations.get(roomId) === generation && roomAgents(roomId).length >= 2);
+    fenceEntry.mediaJob = job;
+    try {
+      if (id && (!await isStrictDirectRoom(downloaderMxid, roomId, signal) || !live())) return;
+      if (id && !streamHub.isNodeConnected(downloader.nodeId)) return await offline();
+      if (!text(content.url) && content.file) return await notify('Encrypted Matrix media is not supported; send attachments in an unencrypted room.');
+      try { parseMxcUrl(content.url); }
+      catch { return await notify('Matrix attachment has an invalid media URL.'); }
+      const { maxInboundBytes } = config.media;
+      if (typeof content.info?.size === 'number' && content.info.size > maxInboundBytes) return await tooLarge();
+      if (pendingMediaDownloads >= 4) return await notify('Matrix media downloads are busy; please try again.');
+      pendingMediaDownloads++;
+      try {
+        const downloaded = await client.downloadMedia(downloaderMxid, content.url, { maxBytes: maxInboundBytes, timeoutMs: 60_000, signal });
+        if (!live()) return;
+        if (id && (!await isStrictDirectRoom(downloaderMxid, roomId, signal) || !live())) return;
+        const { buffer } = downloaded;
+        if (buffer.length > maxInboundBytes) return await tooLarge();
+        const mime = detectMediaMime(buffer);
+        const filename = sanitizeMediaFilename(originalName, mime);
+        const kind = mediaKindFor(mime);
+        const { width, height } = (isParsedImageMime(mime) ? parseImageDimensions(buffer, mime) :
+          { width: boundedDimension(content.info?.w), height: boundedDimension(content.info?.h) }) ?? {};
+        const durationMs = content.info?.duration;
+        const body = caption || `[Attached ${kind}: ${filename}]`;
+        const context = id ? undefined : await recent(downloaderMxid, roomId, signal).catch(() => undefined);
+        if (!live()) return;
+        const joined = id ? new Set([id]) : new Set(roomAgents(roomId).map(member => member.id));
+        const eligible = targets.map(target => current(target.id))
+          .filter(agent => usable(agent) && joined.has(agent.id) && streamHub.isNodeConnected(agent.nodeId));
+        if (!eligible.length) {
+          if (id) await offline();
+          return;
+        }
+        const scoped = mediaStore.stageBatch({ targets: eligible.map(agent => ({ nodeId: agent.nodeId, agentId: agent.id })),
+          buffer, filename, mime, kind, width, height, durationMs });
+        for (let i = 0; i < eligible.length; i++) {
+          const { nodeId: _nodeId, agentId: _agentId, expiresAt: _expiresAt, ...attachment } = scoped[i];
+          if (!dispatch(eligible[i], { roomId, body, sender, thread, context, generation, attachments: [attachment] }) && id) await offline();
+        }
+      } catch (error) {
+        if (live()) {
+          if (error?.code === 'media_too_large') await tooLarge();
+          else await notify('Could not deliver the Matrix attachment.');
+        }
+      } finally { pendingMediaDownloads--; }
+    } finally { fenceEntry.mediaJob = null; }
+  }
+
+  function sweepMediaTickets(now = Date.now()) {
+    for (const [id, ticket] of pendingUploads) if (ticket.expiresAt <= now) pendingUploads.delete(id);
+  }
+
+  async function checkAgentMediaRoom({ agentId, targetRoomId, direct, sender }) {
+    const authorized = () => {
+      const latest = current(agentId);
+      const currentDm = state.data.agents[agentId]?.dmRoomId;
+      return !closed && usable(latest) && mxid(latest.matrixUsername) === sender && text(targetRoomId) &&
+        direct === (targetRoomId === currentDm) && (direct || roomAgents(targetRoomId).some(member => member.id === agentId));
+    };
+    const forbid = () => new RelayError('matrix_room_forbidden', 'Agent is not a member of that Matrix room', 403);
+    if (!authorized()) throw forbid();
+    let joined;
+    try { joined = await client.getJoinedMembers(sender, targetRoomId); }
+    catch { throw forbid(); }
+    if (!authorized() || !Array.isArray(joined) || !joined.includes(ownerMxid) || !joined.includes(sender) || direct && joined.length !== 2) throw forbid();
+  }
+
+  async function uploadAgentMedia({ agentId, nodeId, receiverKey, roomId, buffer, filename, width, height, durationMs, assertAuthorised, signal }) {
+    requireValue(mediaStore && !closed, 'matrix_media_disabled', 'Matrix media is disabled', 503);
+    const agent = current(agentId);
+    requireValue(usable(agent), 'forbidden', 'Remote Matrix agent required', 403);
+    requireValue(Buffer.isBuffer(buffer) && buffer.length > 0, 'invalid_request', 'Non-empty binary media is required');
+    requireValue(buffer.length <= config.media.maxOutboundBytes, 'media_too_large', 'Matrix media exceeds the upload limit', 413);
+    const targetRoomId = roomId ?? state.data.agents[agent.id]?.dmRoomId;
+    const direct = text(targetRoomId) && targetRoomId === state.data.agents[agent.id]?.dmRoomId;
+    const sender = mxid(agent.matrixUsername);
+    const destination = { agentId, targetRoomId, direct, sender };
+    sweepMediaTickets();
+    requireValue(pendingUploads.size + pendingAgentUploads < mediaTicketLimit, 'resource_busy', 'Matrix media uploads are busy; please try again', 503);
+    pendingAgentUploads++;
+    try {
+      await checkAgentMediaRoom(destination);
+      const mime = detectMediaMime(buffer), name = sanitizeMediaFilename(filename, mime);
+      const msgtype = matrixMsgtypeForMime(mime);
+      const { width: w, height: h } = (isParsedImageMime(mime) ? parseImageDimensions(buffer, mime) :
+        { width: boundedDimension(width), height: boundedDimension(height) }) ?? {};
+      let mxcUrl;
+      assertAuthorised?.();
+      try {
+        ({ contentUri: mxcUrl } = await client.uploadMedia(sender, buffer, { contentType: mime, filename: name, timeoutMs: 60_000, signal }));
+        parseMxcUrl(mxcUrl);
+      } catch { throw new RelayError('matrix_media_failed', 'Could not upload Matrix media', 502); }
+      signal?.throwIfAborted();
+      requireValue(!closed, 'matrix_media_disabled', 'Matrix media is disabled', 503);
+      const ticketId = randomUUID();
+      const receipt = { roomId: targetRoomId, msgtype, mimetype: mime, size: buffer.length, filename: name };
+      pendingUploads.set(ticketId, { ...destination, ...receipt, nodeId, receiverKey, mxcUrl, width: w, height: h, durationMs,
+        expiresAt: Date.now() + mediaTicketTtlMs });
+      return { ticketId, ...receipt };
+    } finally { pendingAgentUploads--; }
+  }
+
+  async function commitAgentMedia({ ticketId, nodeId, agentId, receiverKey, caption, threadRootId, assertAuthorised }) {
+    requireValue(mediaStore && !closed, 'matrix_media_disabled', 'Matrix media is disabled', 503);
+    requireValue(caption === undefined || typeof caption === 'string' && caption.length <= 10_000,
+      'invalid_request', 'Invalid Matrix media caption');
+    sweepMediaTickets();
+    const ticket = pendingUploads.get(ticketId);
+    requireValue(ticket && ticket.nodeId === nodeId && ticket.agentId === agentId && ticket.receiverKey === receiverKey,
+      'matrix_media_ticket_invalid', 'Matrix media ticket is missing, expired, or out of scope', 404);
+    // Consume synchronously before any network call. Retries cannot publish twice.
+    pendingUploads.delete(ticketId);
+    await checkAgentMediaRoom(ticket);
+    const { sender, targetRoomId, mxcUrl, msgtype, mimetype, filename, size, width, height, durationMs } = ticket;
+    const content = buildMediaMessageContent({ msgtype, mxcUrl, filename, caption, mimetype,
+      size, width, height, durationMs, threadRoot: threadRootId });
+    let sent;
+    assertAuthorised?.();
+    try { sent = await client.sendMessage(sender, targetRoomId, content); }
+    catch { throw new RelayError('matrix_media_failed', 'Could not send Matrix media', 502); }
+    return { eventId: sent.event_id, roomId: targetRoomId, msgtype, mimetype, size, filename,
+      ...(width ? { width } : {}), ...(height ? { height } : {}) };
+  }
+
+  async function sendAgentMedia(options) {
+    const { ticketId } = await uploadAgentMedia(options);
+    return commitAgentMedia({ ...options, ticketId });
+  }
+
+  async function handleEvent(event, preempted, fenceEntry) {
     if (closed) return;
     const { sender, content, room_id: roomId } = event;
     if (event.type === 'm.room.member') return membership(event);
@@ -891,6 +1060,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     const relation = content?.['m.relates_to'];
     if (event.type !== 'm.room.message' || relation?.rel_type === 'm.replace') return;
     if (content?.msgtype === 'm.audio') return handleAudioMessage(event, relation);
+    if (isMatrixMediaMsgtype(content?.msgtype)) return handleMediaMessage(event, relation, fenceEntry);
     if (!['m.text', 'm.notice'].includes(content?.msgtype)) return;
     const body = messageBody(event).trim();
     if (!body) return;
@@ -929,7 +1099,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
 
   // A /stop is applied before asynchronous context reads can dispatch old work.
   // Earlier owner messages in the same room queue also carry this stop fence.
-  // Third-party membership changes fence earlier queued audio without fencing text.
+  // Third-party membership changes fence earlier queued attachments without fencing text.
   const stopFences = new Map();
   function routeEvent(event) {
     const roomId = event.room_id;
@@ -946,6 +1116,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
       const directId = directAgent(roomId);
       if (directId && event.state_key !== ownerMxid && event.state_key !== state.data.agents[directId]?.mxid) {
         abortRoomVoice(roomId);
+        entry.mediaJob?.abort();
         entry.voiceToken = Symbol();
       }
     }
@@ -959,10 +1130,12 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     }
     if (isStop(event) && roomId !== state.data.inboxRoomId) {
       entry.token = Symbol();
+      entry.mediaJob?.abort();
       roomGenerations.delete(roomId);
       stopped = stopRoom(roomId);
     } else if (directDisconnect) {
       entry.token = Symbol();
+      entry.mediaJob?.abort();
       abortRoomVoice(roomId);
     }
     const fence = entry.token;
@@ -971,8 +1144,9 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     stopFences.set(roomId, entry);
     pendingEvents++;
     return enqueue(rooms, roomId === state.data.inboxRoomId ? inboxQueue : roomId, () => {
-      if (event.type === 'm.room.message' && event.content?.msgtype === 'm.audio' && voiceFence !== entry.voiceToken) return;
-      if (event.type !== 'm.room.message' || fence === entry.token || isStop(event) || directDisconnect) return handleEvent(event, stopped);
+      if (event.type === 'm.room.message' && voiceFence !== entry.voiceToken &&
+          (event.content?.msgtype === 'm.audio' || isMatrixMediaMsgtype(event.content?.msgtype))) return;
+      if (event.type !== 'm.room.message' || fence === entry.token || isStop(event) || directDisconnect) return handleEvent(event, stopped, entry);
     }).catch(() => {}).finally(() => {
       if (inboxMute) pendingInboxMutes--;
       if (!--entry.pending) stopFences.delete(roomId);
@@ -1110,6 +1284,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     removeDisconnect = streamHub.onNodeDisconnect(onDisconnect);
     removeOutbound = streamHub.onOutbound(onOutbound);
     retryTimer = setInterval(() => {
+      sweepMediaTickets();
       if (retryInbox && !inboxPending) void ensureInbox();
       for (const id of retryAgents) if (!lifecycle.has(id)) { void reconcile(id); break; }
       reconcileInactiveRooms();
@@ -1125,7 +1300,7 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
   let ready;
   try { await listen(); ready = activate(); }
   catch (error) {
-    if (error.code !== 'EADDRNOTAVAIL') { controller.abort(); throw error; }
+    if (error.code !== 'EADDRNOTAVAIL') { controller.abort(); mediaStore?.close(); throw error; }
     // The host may not have applied the Docker bridge address at boot yet.
     // The backend can serve while this optional listener is waiting to bind.
     ready = (async () => {
@@ -1149,7 +1324,8 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     if (!address) return null;
     const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
     return `http://${host}:${address.port}`;
-  }, ready, close: () => closing ??= (async () => {
+  }, ready, mediaEnabled: Boolean(mediaStore), maxOutboundBytes: config.media.maxOutboundBytes, sendAgentMedia, uploadAgentMedia, commitAgentMedia,
+  readStagedMedia: scope => mediaStore?.read(scope) ?? null, close: () => closing ??= (async () => {
     closed = true;
     removeStoreListener?.();
     removeDisconnect?.();
@@ -1160,9 +1336,11 @@ export async function startMatrixGateway({ config: input, store, streamHub, stat
     roomVoiceGenerations.clear();
     for (const id of agents.keys()) dispose(id);
     dispatchedChats.clear();
+    pendingUploads.clear();
     await Promise.allSettled([new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }), ready, inboxPending,
       ...rooms.values(), ...outbound.values(), ...lifecycle.values(), ...voiceTasks]);
     for (const [key, entry] of activeVoiceTyping) resetVoiceTyping(key, entry);
     await Promise.allSettled([...voiceTypingChains.values()]);
+    mediaStore?.close();
   })() };
 }

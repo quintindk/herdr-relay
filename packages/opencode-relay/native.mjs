@@ -16,12 +16,24 @@ export function checkV2Version(version) {
   return version;
 }
 
+export function openCodeMediaFetcher(baseUrl, authorization, request = fetch) {
+  const origin = new URL(baseUrl);
+  requireValue(origin.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(origin.hostname) && !origin.username && !origin.password,
+    'invalid_binding', 'Native media requires an authenticated loopback endpoint');
+  return (path, { signal } = {}) => {
+    const target = new URL(path, origin);
+    requireValue(target.origin === origin.origin && /^\/api\/experimental\/(?:media\/[a-f0-9]{64}|blob\/[^/]+\/content)$/i.test(target.pathname) &&
+      !target.search && !target.hash, 'invalid_request', 'Invalid native media route');
+    return request(target, { headers: { authorization }, redirect: 'error', signal });
+  };
+}
+
 // Versioned OpenCode adapter used by Relay node execution and observation.
 export class NativeOpenCodeV2 {
   #refreshing;
   #refreshClient;
 
-  constructor(client, identity, { refreshClient } = {}) {
+  constructor(client, identity, { refreshClient, fetchMedia } = {}) {
     check(identity && typeof identity.sessionId === 'string' && identity.sessionId &&
       typeof identity.projectId === 'string' && identity.projectId &&
       typeof identity.directory === 'string' && isAbsolute(identity.directory) &&
@@ -29,6 +41,7 @@ export class NativeOpenCodeV2 {
     this.client = client;
     this.identity = structuredClone(identity);
     this.#refreshClient = refreshClient;
+    if (fetchMedia) this.fetchMedia = fetchMedia;
   }
 
   setClient(client) { this.client = client; }
