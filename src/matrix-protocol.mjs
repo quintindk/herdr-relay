@@ -1,4 +1,6 @@
 import { renderMatrixHtml } from './matrix-markdown.mjs';
+import { isMatrixMediaMsgtype, positiveMediaInt } from './matrix-media.mjs';
+import { requireValue } from './protocol.mjs';
 
 // Wire format shared with the heddle OpenCode plugin (dev.heddle.agent.v1).
 export const CONTENT_KEY = 'dev.heddle.agent.v1';
@@ -177,6 +179,21 @@ export function buildVoiceNoteContent({ mxcUrl, size, durationMs, mimetype = 'au
       event_id: threadRoot,
       is_falling_back: true,
       'm.in_reply_to': { event_id: threadRoot },
+    } } : {}),
+  };
+}
+
+export function buildMediaMessageContent({ msgtype, mxcUrl, filename, caption, mimetype, size, width, height, durationMs, threadRoot }) {
+  requireValue(isMatrixMediaMsgtype(msgtype) && typeof mxcUrl === 'string' && mxcUrl.startsWith('mxc://'),
+    'invalid_request', 'A Matrix media message type and URI are required');
+  const duration = Math.round(durationMs);
+  return {
+    msgtype, body: caption || filename, ...(filename ? { filename } : {}), url: mxcUrl,
+    info: { mimetype, ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
+      ...(positiveMediaInt(width) ? { w: width } : {}), ...(positiveMediaInt(height) ? { h: height } : {}),
+      ...(positiveMediaInt(duration) ? { duration } : {}) },
+    ...(threadRoot ? { 'm.relates_to': {
+      rel_type: 'm.thread', event_id: threadRoot, is_falling_back: true, 'm.in_reply_to': { event_id: threadRoot },
     } } : {}),
   };
 }

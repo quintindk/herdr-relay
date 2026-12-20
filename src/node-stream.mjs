@@ -7,6 +7,14 @@ export const ROUTE_CANCELLED = 'relay.route.cancelled';
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const string = value => typeof value === 'string' && value.length > 0;
+const bounded = (value, limit) => string(value) && value.length <= limit;
+const positiveInt = value => value === undefined || Number.isSafeInteger(value) && value > 0;
+
+function isChatAttachment(item) {
+  return record(item) && bounded(item.id, 128) && bounded(item.name, 256) && bounded(item.mime, 128) &&
+    Number.isSafeInteger(item.size) && item.size >= 0 && ['image', 'video', 'file'].includes(item.kind) &&
+    [item.width, item.height, item.durationMs].every(positiveInt);
+}
 
 function isOutboundEvent(event, sessionId) {
   if (!record(event) || !string(event.type)) return false;
@@ -25,6 +33,8 @@ export function validateNodeStreamBatch(batch) {
 }
 
 export function isNodeStreamAction(action, { inbound = false } = {}) {
+  if (record(action) && action.type === 'relay.stream.reset') return (action.agentId === undefined || string(action.agentId)) &&
+    (action.sessionId === undefined || string(action.sessionId) && string(action.agentId));
   if (!record(action) || !string(action.agentId)) return false;
   switch (action.type) {
     case 'agent.chat':
@@ -32,6 +42,8 @@ export function isNodeStreamAction(action, { inbound = false } = {}) {
         (action.peerHop === undefined || typeof action.peerHop === 'boolean') &&
         (action.ownerOriginated === undefined || typeof action.ownerOriginated === 'boolean') &&
         (action.threadRootId === undefined || string(action.threadRootId)) &&
+        (action.attachments === undefined || Array.isArray(action.attachments) && action.attachments.length >= 1 &&
+          action.attachments.length <= 8 && [...action.attachments].every(isChatAttachment)) &&
         (action.context === undefined || Array.isArray(action.context) && action.context.every(item =>
           typeof item === 'string' || record(item) && string(item.sender) && typeof item.body === 'string'));
     case 'permission.reply':

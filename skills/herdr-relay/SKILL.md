@@ -28,6 +28,19 @@ work without asking for approval twice.
 Confirm irreversible external actions with the owner. Do not expose secrets.
 Keep delegation, retries and scheduling within the fleet's limits.
 
+## Matrix media
+
+- Images, videos and files received in Matrix DMs or shared rooms include a
+  local path. OpenCode also receives a native attachment up to 20 MiB. Use the
+  path for larger files or when a script needs the original bytes.
+- Use `relay_matrix_send_media` with `path` and, optionally, `caption` to send a
+  file from your workspace or `/tmp/opencode`. It uses the current Matrix room
+  and thread, or your agent DM outside a Matrix turn. Readiness probes and idle
+  notices cannot send media.
+- When OpenCode links a generation step to its Matrix prompt, `generate_image`
+  and `generate_video` outputs are sent automatically. For limits and optional
+  `matrix.json` `media` settings, see `docs/matrix-gateway.md`.
+
 ## Operational memory
 
 - Use `relay_memory_search` to find facts by keyword and `relay_memory_list`

@@ -10,7 +10,7 @@ import { nodeGrantPolicy } from './grants.mjs';
 // roots and maxAgents ceiling.
 export const nodeOperatorActions = Object.freeze(['agent.enrol', 'agent.attach', 'agent.relocate', 'agent.rename', 'agent.remote', 'agent.delete', 'agent.lifecycle', 'agent.age_out', 'task.create', 'task.update', 'task.attach', 'task.detach', 'comment.create', 'reference.attach',
   'execution.request', 'execution.cancel', 'execution.handback', 'execution.review', 'execution.monitor_review', 'question.answer', 'question.forward', 'question.close',
-  'grant.request_decide', 'grant.create', 'grant.revoke', 'grant.repair_request', 'message.send', 'occurrence.review', 'notification.acknowledge', 'owner_message.read', 'schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications', 'review.grant', 'review.revoke', 'headless.grant', 'headless.revoke', 'headless.request', 'headless.contract_request']);
+  'grant.request_decide', 'grant.create', 'grant.revoke', 'grant.repair_request', 'message.send', 'matrix.media.send', 'occurrence.review', 'notification.acknowledge', 'owner_message.read', 'schedule.install', 'schedule.cancel', 'schedule.pause', 'schedule.resume', 'schedule.result_notifications', 'review.grant', 'review.revoke', 'headless.grant', 'headless.revoke', 'headless.request', 'headless.contract_request']);
 
 function targetPolicy(store, nodeId, fallback) {
   try { return nodeGrantPolicy(store, nodeId); }
@@ -43,7 +43,7 @@ export function authoriseOperator(store, actor, action, payload, { requireDestin
     requireValue(schedule.definition.intent === 'reminder' || policy.mode === 'localUser' || canonicalDirectory(directory) && withinRoots(directory, policy.roots),
       'operator_scope_mismatch', 'Schedule is outside the destination node trusted roots', 403);
   }
-  if (['agent.rename', 'agent.remote', 'agent.delete', 'agent.lifecycle'].includes(action)) {
+  if (['agent.rename', 'agent.remote', 'agent.delete', 'agent.lifecycle', 'matrix.media.send'].includes(action)) {
     if (action === 'agent.remote') requireValue(typeof payload.id === 'string' && payload.id.length <= 256 && payload.id.length > 0,
       'invalid_request', 'Exact bounded agent ID required');
     const agent = store.get('agent', payload.id, true, true);

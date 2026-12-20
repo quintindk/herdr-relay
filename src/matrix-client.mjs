@@ -6,7 +6,7 @@ const room = roomId => `/rooms/${segment(roomId)}`;
 const localpart = /^[a-z0-9._=-]+$/;
 const mediaIdPattern = /^[A-Za-z0-9_-]+$/;
 
-function parseMxcUrl(mxcUrl) {
+export function parseMxcUrl(mxcUrl) {
   if (typeof mxcUrl !== 'string' || mxcUrl.length > 2048 || !mxcUrl.startsWith('mxc://') || /[\s\x00-\x1f\x7f?#\\]/.test(mxcUrl)) {
     throw Error('Invalid Matrix media URL');
   }
@@ -195,8 +195,8 @@ export class MatrixClient {
     catch { /* Typing is cosmetic. */ }
   }
 
-  async getRecentMessages(mxid, roomId, limit = 20) {
-    const result = await this.#request('GET', `${room(roomId)}/messages`, { mxid, query: { dir: 'b', limit } });
+  async getRecentMessages(mxid, roomId, limit = 20, { signal } = {}) {
+    const result = await this.#request('GET', `${room(roomId)}/messages`, { mxid, query: { dir: 'b', limit }, signal });
     return (Array.isArray(result?.chunk) ? result.chunk : []).filter(event => event?.type === 'm.room.message' &&
       typeof event.sender === 'string' && typeof event.event_id === 'string' && typeof event.content?.body === 'string' &&
       event.content.body.trim() && event.content['m.relates_to']?.rel_type !== 'm.replace')

@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { NativeOpenCodeV2, checkV2Version } from '../packages/opencode-relay/native.mjs';
+import { NativeOpenCodeV2, checkV2Version, openCodeMediaFetcher } from '../packages/opencode-relay/native.mjs';
 import { digest, requireValue } from './protocol.mjs';
 import { readPrivateConfig, writePrivateJson } from './private-files.mjs';
 import { createOpencodeFetch, withSpan } from './telemetry.mjs';
@@ -33,7 +33,7 @@ export async function localOpenCodeClient(url, password, dependencies = {}) {
         throw Object.assign(new Error('Unauthorized'), { status: 401 });
       }
       return response;
-    } }), key: digest([origin, authorization]), url: origin };
+    } }), key: digest([origin, authorization]), url: origin, fetchMedia: openCodeMediaFetcher(origin, authorization, transport) };
 }
 
 async function defaultRegistration(dependencies) {
@@ -167,7 +167,7 @@ export function createLocalOpenCodeBindings(records, registrations = [], depende
       const found = await findLocalOpenCode(current, registrations, dependencies, probeRegistration, failedKey);
       if (!found || !await ownsSession(found, entry.identity)) return null;
       const endpoint = records.journal.transaction(() => persist(entry, current, found));
-      return endpoint && { client: found.client, key: found.key, ...endpoint };
+      return endpoint && { client: found.client, key: found.key, fetchMedia: found.fetchMedia, ...endpoint };
     };
     const pending = run().finally(() => attempts.delete(entry.id));
     attempts.set(entry.id, pending);
@@ -183,10 +183,12 @@ export function createLocalOpenCodeBindings(records, registrations = [], depende
       active = connection;
     }
     const binding = { id: entry.id, identity: entry.identity, streamEndpointKey: connection.key };
-    const native = new NativeOpenCodeV2(connection.client, entry.identity, { refreshClient: async () => {
+    let fetchMedia = connection.fetchMedia;
+    const native = new NativeOpenCodeV2(connection.client, entry.identity, { fetchMedia: (...args) => fetchMedia(...args), refreshClient: async () => {
       const fresh = await refresh(entry, binding.streamEndpointKey);
       if (!fresh) return null;
       binding.streamEndpointKey = fresh.key;
+      fetchMedia = fresh.fetchMedia;
       active = fresh;
       return fresh.client;
     } });

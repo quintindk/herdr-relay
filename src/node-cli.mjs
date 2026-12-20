@@ -107,7 +107,7 @@ try {
     const updateStreamFeatures = async fresh => {
       if (closed || fresh?.instanceId !== info.instanceId || fresh.protocol !== info.protocol) return;
       if (fresh.features?.matrixGateway === true) {
-        streamClient ??= new NodeStreamClient({ nodeId: config.nodeId, api, backend: config.backend, bindings, historicalBindings,
+        streamClient ??= new NodeStreamClient({ nodeId: config.nodeId, api, backend: config.backend, bindings, historicalBindings, journal,
           isAgentRemote: agentId => journal.entity('agent', agentId)?.remote === true,
           getAgentRevision: agentId => journal.entity('agent', agentId)?.revision });
         streamClient.syncBindings();
@@ -382,7 +382,8 @@ try {
       requireValue(binding?.native?.client && binding.identity?.directory, 'native_integration_unavailable', 'Coordinator requires a verified OpenCode binding');
       return binding;
     };
-    service = await startNodeService({ journal, socketPath, workers, api, tasks, maintenance,
+    service = await startNodeService({ journal, socketPath, workers, api, tasks, maintenance, backend: config.backend,
+      getActiveMatrixRoute: (...args) => streamClient?.getActiveMatrixRoute(...args),
       resolveActiveBinding: agentId => bindings.get(agentId),
       resolveBinding: async (agentId, pinned) => { const binding = historicalBindings.get(pinned.bindingId); return binding?.agentId === agentId ? binding : null; },
       getBackendFeatures: async () => (await api('GET', '/v1/info')).features,

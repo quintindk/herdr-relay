@@ -15,7 +15,7 @@ import { reconcileInteractiveWork, previewInteractiveRecovery, applyInteractiveR
 import { inspectContract, previewContractUpdate } from './node-headless-contract.mjs';
 import { contractRequestFields } from './headless-contract.mjs';
 import { validateHeadlessTaskPayload } from './headless-task-schema.mjs';
-import { abandonedWork, hasActiveNoticeForBinding } from './node-journal.mjs';
+import { abandonedWork } from './node-journal.mjs';
 import { runResultNotifications } from './run-result-notifications.mjs';
 import { validateOwnerMessage } from './owner-messages.mjs';
 import { MAX_ATTACHMENT_BYTES, validateAttachmentSize, validateSha256 } from './task-attachments.mjs';
@@ -25,6 +25,7 @@ import { isHeadlessWorker } from './agent-lifecycle.mjs';
 import { listHeadlessGrants, readHeadlessSetupStatus } from './headless-setup-status.mjs';
 import { scheduledWaitAvailable } from './collaboration.mjs';
 import { handleNodeSecret, secretExecSlots, secretRoutes } from './node-secrets.mjs';
+import { activeHeadlessEffectRun, readContainedMediaFile, sendMediaViaBackend } from './node-matrix-media.mjs';
 import { extractContext, httpSpanName, initTelemetry, logTelemetry, normaliseNodeRoute, recordHttpServerMetric, SPAN_KIND,
   telemetryEnabled, withSpan } from './telemetry.mjs';
 
@@ -36,6 +37,19 @@ const maxTrackedPeerMessageNotices = 256;
 const maxSpawnAgentPages = 20;
 const memoryReads = ['/agent/memory-search', '/agent/memory-list', '/agent/memory-boot-context'];
 const memoryWrites = ['/agent/memory-put', '/agent/memory-delete'];
+const matrixSendMediaRoute = '/agent/matrix-send-media';
+
+function validateMatrixMediaRequest(body) {
+  const text = (value, max, min = 0) => typeof value === 'string' && value.length >= min && value.length <= max && !value.includes('\0');
+  requireValue(Object.keys(body).every(key => ['path', 'caption', 'filename', 'roomId', 'threadRootId', 'durationMs', 'assistantMessageId'].includes(key)) &&
+    text(body.path, 4096, 1) && (body.caption === undefined || text(body.caption, 4000)) &&
+    (body.filename === undefined || text(body.filename, 256)) &&
+    (body.assistantMessageId === undefined || text(body.assistantMessageId, 512, 1)) &&
+    (body.roomId === undefined || text(body.roomId, 256) && body.roomId.startsWith('!')) &&
+    (body.threadRootId === undefined || text(body.threadRootId, 256) && body.threadRootId.startsWith('$')) &&
+    (body.durationMs === undefined || Number.isSafeInteger(body.durationMs) && body.durationMs > 0 && body.durationMs <= 86_400_000),
+  'invalid_request', 'Invalid Matrix media request');
+}
 
 function memoryQuery(body, agentId, search) {
   const lists = search ? ['scopes', 'kinds', 'tags'] : ['scopes'];
@@ -64,7 +78,7 @@ async function preparationModel(worker, getNativeModel) {
 // Worker credentials are exact agent scopes. They confer neither owner backend
 // access nor authority over a different node's execution.
 export async function startNodeService({ journal, socketPath, workers, api, tasks, resolveBinding, resolveActiveBinding, getNativeModel, getHeadlessConnections, getHeadlessAccess, getBackendFeatures,
-  maxPeerMessagesPerNotice = 10, maintenance = () => false, browserFill, browserTarget, maxConcurrentExecs = 4, containment }) {
+  backend, getActiveMatrixRoute, maxPeerMessagesPerNotice = 10, maintenance = () => false, browserFill, browserTarget, maxConcurrentExecs = 4, containment }) {
   const reserveExec = secretExecSlots(maxConcurrentExecs);
   // Test seam only. The node CLI never supplies this factory from configuration.
   requireValue(containment === undefined || typeof containment === 'function', 'invalid_config', 'Invalid secret execution containment factory');
@@ -88,7 +102,7 @@ export async function startNodeService({ journal, socketPath, workers, api, task
   };
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
     const secretRequest = secretRoutes.has(url?.pathname);
-    if (secretRequest) res.setHeader('Cache-Control', 'no-store');
+    if (secretRequest || url?.pathname === matrixSendMediaRoute) res.setHeader('Cache-Control', 'no-store');
     let requestBytes = 0, responseBytes = 0, errorCode, failed = false;
     const endJson = value => {
       const payload = JSON.stringify(value);
@@ -238,15 +252,16 @@ export async function startNodeService({ journal, socketPath, workers, api, task
         assertBindingNotRetired(active.id);
         return active;
       };
-      if (secretRequest) {
-        requireValue(!url.search, 'invalid_query', 'Pass secret request options in the request body');
+      if (secretRequest || path === matrixSendMediaRoute) {
+        requireValue(!url.search, 'invalid_query', secretRequest ? 'Pass secret request options in the request body' : 'Pass media options in the request body');
+        const operation = secretRequest ? 'access secrets' : 'send Matrix media';
         const headless = isHeadlessWorker(worker);
         const receiver = () => {
           try {
             if (headless) return currentHeadlessReceiver();
             const id = currentInteractiveReceiver();
             const active = resolveActiveBinding?.(worker.agentId);
-            requireValue(!resolveActiveBinding || active?.id === id && !isHeadlessWorker(active) && worker.sessionId &&
+            requireValue((secretRequest && !resolveActiveBinding) || active?.id === id && !isHeadlessWorker(active) && worker.sessionId &&
               (active.identity?.sessionId ?? active.conversationId) === worker.sessionId,
             'stale_binding', 'Current interactive receiver required', 409);
             return active ?? { id };
@@ -256,24 +271,40 @@ export async function startNodeService({ journal, socketPath, workers, api, task
           }
         };
         const binding = receiver();
-        const run = () => {
-          const work = journal.openWorkForAgent(worker.agentId).filter(w => w.bindingId === binding.id && w.nativeConversationId === worker.sessionId);
-          requireValue(!work.some(w => isHeadlessProbe(w.id, worker.headlessSetupId)),
-            'headless_probe_forbidden', 'Readiness cannot access secrets', 403);
-          const active = work.filter(w => w.execution.state === 'accepted' && !w.execution.cancellationRequested && !w.staged && w.invocation &&
-            ['intent', 'observing', 'uncertain'].includes(w.state));
-          requireValue(active.length === 1 && !hasActiveNoticeForBinding(journal, binding.id),
-            'headless_notice_forbidden', 'Headless notices cannot access secrets', 403);
-          return active[0];
-        };
+        const run = () => activeHeadlessEffectRun(journal, { ...worker, bindingId: binding.id }, operation);
         const pinned = headless ? run() : undefined;
         const assertReceiver = () => {
           requireValue(receiver().id === binding.id, 'stale_binding', 'Receiving conversation changed', 409);
           if (!pinned) return;
           const current = run();
           requireValue(current.id === pinned.id && current.execution.runId === pinned.execution.runId,
-            'headless_notice_forbidden', 'Headless execution changed before secrets delivery', 403);
+            'headless_notice_forbidden', secretRequest ? 'Headless execution changed before secrets delivery' : 'Headless execution changed before Matrix media delivery', 403);
         };
+        if (!secretRequest) {
+          validateMatrixMediaRequest(body);
+          requireValue(backend, 'backend_unavailable', 'Native backend required', 503);
+          const reqSignal = clientLifetime().signal;
+          assertReceiver();
+          const buffer = readContainedMediaFile(body.path, { workspaceDir: binding.directory ?? binding.identity?.directory });
+          const route = body.roomId === undefined ? getActiveMatrixRoute?.(worker.agentId, worker.sessionId, body.assistantMessageId) : undefined;
+          const signal = route ? AbortSignal.any([reqSignal, route.signal]) : reqSignal;
+          const assertMediaReceiver = () => {
+            assertReceiver();
+            requireValue(!route || route.isStillActive(), 'route_cleared', 'Matrix route cleared during media delivery', 409);
+          };
+          const roomId = body.roomId ?? route?.roomId;
+          const threadRootId = body.threadRootId ?? route?.threadRoot ?? undefined;
+          let result;
+          try {
+            result = await sendMediaViaBackend({ backend, agentId: worker.agentId, buffer, signal, roomId, threadRootId, assertMediaReceiver,
+              bindingId: binding.id, sessionId: worker.sessionId,
+              ...(headless ? { executionId: pinned.id, runId: pinned.execution.runId } : { bindingRevision: worker.bindingRevision }),
+              filename: body.filename ?? basename(body.path), caption: body.caption, durationMs: body.durationMs });
+          } catch (error) { assertMediaReceiver(); throw error; }
+          assertReceiver();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          endJson(result); return;
+        }
         requireValue(api, 'backend_unavailable', 'Native backend required', 503);
         const result = await handleNodeSecret({ path, body, agentId: worker.agentId, api, assertReceiver,
           activeRun: pinned && { ...pinned, sessionId: worker.sessionId, setupId: worker.headlessSetupId },

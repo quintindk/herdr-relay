@@ -18,6 +18,7 @@ import { runResultDeliveryView, runResultDeliveryViews } from './run-result-noti
 import { authoriseAttachmentRead, authoriseBlobUpload, validateAttachmentSize } from './task-attachments.mjs';
 import { decodeAttachmentReceiptKey, pipeAttachmentDownload } from './attachment-transport.mjs';
 import { NodeStreamHub, NODE_STREAM_BODY_LIMIT, validateNodeStreamBatch } from './node-stream.mjs';
+import { createMatrixMediaSender, isMatrixMediaRoute, readMatrixMedia } from './matrix-media-api.mjs';
 import { startWebConsole } from './web-server.mjs';
 import { isClosedMemoryTask, MemoryStore } from './memory-store.mjs';
 import { handleMemoryRequest, memoryRoute } from './memory-api.mjs';
@@ -35,7 +36,7 @@ const equal = (a, b) => {
 };
 
 export async function startBackend({ database, userId = 'owner', port = 0, webPort = null, webAllowedHosts, ingressKeys = [], maintenanceFile, blobDirectory,
-  ageOutIntervalMs = 5 * 60 * 1000, matrixConfig, memoryDatabase, memorySweepIntervalMs = 5 * 60_000, secretsProvider, secretsAudit }) {
+  ageOutIntervalMs = 5 * 60 * 1000, matrixConfig, mediaStagingMaxTotalBytes, memoryDatabase, memorySweepIntervalMs = 5 * 60_000, secretsProvider, secretsAudit }) {
   const stateDir = database === ':memory:' ? null : dirname(resolve(database));
   const defaultMatrix = stateDir ? join(stateDir, 'matrix.json') : null;
   const matrixInput = matrixConfig ?? (defaultMatrix && existsSync(defaultMatrix) ? defaultMatrix : null);
@@ -46,9 +47,12 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
   if (collect) await initTelemetry({ serviceName: 'herdr-relay-backend', serviceVersion: releaseVersion });
   const store = new BackendStore(database, { userId, blobDirectory });
   const streamHub = new NodeStreamHub();
+  const sendMatrixMedia = createMatrixMediaSender();
   let matrixGateway, webConsole, memoryStore, unsubscribeMemory;
   const handleRequest = async (req, res, { started, url, urlError, method, route }, span) => {
     let requestBytes = 0, responseBytes = 0, commandAction, errorCode, failed = false;
+    const matrixMediaRoute = isMatrixMediaRoute(req.method, url?.pathname);
+    const matrixMediaUpload = matrixMediaRoute && req.method === 'POST';
     const endJson = value => {
       const payload = JSON.stringify(value);
       if (collect && payload !== undefined) responseBytes = Buffer.byteLength(payload);
@@ -71,7 +75,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
     try {
       if (urlError) throw urlError;
       const blobUpload = req.method === 'PUT' && /^\/v1\/blobs\/[^/]+$/.test(url.pathname);
-      req.setTimeout(blobUpload ? 30000 : 15000);
+      req.setTimeout(blobUpload || matrixMediaUpload ? 30000 : 15000);
       const actor = withSpanSync('auth.authenticate', {}, () => {
         if (ingressKeys.length) requireValue(ingressKeys.some(key => equal(req.headers['x-api-key'], key)),
           'unauthorised', 'Valid ingress key required', 401);
@@ -95,7 +99,18 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       let result;
       if (req.method === 'GET' && url.pathname === '/v1/info') result = { protocol: backendProtocol, instanceId: store.instance, userId: store.owner,
         version: releaseVersion, compatibility, maintenance,
-        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true, nodeEventStream: true, operationalMemory: true, secretsBroker: Boolean(secretsBroker), matrixGateway: Boolean(matrixGateway) } };
+        features: { activeProviderConnections: true, ownerInboxMessages: true, agentDeletion: true, agentPresenceAging: true, humanScheduleManagement: true, boundedCollaboration: true, interactiveRecovery: true, interactiveCapacity: true, interactiveGrantMatching: true, agentRename: true, agentWorkspaceRelocation: true, taskRevisionHandback: true, runResultNotifications: true, administrativeHandback: true, headlessContractRevisions: true, interactiveExistingTaskDispatch: true, scheduledHeadlessAdmission: true, nodeMachineAdvertisement: true, interactiveProvisioning: true, grantsManagement: true, scopedNodeBootstrap: true, agentMessages: true, agentMessageReplies: true, headlessSetup: true, headlessCapabilities: true, headlessToolPermissions: true, nodeHeadlessGrants: true, taskIdentity: true, taskAttachments: true, nodeEventStream: true, operationalMemory: true, secretsBroker: Boolean(secretsBroker), matrixGateway: Boolean(matrixGateway), matrixMedia: Boolean(matrixGateway && matrixGateway.mediaEnabled !== false) } };
+      else if (matrixMediaRoute) {
+        const scope = { req, actor, url, store, gateway: matrixGateway };
+        if (req.method === 'GET') {
+          const { buffer, mime } = readMatrixMedia(scope);
+          responseBytes = buffer.length;
+          res.writeHead(200, { 'Content-Type': mime, 'Content-Length': buffer.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          res.end(buffer);
+          return;
+        }
+        result = await sendMatrixMedia({ ...scope, res, readJson, countBytes: bytes => { requestBytes = bytes; } });
+      }
       else if (url.pathname.startsWith('/v1/secrets')) result = await handleSecretsRequest({ store, secretsBroker, secretsAudit, actor, url, method: req.method, readJson });
       else if (memoryRoute.test(url.pathname)) result = await handleMemoryRequest({ store, memoryStore, actor, url, method: req.method, readJson });
       else if (req.method === 'GET' && url.pathname === '/v1/identity') result = { type: actor.type, id: actor.id,
@@ -279,7 +294,7 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       if (failed) span.recordException(error);
       if (res.destroyed || res.headersSent) return;
       res.writeHead(error instanceof RelayError ? error.status : 500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
-        ...(!req.complete && (req.method === 'PUT' || error.status === 413) ? { Connection: 'close' } : {}) });
+        ...(!req.complete && (req.method === 'PUT' || matrixMediaUpload || error.status === 413) ? { Connection: 'close' } : {}) });
       endJson({ code: errorCode, message: error instanceof RelayError ? error.message : 'Backend request failed' });
     } finally {
       const status = res.headersSent ? res.statusCode : undefined, durationMs = performance.now() - started;
@@ -291,7 +306,8 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
       if (status >= 500) logTelemetry('error', 'backend.request_failed', { route, method, status, error_code: errorCode, duration_ms: durationMs });
     }
   };
-  const server = createServer((req, res) => {
+  // A 4,000-character UTF-8 caption can use 36,000 ASCII bytes when percent-encoded.
+  const server = createServer(matrix?.enabled && matrix.media?.enabled ? { maxHeaderSize: 64 * 1024 } : {}, (req, res) => {
     const started = performance.now();
     let url, urlError;
     try { url = new URL(req.url, 'http://relay'); } catch (error) { urlError = error; }
@@ -325,7 +341,8 @@ export async function startBackend({ database, userId = 'owner', port = 0, webPo
     if (matrix?.enabled) {
       const { startMatrixGateway } = await import('./matrix-gateway.mjs');
       matrixGateway = await startMatrixGateway({ config: matrix, store, streamHub,
-        stateFile: stateDir ? join(stateDir, 'matrix-state.json') : undefined });
+        stateFile: stateDir ? join(stateDir, 'matrix-state.json') : undefined,
+        mediaDirectory: stateDir ? join(stateDir, 'matrix-media') : undefined, mediaStagingMaxTotalBytes });
     }
     await new Promise((resolve, reject) => {
       server.once('error', reject);

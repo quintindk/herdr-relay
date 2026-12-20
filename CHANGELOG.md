@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.5.0 — 20 December 2026
+
+- Send and receive Matrix `m.image`, `m.video` and `m.file` attachments in
+  1:1 agent direct messages and shared rooms. In shared rooms, mention an
+  agent explicitly or use the default `smithers` route. Media is enabled
+  whenever Matrix is configured, with optional `media` overrides in `matrix.json`.
+- Verify MIME types by file signature. Never classify unrecognised, HTML or
+  SVG bytes as images or videos. Parse PNG, JPEG, GIF and WebP dimensions
+  without dependencies, with strict `IHDR` validation and a 2³¹−1 dimension
+  limit. Support MSC2530 captions, notices for end-to-end encrypted and
+  oversized attachments, and download cancellation via `/stop`.
+  `MatrixMediaStore` uses reference counts and expiry to manage private
+  staging (`0700` directories, `0600` files), scoped to `(nodeId, agentId)`.
+  Downloads use authenticated `GET /v1/matrix/media/:id`.
+- Stage inbound files on the node under `/tmp/opencode/relay-matrix-media`
+  with `0700` directories, `0600` files and a 256 MiB aggregate quota that
+  reserves space for concurrent downloads. Clean up on orderly shutdown
+  and sweep after a crash. OpenCode `2.5.1` receives attachments up to 20 MiB
+  via native `session.prompt({ files })`. Saved-path notes support larger
+  media and script workflows.
+- Add the explicit `relay_matrix_send_media` MCP tool. It calls
+  `POST /agent/matrix-send-media`, then uploads and commits through
+  `POST /v1/matrix/media/send?phase=upload|commit`. Enforce `O_NOFOLLOW` and
+  containment in the workspace or `/tmp/opencode`. Without a destination
+  override, use the exact confirmed step or matching `tool-calls` continuation,
+  falling back to the agent's direct message when neither matches. Invalidate
+  the active route on disconnect or reset. Verify live room membership through
+  `getJoinedMembers` before upload and commit. Require canonical
+  `headlessRunAuthority` for headless sends, and block readiness probes and
+  idle notices. Neither local-first nor backend-first binding replacement
+  can send a message on the stale route.
+- Automatically forward OpenCode `2.5.1` `generate_image` and `generate_video`
+  outputs from direct calls, nested `metadata.toolCalls` in Code Mode
+  `execute` and background completions. Correlate background
+  `session.synthetic` notices and validate the exact full-line paths and
+  output count. Do not forward other tools or local turns.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No new npm dependencies or schema migration are required.
+
 ## 1.4.1 — 18 December 2026
 
 - Serve the ephemeral agent name pool from `GET /v1/name-pool`. The backend

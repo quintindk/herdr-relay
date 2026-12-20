@@ -75,6 +75,16 @@ For CLI enrolment, use `native agent enrol --remote` and optionally `--matrix-us
 - **Shared rooms:** Invite at least two opted-in agents from the owner account and they auto-join. A plain owner message wakes only `@smithers` if present. `@mention` a room agent to wake it explicitly. The gateway fetches up to 20 recent room messages for context. Agent replies can mention other room agents for up to four agent-to-agent hops per owner turn. At the cap, a notice asks the owner to mention an agent to continue. `/stop` discards queued work and prevents further hops in the room. It does not abort a prompt already submitted to OpenCode.
 - **Approvals:** React to a `dev.heddle.agent.v1` approval card with ✅ to allow once, ❌ to deny, or ♾️ to always allow. The gateway forwards the decision to OpenCode and edits the original card in place.
 
+## Images, videos and files
+
+- Send Matrix `m.image`, `m.video` or `m.file` attachments with an optional caption in an agent DM or a shared room. The usual mention and `@smithers` routing applies. Relay passes files up to 20 MiB as native OpenCode attachments and includes a local path for each saved file. Larger files within the inbound limit are available by path only. Node copies are private under `/tmp/opencode/relay-matrix-media`, expire after one hour and can be evicted sooner at the 256 MiB node quota.
+- Use `relay_matrix_send_media` to send a regular file from the enrolled workspace or `/tmp/opencode`. Pass `path` and optionally `caption`, `filename`, `roomId`, `threadRootId` or video `durationMs`. Without a destination override, the tool uses the room and thread of the confirmed Matrix step, or the agent's 1:1 DM if no step matches. The agent and owner must be joined to the destination. Readiness probes and idle notices cannot send media.
+- `generate_image` and `generate_video` outputs are forwarded automatically when OpenCode links the step to a Matrix prompt, either by prompt ID or by an unambiguous inbox delivery immediately before the step. Ambiguous deliveries, other tools and local turns do not auto-forward. Stream resets clear the route, and a failed upload does not interrupt text replies.
+
+No configuration is required. The optional `matrix.json` `media` object supports `enabled` (default `true`), `maxInboundBytes` and `maxOutboundBytes` (both default `26214400`, or 25 MiB), and `stagingTtlMs` (backend staging, default `900000`, or 15 minutes). Node uploads are capped at 25 MiB even if the backend limit is higher.
+
+Nodes upload bytes first, then recheck the receiving conversation before asking the backend to post the message. An abandoned upload ticket expires after two minutes without posting anything to the room.
+
 ## Voice notes
 
 Voice notes require a strict 1:1 room with the owner and the Relay Matrix account for that room. Shared rooms ignore `m.audio`. A third-party invite or join cancels in-flight voice work.

@@ -82,7 +82,7 @@ async function matrixCommand(args) {
   const { values } = parseArgs({ args: flags, options: { ...Object.fromEntries(allowed.map(key => [key, { type: 'string' }])),
     ...(action === 'init' ? { force: { type: 'boolean' } } : {}) } });
   const stateDir = values['state-dir'] ?? defaultBackendState();
-  const { initMatrixConfig, loadMatrixConfig } = await import('./matrix-config.mjs');
+  const { initMatrixConfig, loadMatrixConfig, redactMatrixConfig } = await import('./matrix-config.mjs');
   let status;
   if (action === 'init') {
     const port = values['appservice-port'];
@@ -95,14 +95,7 @@ async function matrixCommand(args) {
     const configPath = resolve(values['matrix-config'] ?? join(stateDir, 'matrix.json'));
     const configured = existsSync(configPath);
     const config = configured ? loadMatrixConfig(configPath) : { enabled: false };
-    status = { configPath, configured, enabled: config.enabled, ...(config.enabled ? { serverName: config.serverName, ownerMxid: config.ownerMxid,
-      homeserverUrl: config.homeserverUrl, appserviceUrl: config.appserviceUrl, appserviceBind: config.appserviceBind, appservicePort: config.appservicePort,
-      ...(config.vox?.enabled ? { vox: { enabled: true, baseUrl: config.vox.baseUrl, sttModel: config.vox.sttModel,
-        sttLanguage: config.vox.sttLanguage, ttsFormat: config.vox.ttsFormat, echoTranscript: config.vox.echoTranscript,
-        inboxVoice: config.vox.inboxVoice,
-        cloudflareAccess: Boolean(config.vox.cloudflareAccess),
-        style: { baseUrl: config.vox.style.baseUrl, model: config.vox.style.model, reasoningEffort: config.vox.style.reasoningEffort,
-          cloudflareAccess: Boolean(config.vox.style.cloudflareAccess) } } } : {}) } : {}) };
+    status = { configPath, configured, ...redactMatrixConfig(config) };
   }
   console.log(JSON.stringify(status, null, 2));
 }

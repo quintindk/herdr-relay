@@ -40,6 +40,11 @@ export function buildBackendStreamRequest(connection, nodeId, signal) {
   }];
 }
 
+export function buildBackendRequest(connection, method, path, { signal, headers: extraHeaders, body } = {}) {
+  const { headers, resolvePath } = backendConnection(connection);
+  return [resolvePath(path), { method, redirect: 'error', signal, body, headers: injectHeaders({ ...headers, ...extraHeaders }) }];
+}
+
 export function nativeBackendClient({ url, token, ingressKey, cloudflareAccess, trustedHttpProxyOrigin, fetch: request = fetch }) {
   const { origin, headers, resolvePath } = backendConnection({ url, token, ingressKey, cloudflareAccess, trustedHttpProxyOrigin });
   const client = async (method, path, body, { signal } = {}) => {
