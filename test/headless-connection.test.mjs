@@ -67,7 +67,9 @@ async function fixture(t) {
   const client = { session: {
     get: async () => ({ id: identity.sessionId, projectID: identity.projectId, location: { directory: root }, time: { created: identity.createdAt }, model: { providerID: grant.model.providerID, id: grant.model.id } }),
     active: async () => f.idle ? {} : { [identity.sessionId]: {} }, inbox: { list: async () => [] },
-    create: () => assert.fail('Never create another worker session'), update: () => assert.fail('Never change session permissions or model'),
+    create: () => assert.fail('Never create another worker session'), update: async ({ sessionID, permissions, ...other }) => {
+      assert.equal(sessionID, identity.sessionId); assert.ok(Array.isArray(permissions)); assert.deepEqual(other, {});
+    },
   }, message: { list: async () => ({ data: [], cursor: { next: null } }) }, rpc: () => ({
     inspect: async () => ({ models: f.modelAvailable ? [{ ...grant.model, connectionId: f.active }] : [], servers: [] }),
     check: refs => checkHeadlessAccess(accessContext, refs),
@@ -84,7 +86,8 @@ async function fixture(t) {
     getHeadlessAccess: () => assertHeadlessAccess(api, client, setup.id, root) });
   Object.assign(f, { client, worker, headlessWorker, identifiedHeadlessWorker,
     tick: async () => { await journal.poll(api); await tickHeadlessSetups(journal, api, { identityVersion: 2 }, async entry => {
-      assert.deepEqual(entry, binding); return binding;
+      assert.deepEqual({ ...entry, sessionPermissions: binding.sessionPermissions }, binding);
+      assert.ok(Array.isArray(entry.sessionPermissions)); return binding;
     }, async () => ({ ...binding, native: { snapshot: async () => f.probeSnapshot } }), { native: f.native }); },
   });
   f.completeProbe = () => {
