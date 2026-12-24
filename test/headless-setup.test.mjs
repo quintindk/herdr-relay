@@ -7,6 +7,7 @@ import { headlessProbeId } from '../src/headless-setup-contract.mjs';
 import { tickHeadlessSetups } from '../src/node-headless-setup.mjs';
 import { NodeJournal } from '../src/node-journal.mjs';
 import { NativeReceivers } from '../src/native-receivers.mjs';
+import { headlessSessionPermissions, withHeadlessWorkerTools } from '../src/headless-permissions.mjs';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -193,4 +194,99 @@ test('a model success claim without actual native permission inspection never ac
   await tickHeadlessSetups(journal, api, { identityVersion: 2 }, () => assert.fail('No binding creation'), async () => binding, { native: async () => ({ client }) });
   assert.deepEqual(mutations.map(m => m.action), ['headless.block']);
   assert.equal(mutations[0].payload.reason, 'permissions_readiness_not_proven');
+});
+
+test('shell-enabled setup keeps probe permissions until activation and resumes a failed native update', async t => {
+  const root = mkdtempSync('/tmp/opencode/setup-permissions-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const contract = '.opencode/skills/fixture/SKILL.md';
+  mkdirSync(join(root, '.opencode/skills/fixture'), { recursive: true });
+  writeFileSync(join(root, contract), 'Read fixture only');
+  const grant = { directory: root, contract, permissions: { mcp: false, shell: true }, model: { providerID: 'fixture', id: 'model' } };
+  const setup = { id: 'setup', nodeId: 'surface', agentId: 'worker', bindingId: 'binding', sessionId: 'session', directory: root,
+    name: 'Worker', state: 'requested', attempt: 1 };
+  const database = join(root, 'node.sqlite');
+  const openJournal = () => new NodeJournal(database, { nodeId: setup.nodeId, instanceId: 'backend' });
+  let journal = openJournal(), records = new NativeReceivers(journal);
+  t.after(() => journal.close());
+  const setupKey = `headless-setup:${setup.id}`, opKey = `headless-op:${setup.id}`;
+  records.put(setupKey, setup);
+  const probePermissions = headlessSessionPermissions({ ...grant, readiness: true });
+  const activePermissions = headlessSessionPermissions(grant);
+  const mutations = [];
+  let session, failActiveUpdate = true;
+  const assertProbePermissions = permissions => {
+    assert.deepEqual(permissions, probePermissions);
+    assert.ok(!permissions.some(r => ['shell', 'relay_shell_call', 'write', 'edit'].includes(r.action) && r.effect === 'allow'));
+  };
+  const client = {
+    rpc: () => ({ check: async () => ({ allowed: true, accessDigest: 'refs' }) }),
+    session: {
+      get: async () => { throw Object.assign(Error('Missing session'), { status: 404 }); },
+      create: async ({ id, location, metadata, permissions }) => {
+        assertProbePermissions(permissions);
+        return session = { id, location, metadata, permissions, projectID: 'project', time: { created: 1 } };
+      },
+      update: async ({ sessionID, permissions }) => {
+        assert.equal(sessionID, session.id);
+        if (records.get(setupKey).state !== 'ready') assertProbePermissions(permissions);
+        else {
+          assert.deepEqual(permissions, activePermissions);
+          if (failActiveUpdate) { failActiveUpdate = false; throw Error('Fixture lost native connection'); }
+        }
+        session.permissions = permissions;
+      },
+    },
+  };
+  const api = async (method, path, body) => {
+    if (method === 'POST') {
+      mutations.push(body.action);
+      if (body.action === 'headless.probe') assertProbePermissions(session.permissions);
+      if (body.action === 'headless.activate') {
+        assertProbePermissions(session.permissions);
+        assert.equal(records.get(opKey).phase, 'activating');
+        return records.put(setupKey, { ...setup, state: 'ready' });
+      }
+      return setup;
+    }
+    if (path.endsWith('/authority')) return { setup: records.get(setupKey), grant };
+    if (path.startsWith('/v1/agents/')) return { availability: 'available', conversationId: setup.sessionId };
+    assert.equal(path, `/v1/executions/${headlessProbeId(setup)}`);
+    return { id: headlessProbeId(setup), state: 'completed' };
+  };
+  const binding = { native: { snapshot: async () => ({ idle: true, messages: [
+    { id: 'user', type: 'user' }, { id: 'assistant', type: 'assistant', content: [
+      { type: 'tool', id: 'proof', name: 'relay_headless_permissions', state: { status: 'completed', content: [{ type: 'text', text: 'Inspected fixture grant' }],
+        metadata: { headlessPermissions: grant.permissions, headlessSetupId: setup.id } } },
+      { type: 'tool', name: 'relay_work_submit', state: { status: 'completed' } },
+    ] }, { id: 'idle', type: 'idle' },
+  ] }) } };
+  const tick = () => tickHeadlessSetups(journal, api, { identityVersion: 2, stateDirectory: root }, async entry => {
+    assertProbePermissions(withHeadlessWorkerTools(entry.sessionPermissions));
+  }, async () => binding, { native: async () => ({ client, url: 'http://fixture', password: 'fixture' }) });
+
+  await tick(); await tick(); await tick();
+  assert.equal(records.get(opKey).phase, 'checking');
+  assertProbePermissions(records.get(opKey).binding.sessionPermissions);
+  const probeId = headlessProbeId(setup);
+  journal.save({ id: probeId, state: 'native_finished', execution: { id: probeId, state: 'completed' },
+    invocation: { messageId: 'user' }, observation: { state: 'finished', outcome: 'succeeded', messageId: 'idle' } });
+  await tick(); // The backend records readiness, but the live permission update fails.
+  assert.equal(records.get(setupKey).state, 'ready');
+  assert.equal(records.get(opKey).phase, 'activating');
+  assertProbePermissions(records.get(opKey).binding.sessionPermissions);
+  journal.close(); journal = openJournal(); records = new NativeReceivers(journal);
+  await tick(); await tick();
+  assert.deepEqual(mutations, ['headless.register', 'headless.probe', 'headless.activate']);
+  assert.equal(records.get(opKey).phase, 'ready');
+  const saved = records.get(opKey).binding.sessionPermissions;
+  assert.deepEqual(saved, activePermissions);
+  assert.deepEqual(session.permissions, saved);
+  assert.deepEqual(withHeadlessWorkerTools(saved), saved);
+  for (const action of ['read', 'glob', 'grep', 'skill', 'external_directory', 'shell', 'write', 'edit']) {
+    assert.ok(saved.some(r => r.action === action && r.resource === '*' && r.effect === 'allow'), action);
+  }
+  for (const action of ['read', 'write', 'edit']) {
+    for (const resource of ['*.env', '*.env.*']) assert.equal(saved.findLast(r => r.action === action && r.resource === resource)?.effect, 'deny');
+  }
 });

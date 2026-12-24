@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.5.1 — 24 December 2026
+
+- Fix `Permission denied: read` and `Permission denied: external_directory`
+  for scheduled headless workers on OpenCode `2.5.1`. Relay's legacy absolute-path
+  contract `read` rules did not match workspace-relative `FileAccess` paths.
+  Enable `read`, `glob`, `grep`, `skill` and `external_directory`. For file reads,
+  last-match-wins rules deny `*.env` and `*.env.*` and allow `*.env.example`.
+- Allow `write` and `edit` alongside `shell` and `relay_shell_call` for active
+  workers with `permissions.shell: true`. Apply the same `.env` rules to writes
+  and edits, keep readiness probes non-effectful and retain narrowly scoped
+  `noticeOnly` permissions.
+- Upgrade saved `node.json` headless `sessionPermissions` automatically and
+  idempotently in `withHeadlessWorkerTools()`, respecting last-match-wins `shell`
+  rules without reprovisioning. Keep readiness-probe permissions separate from
+  persisted active binding permissions in `src/node-headless-setup.mjs`, with
+  crash-safe resumption on restart.
+- Keep protocol `relay/0.2` and SQLite schema versions (backend `2`, node `1`)
+  unchanged. No new npm dependencies or schema migration are required.
+
 ## 1.5.0 — 20 December 2026
 
 - Send and receive Matrix `m.image`, `m.video` and `m.file` attachments in

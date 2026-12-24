@@ -121,11 +121,11 @@ test('a provider reply is retained when evidence recording fails, without retryi
   assert.equal(f.calls.length, 1);
 });
 
-test('MCP disabled never grants native shell, arbitrary file writes or generic Code Mode execution', () => {
-  const scope = fixture().scope; scope.permissions.mcp = false;
+test('MCP and shell disabled allow file reads without granting effects or generic Code Mode execution', () => {
+  const scope = fixture().scope; scope.permissions = { mcp: false, shell: false };
   const permissions = headlessSessionPermissions(scope);
-  assert.equal(permissions.some(rule => ['shell', 'write', 'edit', 'execute'].includes(rule.action) && rule.effect === 'allow'), false);
-  assert.deepEqual(permissions.find(rule => rule.action === 'read'), { action: 'read', resource: '/workspace/.opencode/skills/job/SKILL.md', effect: 'allow' });
+  assert.equal(permissions.some(rule => ['relay_mcp_call', 'shell', 'write', 'edit', 'execute'].includes(rule.action) && rule.effect === 'allow'), false);
+  assert.deepEqual(permissions.find(rule => rule.action === 'read'), { action: 'read', resource: '*', effect: 'allow' });
 });
 
 test('direct MCP calls cannot bypass the bridge, while native audit tools do not acquire an unrelated MCP outage dependency', async t => {

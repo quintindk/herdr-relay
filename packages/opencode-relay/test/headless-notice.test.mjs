@@ -7,6 +7,7 @@ import { BackendStore } from '../../../src/backend-store.mjs';
 import { NodeJournal } from '../../../src/node-journal.mjs';
 import { startNodeService } from '../../../src/node-service.mjs';
 import { tickAgentNotices } from '../../../src/node-notices.mjs';
+import { headlessNoticeTools } from '../../../src/headless-permissions.mjs';
 
 test('the plugin context hook handles idle managed notice turns and enables peer replies without MCP or shell', async t => {
   const root = mkdtempSync('/tmp/opencode/headless-notice-'), store = new BackendStore(':memory:');
@@ -53,7 +54,8 @@ test('the plugin context hook handles idle managed notice turns and enables peer
   const run = { sessionID: worker.sessionId };
   const available = ['relay_message_send', 'relay_owner_message', 'relay_agents', 'relay_cli', 'relay_interactive_spawn',
     'relay_memory_put', 'relay_memory_search', 'relay_memory_list', 'relay_memory_delete'];
-  const denied = ['relay_mcp_call', 'relay_mcp_tools', 'relay_shell_call', 'relay_headless_permissions', 'relay_review_child', 'connector_fetch', 'shell'];
+  const denied = ['relay_mcp_call', 'relay_mcp_tools', 'relay_shell_call', 'relay_headless_permissions', 'relay_review_child', 'connector_fetch',
+    'read', 'glob', 'grep', 'skill', 'external_directory', 'write', 'edit', 'shell', 'mcp', 'execute'];
   await tickAgentNotices(journal, api, async () => ({ ...activeBinding, observe: () => ({ state: 'finished', outcome: 'succeeded' }),
     native: { snapshot: async () => ({ idle: true, inbox: [], messages: [] }), send: async invocation => {
       const event = { ...run, system: [], model, messages: [{ id: invocation.messageId, role: 'user', content: [{ type: 'text', text: invocation.prompt }] }],
@@ -63,8 +65,8 @@ test('the plugin context hook handles idle managed notice turns and enables peer
       assert.equal(event.system.length, 2, 'an idle notice gets memory instructions but must not start the scheduled job');
       assert.match(event.system[0].text, /^Operational memory:/);
       assert.deepEqual(event.system[1], { type: 'text', text: '- Shared memory' });
-      assert.deepEqual(permissions.at(-1)[0], { action: '*', resource: '*', effect: 'deny' });
-      assert.ok(!permissions.at(-1).some(rule => denied.includes(rule.action) && rule.effect === 'allow'));
+      assert.deepEqual(permissions.at(-1), [{ action: '*', resource: '*', effect: 'deny' },
+        ...headlessNoticeTools.map(action => ({ action, resource: '*', effect: 'allow' }))]);
       if (invocation.prompt.includes(peer.body)) {
         const reply = await event.tools.relay_message_send.execute({ key: 'peer-reply', recipientAgentId: 'peer', replyToMessageId: peer.id,
           body: 'Headless reply.' }, run);

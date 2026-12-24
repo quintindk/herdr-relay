@@ -39,10 +39,10 @@ test('shell capability inspection is effect-free and uses the native input schem
   assert.deepEqual(f.calls, [{ input: { command: 'fixture only' }, sessionID: 'session' }]);
   assert.equal(f.checks[0].action, 'shell');
   const permissions = headlessSessionPermissions(f.scope);
-  assert.ok(permissions.some(rule => rule.action === 'shell' && rule.resource === '*' && rule.effect === 'allow'));
-  assert.ok(permissions.some(rule => rule.action === 'relay_headless_scope' && rule.resource === '*' && rule.effect === 'allow'));
-  assert.equal(permissions.some(rule => ['relay_headless_task', 'relay_headless_artifacts', 'relay_headless_capabilities'].includes(rule.action) && rule.effect === 'allow'), false);
-  assert.equal(permissions.some(rule => ['write', 'edit', 'execute'].includes(rule.action) && rule.effect === 'allow'), false);
+  for (const action of ['shell', 'relay_shell_call', 'write', 'edit', 'relay_headless_scope']) {
+    assert.ok(permissions.some(rule => rule.action === action && rule.resource === '*' && rule.effect === 'allow'), action);
+  }
+  assert.equal(permissions.some(rule => ['relay_headless_task', 'relay_headless_artifacts', 'relay_headless_capabilities', 'execute'].includes(rule.action) && rule.effect === 'allow'), false);
 });
 
 test('denied shell, readiness and staged results never dispatch commands', async () => {
@@ -51,6 +51,9 @@ test('denied shell, readiness and staged results never dispatch commands', async
     if (field === 'shell') f.scope.permissions.shell = value;
     else f.scope[field] = value;
     await f.invoke('relay_headless_permissions');
+    if (field !== 'outcomeStaged') {
+      assert.equal(f.updates.at(-1).permissions.some(rule => ['shell', 'relay_shell_call', 'write', 'edit'].includes(rule.action) && rule.effect === 'allow'), false);
+    }
     await assert.rejects(f.invoke('relay_shell_call', { command: 'fixture only' }), { code });
     assert.equal(f.calls.length, 0);
   }

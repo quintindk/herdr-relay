@@ -21,16 +21,20 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
   const native = dependencies.native ?? (() => nativeConnection({ serviceRegistration: config.headless?.serviceRegistration }));
   for (const setup of records.list('headless-setup')) {
     const recoveringAccess = setup.state === 'blocked' && headlessAccessBlockers.includes(setup.blocker);
-    if (setupTerminal.includes(setup.state) && !recoveringAccess) continue;
     let op = records.get(`headless-op:${setup.id}`) ?? { phase: 'requested', attempt: setup.attempt ?? 1 };
     if ((setup.attempt ?? 1) > (op.attempt ?? 1)) op = { ...op, attempt: setup.attempt, phase: op.binding ? 'binding' : 'requested' };
+    const commandKey = action => `headless:${setup.id}:${setup.attempt ?? 1}:${action}`;
+    const finishingActivation = setup.state === 'ready' && op.phase === 'activating';
+    if (setupTerminal.includes(setup.state) && !recoveringAccess && !finishingActivation) continue;
+    let activationConfirmed = finishingActivation ||
+      op.phase === 'activating' && journal.receipt(commandKey('headless.activate'))?.state === 'recorded';
     const save = patch => {
       const current = records.get(`headless-op:${setup.id}`);
       const binding = current?.binding?.id === op.binding?.id ? current?.binding : op.binding;
       op = records.put(`headless-op:${setup.id}`, { ...op, ...(binding && { binding }), ...patch });
     };
     const command = async (action, payload = { id: setup.id }) => {
-      const key = `headless:${setup.id}:${setup.attempt ?? 1}:${action}`;
+      const key = commandKey(action);
       journal.queue({ key, action, payload }); await journal.flush(api);
       const receipt = journal.receipt(key);
       requireValue(receipt?.state === 'recorded', receipt?.error ?? 'headless_publication_pending', 'Headless setup mutation is not confirmed');
@@ -58,20 +62,29 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
         await command('headless.retry_access', { id: setup.id, expectedRevision: setup.revision });
         save({ blocker: null }); continue;
       }
+      const mcpTools = (check.mcpToolIds ?? []).map(id => ({ id }));
+      const permissionsFor = readiness => headlessSessionPermissions({ ...grant, readiness }, mcpTools, { secretsPolicy });
+      const updatePermissions = permissions => connection.client.session.update({ sessionID: setup.sessionId, permissions });
+      const saveProbePermissions = () => {
+        const probePermissions = permissionsFor(true);
+        if (digest(probePermissions) !== digest(op.binding.sessionPermissions ?? [])) {
+          save({ binding: { ...op.binding, sessionPermissions: probePermissions } });
+        }
+        return probePermissions;
+      };
       if (op.phase === 'requested') {
-        // Provisioning runs before the first active job. Its probe must not expose secret tools.
-        const permissions = headlessSessionPermissions({ ...grant, readiness: true }, (check.mcpToolIds ?? []).map(id => ({ id })), { secretsPolicy });
+        const probePermissions = permissionsFor(true);
         let session;
         try { session = await connection.client.session.get({ sessionID: setup.sessionId }); }
         catch (error) { if (error.status !== 404 && !['NotFoundError', 'SessionNotFoundError'].includes(error._tag ?? error.name)) throw error; }
         if (!session) session = await connection.client.session.create({ id: setup.sessionId, location: { directory: setup.directory }, title: setup.name,
-          model: { providerID: grant.model.providerID, id: grant.model.id }, permissions, metadata: { relayHeadlessSetup: setup.id } });
+          model: { providerID: grant.model.providerID, id: grant.model.id }, permissions: probePermissions, metadata: { relayHeadlessSetup: setup.id } });
         requireValue(session.metadata?.relayHeadlessSetup === setup.id && session.location.directory === setup.directory && !session.parentID && !session.time.archived,
           'headless_session_conflict', 'Do not adopt or replace an unrelated session');
         const authFile = join(config.stateDirectory, `headless-auth-${digest(setup.id)}.json`);
         writePrivateJson(authFile, { password: connection.password });
         const binding = { id: setup.bindingId, agentId: setup.agentId, name: setup.name, mode: 'headless', harness: 'opencode-v2', reserved: true,
-          headlessSetupId: setup.id, url: connection.url, authFile, directory: setup.directory, sessionPermissions: permissions,
+          headlessSetupId: setup.id, url: connection.url, authFile, directory: setup.directory, sessionPermissions: probePermissions,
           ...(config.headless?.serviceRegistration && { serviceRegistration: config.headless.serviceRegistration }),
           identity: { sessionId: session.id, projectId: session.projectID, directory: setup.directory, createdAt: session.time.created } };
         // Journal the complete binding before registration/hot-loading. No node.json rewrite/restart.
@@ -79,11 +92,14 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
         continue;
       }
       if (op.phase === 'binding') {
+        saveProbePermissions();
         await command('headless.register'); await load(op.binding); save({ phase: 'probe' }); continue;
       }
       if (op.phase === 'probe') {
         const agent = await api('GET', `/v1/agents/${setup.agentId}`);
         if (agent.availability !== 'available' || agent.conversationId !== setup.sessionId) continue;
+        // A retry can reuse a loaded session that previously ran active jobs.
+        await updatePermissions(saveProbePermissions());
         await command('headless.probe'); save({ phase: 'checking', deadline: Date.now() + 60000 }); continue;
       }
       if (op.phase === 'checking') {
@@ -112,12 +128,21 @@ export async function tickHeadlessSetups(journal, api, config, load, resolveBind
             'headless_capabilities_unverified', 'Actual scoped task/artifact capability canaries are required before activation');
           capabilities = { taskDigest: proof.task.digest, fileDigest: proof.files.digest, digest: proof.digest };
         }
-        await command('headless.activate', { id: setup.id, receipt: { nativeTerminalId: work.observation.messageId,
+        // Journal the proven activation before the backend can publish a ready event.
+        save({ phase: 'activating', activationReceipt: { nativeTerminalId: work.observation.messageId,
           permissionsToolCallId: read.id, permissions: grant.permissions,
           accessDigest: check.accessDigest, ...(capabilities ? { capabilities } : {}) } });
-        save({ phase: 'ready' });
+      }
+      if (op.phase === 'activating') {
+        if (!activationConfirmed) await command('headless.activate', { id: setup.id, receipt: op.activationReceipt });
+        activationConfirmed = true;
+        const activePermissions = permissionsFor(false);
+        await updatePermissions(activePermissions);
+        save({ phase: 'ready', activationReceipt: null, binding: { ...op.binding, sessionPermissions: activePermissions } });
       }
     } catch (error) {
+      // Activation is committed. A failed native update must not block or re-probe the ready worker.
+      if (activationConfirmed) continue;
       if (['headless_publication_pending', 'headless_not_ready'].includes(error.code)) continue;
       if (recoveringAccess && (!error.code || error.status >= 500 || [...headlessAccessBlockers, 'headless_grant_inactive', 'headless_probe_unsettled'].includes(error.code))) continue;
       const blocker = /^[a-z][a-z0-9_]{1,95}$/.test(error.code ?? '') ? error.code : 'native_setup_unavailable';
